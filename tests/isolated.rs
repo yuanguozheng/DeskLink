@@ -1,4 +1,6 @@
-//! Runs only inside scripts/test-session.sh with a dedicated Xvfb and HOME.
+//! Only the live session test needs scripts/test-session.sh with isolated Xvfb and HOME.
+#[path = "../client/mac/keys.rs"]
+mod keys;
 use desklink::{session::*, wire::*};
 use std::{
     fs,
@@ -6,6 +8,35 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+// Apple virtual key codes in US keyboard row order, independent of X11.
+const ROWS: &[(&[u8], u8)] = &[
+    (&[18, 19, 20, 21, 23, 22, 26, 28, 25, 29, 27, 24], 10),
+    (&[12, 13, 14, 15, 17, 16, 32, 34, 31, 35, 33, 30], 24),
+    (&[0, 1, 2, 3, 5, 4, 38, 40, 37, 41, 39], 38),
+    (&[6, 7, 8, 9, 11, 45, 46, 43, 47, 44], 52),
+    (&[50], 49),
+    (&[42], 51),
+    (&[49], 65),
+];
+
+#[test]
+fn mac_printable_keys() {
+    for &(row, first) in ROWS {
+        for (i, &mac) in row.iter().enumerate() {
+            assert_eq!(keys::KEYS[mac as usize], first + i as u8, "Mac key {mac}");
+        }
+    }
+}
+
+#[test]
+fn mac_extended_keys() {
+    for (offset, mac) in [105, 107, 113, 106, 64, 79, 80, 90].into_iter().enumerate() {
+        assert_eq!(keys::KEYS[mac], 191 + offset as u8);
+    }
+    assert_eq!(keys::KEYS[10], 94); // ISO extra key
+    assert_eq!(keys::KEYS[81], 125); // keypad equals
+}
+
 #[test]
 #[ignore]
 fn session() {
@@ -61,6 +92,35 @@ fn session() {
         .status()
         .unwrap()
         .success());
+    // Verify the Mac mapping through the live media channel, XTest and a
+    // focused Qt editor. Both Shift states use the same physical keys.
+    let mut typing = Command::new("/usr/bin/python3")
+        .args(["client/testdata/share_fixture.py", "typing"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(typing.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert_eq!(ready.trim(), "ready");
+    for shift in [false, true] {
+        if shift {
+            cmd(Cmd::Key(50, true));
+        }
+        for &(row, _) in ROWS {
+            for &mac in row {
+                let key = keys::KEYS[mac as usize];
+                cmd(Cmd::Key(key, true));
+                cmd(Cmd::Key(key, false));
+            }
+        }
+        cmd(Cmd::Release);
+    }
+    assert!(
+        typing.wait().unwrap().success(),
+        "Mac keyboard input mismatch"
+    );
     let mut edit = Command::new("/usr/bin/python3")
         .args(["client/testdata/share_fixture.py", "edit"])
         .stdout(Stdio::piped())
@@ -72,8 +132,8 @@ fn session() {
         .unwrap();
     assert_eq!(line.trim(), "ready");
     cmd(Cmd::Key(37, true));
-    cmd(Cmd::Key(54, true));
-    cmd(Cmd::Key(54, false));
+    cmd(Cmd::Key(keys::KEYS[8], true));
+    cmd(Cmd::Key(keys::KEYS[8], false));
     cmd(Cmd::Release);
     wait(Box::new(
         |u| matches!(u,Update::Clipboard(true,ref b) if b.get(4..)==Some("T远端选中 123".as_bytes())),
@@ -85,8 +145,8 @@ fn session() {
         |u| matches!(u,Update::Clipboard(true,ref b) if b==&[0,0,0,1]),
     ));
     cmd(Cmd::Key(37, true));
-    cmd(Cmd::Key(55, true));
-    cmd(Cmd::Key(55, false));
+    cmd(Cmd::Key(keys::KEYS[9], true));
+    cmd(Cmd::Key(keys::KEYS[9], false));
     cmd(Cmd::Release);
     assert!(edit.wait().unwrap().success());
     let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());

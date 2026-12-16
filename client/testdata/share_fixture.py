@@ -63,8 +63,13 @@ if sys.argv[1] == "choose":
 else:
     app = QApplication([])
     edit = QTextEdit()
-    edit.setPlainText("远端选中 123")
-    edit.selectAll()
+    if sys.argv[1] == "typing":
+        expected = ("1234567890-=qwertyuiop[]asdfghjkl;'zxcvbnm,./`\\ "
+                    "!@#$%^&*()_+QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>?~| ")
+    else:
+        expected = "粘贴验证 456"
+        edit.setPlainText("远端选中 123")
+        edit.selectAll()
     edit.show()
     app.processEvents()
     import ctypes as c
@@ -75,6 +80,6 @@ else:
     x.XSetInputFocus(display, c.c_ulong(int(edit.winId())), 2, 0)
     x.XSync(display, 0)
     print("ready",flush=True)
-    edit.textChanged.connect(lambda:app.exit(0) if edit.toPlainText()=="粘贴验证 456" else None)
+    edit.textChanged.connect(lambda:app.exit(0) if edit.toPlainText()==expected else None)
     QTimer.singleShot(8000,lambda:app.exit(5))
     sys.exit(app.exec())
