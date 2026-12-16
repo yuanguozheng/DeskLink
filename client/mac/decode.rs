@@ -117,6 +117,7 @@ extern "C" {
         out: *mut Id,
     ) -> i32;
     fn CVMetalTextureGetTexture(t: Id) -> Id;
+    static kCVMetalTextureUsage: Id;
     static kCVPixelBufferIOSurfacePropertiesKey: Id;
     static kCVPixelBufferMetalCompatibilityKey: Id;
     static kCVPixelBufferWidthKey: Id;
@@ -154,14 +155,60 @@ struct Metal {
     queue: Id,
     cache: Owned,
     pool: Owned,
+    pipeline: Id,
 }
 impl Drop for Metal {
     fn drop(&mut self) {
+        say!(self.pipeline, "release");
         say!(self.queue, "release")
     }
 }
 impl Metal {
+    fn compile(device: Id) -> Id {
+        let mut err: Id = 0;
+        let library = get!(
+            device,
+            "newLibraryWithSource:options:error:",
+            ns(include_str!("restore.metal")),
+            0usize,
+            &mut err as *mut Id
+        );
+        let kernel = get!(library, "newFunctionWithName:", ns("restore420"));
+        let pipeline = if kernel == 0 {
+            0
+        } else {
+            get!(
+                device,
+                "newComputePipelineStateWithFunction:error:",
+                kernel,
+                &mut err as *mut Id
+            )
+        };
+        say!(kernel, "release");
+        say!(library, "release");
+        if pipeline == 0 {
+            eprintln!(
+                "metal_pipeline fallback=blit {}",
+                text(get!(err, "localizedDescription"))
+            );
+        }
+        pipeline
+    }
+
     unsafe fn restore(&mut self, img: Id, shift: Rows) -> Result<Owned> {
+        let output = self.copy(img, shift);
+        if output.is_err() && self.pipeline != 0 && self.pool.0 != 0 {
+            // A decoder texture or a particular device may reject shader writes.
+            // Retry the same decoded surface, then keep blits for this session.
+            eprintln!("metal_restore fallback=blit");
+            say!(self.pipeline, "release");
+            self.pipeline = 0;
+            return self.copy(img, shift);
+        }
+        output
+    }
+
+    unsafe fn copy(&mut self, img: Id, shift: Rows) -> Result<Owned> {
         let (w, h) = (CVPixelBufferGetWidth(img), CVPixelBufferGetHeight(img));
         let pixel = match CVPixelBufferGetPixelFormatType(img) {
             0x26387630 => 0x34323076,
@@ -178,6 +225,14 @@ impl Metal {
             let device = MTLCreateSystemDefaultDevice();
             ensure!(device != 0, "Metal unavailable");
             self.queue = get!(device, "newCommandQueue");
+            if crate::session::setting("RESTORE") != "blit" {
+                self.pipeline = Self::compile(device);
+            }
+            eprintln!(
+                "metal_restore format={:08x} compute={}",
+                CVPixelBufferGetPixelFormatType(img),
+                self.pipeline != 0
+            );
             let rc = CVMetalTextureCacheCreate(0, 0, device, 0, &mut self.cache.0);
             say!(device, "release");
             check(rc)?;
@@ -198,6 +253,22 @@ impl Metal {
             &mut dst.0,
         ))?;
         CVBufferPropagateAttachments(img, dst.0);
+        let compute = self.pipeline != 0
+            && w % 2 == 0
+            && h % 2 == 0
+            && (!shift.5 || (w % 10 == 0 && h % 10 == 0));
+        let writable = if compute {
+            // MTLTextureUsageShaderWrite for both destination planes.
+            let attrs = get!(class("NSMutableDictionary"), "dictionary");
+            set(
+                attrs,
+                kCVMetalTextureUsage,
+                get!(class("NSNumber"), "numberWithUnsignedLong:", 2usize),
+            );
+            attrs
+        } else {
+            0
+        };
         let mut keep = Vec::with_capacity(4);
         let mut tex = [[0; 2]; 2];
         for (p, fmt) in [10usize, 30].into_iter().enumerate() {
@@ -207,7 +278,7 @@ impl Metal {
                     0,
                     self.cache.0,
                     b,
-                    0,
+                    if i == 1 { writable } else { 0 },
                     fmt,
                     w >> p,
                     h >> p,
@@ -220,14 +291,51 @@ impl Metal {
             }
         }
         let cmd = get!(self.queue, "commandBuffer");
-        let enc = get!(cmd, "blitCommandEncoder");
-        ensure!(enc != 0, "Metal encoder");
-        for [x, y, width, height, to] in shift.moves(w, h) {
-            for (p, plane) in tex.iter().enumerate() {
-                say!(enc,"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",plane[0],0usize,0usize,Triple(x>>p,y>>p,0),Triple(width>>p,height>>p,1),plane[1],0usize,0usize,Triple(x>>p,to>>p,0));
+        if compute {
+            let enc = get!(cmd, "computeCommandEncoder");
+            ensure!(enc != 0, "Metal compute");
+            say!(enc, "setComputePipelineState:", self.pipeline);
+            for (i, texture) in [tex[0][0], tex[1][0], tex[0][1], tex[1][1]]
+                .into_iter()
+                .enumerate()
+            {
+                say!(enc, "setTexture:atIndex:", texture, i);
             }
+            let Rows(l, t, r, b, s, bands) = shift;
+            let params = [
+                l / 2,
+                t / 2,
+                r / 2,
+                b / 2,
+                s / 2,
+                if bands { w / 10 } else { 0 },
+                h / 10,
+            ]
+            .map(|n| n as u32);
+            say!(
+                enc,
+                "setBytes:length:atIndex:",
+                params.as_ptr(),
+                std::mem::size_of_val(&params),
+                0usize
+            );
+            say!(
+                enc,
+                "dispatchThreads:threadsPerThreadgroup:",
+                Triple(w / 2, h / 2, 1),
+                Triple(32, 8, 1)
+            );
+            say!(enc, "endEncoding");
+        } else {
+            let enc = get!(cmd, "blitCommandEncoder");
+            ensure!(enc != 0, "Metal encoder");
+            for [x, y, width, height, to] in shift.moves(w, h) {
+                for (p, plane) in tex.iter().enumerate() {
+                    say!(enc,"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",plane[0],0usize,0usize,Triple(x>>p,y>>p,0),Triple(width>>p,height>>p,1),plane[1],0usize,0usize,Triple(x>>p,to>>p,0));
+                }
+            }
+            say!(enc, "endEncoding");
         }
-        say!(enc, "endEncoding");
         say!(cmd, "commit");
         say!(cmd, "waitUntilCompleted");
         ensure!(get!(cmd, "status") == 4, "Metal copy");
@@ -404,6 +512,11 @@ impl Decoder {
             ensure!(img.0 != 0, "no VT frame ({flags})");
             let vt_done = std::time::Instant::now();
             if let Some(r) = rows {
+                ensure!(
+                    CVPixelBufferGetWidth(img.0) == f.m.w as usize
+                        && CVPixelBufferGetHeight(img.0) == f.m.h as usize,
+                    "VT dimensions differ from scroll geometry"
+                );
                 img = self.metal.restore(img.0, r)?
             }
             let mut fmt = Owned::default();

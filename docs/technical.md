@@ -1,4 +1,4 @@
-# DeskLink 2.2 技术说明
+# DeskLink 2.3 技术说明
 
 帧间隔调节、UDP 加速及逐帧日志见 [Mac 帧间隔与链路耗时](presentation.md)。
 

@@ -31,6 +31,13 @@ impl Input {
             size: (0, 0),
         })
     }
+    pub fn dispatch(&mut self, c: Cmd, at: std::time::Instant, trace: bool) {
+        self.handle(c);
+        if trace {
+            let line = format!("path_input dispatch_us={}", at.elapsed().as_micros());
+            eprintln!("{line}");
+        }
+    }
     pub fn handle(&mut self, c: Cmd) {
         unsafe {
             match c {

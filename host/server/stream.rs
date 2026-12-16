@@ -141,11 +141,14 @@ impl Capture {
         let _ = self.proc.0.stdin.as_mut().unwrap().write_all(&[b]);
     }
 }
-// Borrow only unused link capacity. Keep at most 12 ms of credit and
+// Borrow only unused link capacity. Keep at most one frame of credit and
 // require prompt receipts before increasing the rate within a frame.
 struct Burst {
     last: Instant,
     credit: u64,
+    local: u8,
+    sent: VecDeque<(Instant, usize)>,
+    in_window: usize,
     fast: u8,
     hold: Instant,
 }
@@ -154,16 +157,27 @@ impl Burst {
         Self {
             last: now,
             credit: 0,
+            local: 0,
+            sent: VecDeque::new(),
+            in_window: 0,
             fast: 0,
             hold: now,
         }
     }
     fn pause(&mut self, now: Instant) {
         self.fast = 0;
+        self.local = 0;
         self.credit = 0;
         self.hold = now + Duration::from_secs(2);
     }
     fn feedback(&mut self, now: Instant, residual: Duration) {
+        if residual < Duration::from_micros(1650) && now >= self.hold {
+            self.local = self.local.saturating_add(1);
+        } else if residual >= Duration::from_millis(2) {
+            self.local = 0;
+        } else {
+            self.local = self.local.saturating_sub(2);
+        }
         if residual > Duration::from_millis(5) {
             self.pause(now)
         } else if now >= self.hold && residual < Duration::from_millis(2) {
@@ -174,20 +188,50 @@ impl Burst {
     }
     fn rate(&mut self, now: Instant, bytes: usize, limit: u8, normal: u64) -> u64 {
         let budget = limit as u64;
-        let elapsed = now.duration_since(self.last).as_micros().min(12000) as u64;
+        let lan = self.fast >= 12 && self.local >= 18;
+        let window = if lan { 16_667 } else { 12_000 };
+        let elapsed = now
+            .duration_since(self.last)
+            .as_micros()
+            .min(window as u128) as u64;
         self.last = now;
         let bits =
             (bytes as u64).div_ceil(CHUNK as u64) * (CHUNK as u64 + DATAGRAM_OVERHEAD as u64) * 8;
-        self.credit = (self.credit + elapsed * budget).min(12000 * budget);
+        self.credit = (self.credit + elapsed * budget).min(window * budget);
         let available = self.credit;
         self.credit = self.credit.saturating_sub(bits);
         if self.fast < 6 || limit < 40 || now < self.hold {
             return normal;
         }
-        let max_rate = (budget * if self.fast < 12 { 2 } else { 4 }).min(360);
+        let max_rate = if lan {
+            (budget * 6).min(480)
+        } else {
+            (budget * if self.fast < 12 { 2 } else { 4 }).min(360)
+        };
         // Beyond the saved credit, the normal budget pays for every bit.
         let us = bits.saturating_sub(available).div_ceil(budget).max(1);
         normal.max(max_rate.min(bits / us))
+    }
+    // Limit actual UDP bytes in any trailing 10 ms, even when two frames
+    // finish encoding almost simultaneously. Keep the normal SSH path separate.
+    fn gate(&mut self, now: Instant, bytes: usize, limit: u8) -> Option<Duration> {
+        const SPAN: Duration = Duration::from_millis(10);
+        while let Some(&(at, n)) = self.sent.front() {
+            if now.duration_since(at) < SPAN {
+                break;
+            }
+            self.in_window -= n;
+            self.sent.pop_front();
+        }
+        let cap = limit as usize * 2500;
+        if self.in_window + bytes > cap {
+            if let Some(&(at, _)) = self.sent.front() {
+                return Some(SPAN.saturating_sub(now.duration_since(at)));
+            }
+        }
+        self.sent.push_back((now, bytes));
+        self.in_window += bytes;
+        None
     }
 }
 pub struct Link {
@@ -268,6 +312,7 @@ impl Link {
         self.loss()
     }
     pub fn probe_reset(&mut self) {
+        self.pacer = Burst::new(Instant::now());
         self.probe = None;
         self.udp = false;
     }
@@ -364,7 +409,12 @@ impl Link {
             && self.peer.is_some()
             && Instant::now() >= self.hold;
     }
-    pub fn send_frame(&mut self, out: &Output, mut f: Frame) -> Result<()> {
+    pub fn send_frame(
+        &mut self,
+        out: &Output,
+        mut f: Frame,
+        mut wait: impl FnMut(Instant),
+    ) -> Result<()> {
         self.probes();
         self.id = self
             .id
@@ -390,8 +440,13 @@ impl Link {
             for (i, chunk) in f.data.chunks(CHUNK).enumerate() {
                 if i > 0 && i % 4 == 0 {
                     let due = Duration::from_micros((i * CHUNK * 8) as u64 / rate);
-                    if due > now.elapsed() {
-                        thread::sleep(due.saturating_sub(now.elapsed()))
+                    wait(now + due);
+                }
+                if self.burst && self.budget >= 40 && i % 4 == 0 {
+                    let size = (f.data.len() - i * CHUNK).min(4 * CHUNK);
+                    let bytes = size + size.div_ceil(CHUNK) * DATAGRAM_OVERHEAD;
+                    while let Some(delay) = self.pacer.gate(Instant::now(), bytes, self.budget) {
+                        wait(Instant::now() + delay);
                     }
                 }
                 match self.tx.transmit(s, peer, self.id, i as u16, chunk) {
@@ -475,4 +530,40 @@ fn burst_requires_fast_receipts_and_spare_credit() {
         b.feedback(later + Duration::from_secs(3), Duration::from_micros(100));
     }
     assert_eq!(b.rate(later + Duration::from_secs(3), 20_000, 75, 50), 150);
+}
+
+#[test]
+fn paced_groups_share_a_rolling_window_across_frame_boundaries() {
+    let t = Instant::now();
+    let mut b = Burst::new(t);
+    let later = |n| t + Duration::from_millis(n);
+    assert_eq!(b.gate(t, 70_000, 40), None);
+    assert_eq!(b.gate(later(7), 30_000, 40), None);
+    assert_eq!(b.gate(later(9), 1, 40), Some(Duration::from_millis(1)));
+    assert_eq!(b.gate(later(10), 70_000, 40), None);
+    assert_eq!(b.gate(later(10), 1, 40), Some(Duration::from_millis(7)));
+    assert_eq!(b.gate(later(20), 100_000, 40), None);
+    assert_eq!(b.sent.len(), 1);
+}
+
+#[test]
+fn short_residual_is_required_for_the_highest_rate() {
+    let t = Instant::now();
+    let mut b = Burst::new(t);
+    for _ in 0..40 {
+        b.feedback(t, Duration::from_micros(1850));
+    }
+    let mut now = t + Duration::from_millis(18);
+    assert_eq!(b.rate(now, 100_000, 75, 82), 300);
+    for _ in 0..18 {
+        b.feedback(now, Duration::from_micros(950));
+    }
+    now += Duration::from_millis(18);
+    assert_eq!(b.rate(now, 130_000, 75, 82), 450);
+    b.feedback(now, Duration::from_millis(3));
+    now += Duration::from_millis(18);
+    assert_eq!(b.rate(now, 100_000, 75, 82), 150);
+    b.pause(now);
+    now += Duration::from_millis(18);
+    assert_eq!(b.rate(now, 100_000, 75, 82), 82);
 }

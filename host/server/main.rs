@@ -23,11 +23,17 @@ extern "C" fn terminate(_: libc::c_int) {
 }
 enum Event {
     Control(Cmd),
+    Input(Cmd, Instant),
     Ack(u32, Instant),
     Data(u8, Vec<u8>),
     Frame(u32, Frame),
     Failed(u32, String),
     End,
+}
+impl Event {
+    fn blocks_input(&self) -> bool {
+        !matches!(self, Event::Ack(..) | Event::Control(Cmd::Probe))
+    }
 }
 fn rotate(ticket: &str, mode: &str, init: bool) -> Result<()> {
     ensure!(
@@ -88,6 +94,9 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
             let msg = match kind {
                 CONTROL => match serde_json::from_slice(&b) {
                     Ok(Cmd::Ack(id)) => Event::Ack(id, Instant::now()),
+                    Ok(c @ (Cmd::Key(..) | Cmd::Mouse(..) | Cmd::Release)) => {
+                        Event::Input(c, Instant::now())
+                    }
                     Ok(c) => Event::Control(c),
                     Err(_) => break,
                 },
@@ -130,6 +139,7 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
     let mut last = Instant::now();
     let mut first = true;
     let mut previous = (String::new(), 0, false);
+    let mut deferred = std::collections::VecDeque::with_capacity(4);
     let mut refresh = Instant::now() - Duration::from_secs(1);
     loop {
         if TERMINATING.load(Ordering::Relaxed) {
@@ -138,12 +148,15 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
             bail!("此会话已结束，桌面可能已被其他客户端接管");
         }
         let mut restart = false;
-        let event = rx.recv_timeout(Duration::from_millis(250));
+        let event = match deferred.pop_front() {
+            Some(event) => Ok(event),
+            None => rx.recv_timeout(Duration::from_millis(250)),
+        };
         match event {
             Ok(Event::End | Event::Control(Cmd::Quit)) => break,
+            Ok(Event::Input(c, at)) => input.dispatch(c, at, trace),
             Ok(Event::Ack(id, at)) => link.ack(id, at),
             Ok(Event::Control(c)) => match c {
-                Cmd::Key(..) | Cmd::Mouse(..) | Cmd::Release => input.handle(c),
                 Cmd::Rotate(m) => {
                     input.handle(Cmd::Release);
                     drop(cap.take());
@@ -207,7 +220,25 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
             Ok(Event::Frame(e, f)) if epoch == e => {
                 input.size = (f.m.w, f.m.h);
                 first = false;
-                link.send_frame(out, f)?;
+                // ACKs and probe replies do not change input state. Preserve
+                // ordering with all other commands, including paste and rotate.
+                let mut barrier = deferred.iter().any(Event::blocks_input);
+                link.send_frame(out, f, |until| {
+                    while let Some(remaining) = until.checked_duration_since(Instant::now()) {
+                        if barrier || deferred.len() >= 4 || TERMINATING.load(Ordering::Relaxed) {
+                            thread::sleep(remaining);
+                            break;
+                        }
+                        match rx.recv_timeout(remaining) {
+                            Ok(Event::Input(c, at)) => input.dispatch(c, at, trace),
+                            Ok(other) => {
+                                barrier = other.blocks_input();
+                                deferred.push_back(other);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })?;
                 last = Instant::now();
                 let state = (name.clone(), link.budget, link.udp);
                 if state != previous {
@@ -284,4 +315,18 @@ fn main() -> Result<()> {
         let _ = control(&out, &Cmd::Error(e.to_string()));
     }
     result
+}
+
+#[test]
+fn input_barriers_preserve_control_order() {
+    assert!(!Event::Ack(7, Instant::now()).blocks_input());
+    assert!(!Event::Control(Cmd::Probe).blocks_input());
+    for event in [
+        Event::Data(PASTE, vec![1]),
+        Event::Control(Cmd::Rotate("portrait".into())),
+        Event::Control(Cmd::Quit),
+        Event::End,
+    ] {
+        assert!(event.blocks_input());
+    }
 }

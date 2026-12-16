@@ -1,4 +1,4 @@
-DeskLink 2.2.0 · Apple Silicon · macOS 13 及以上
+DeskLink 2.3.0 · Apple Silicon · macOS 13 及以上
 
 连接 Linux 桌面
 
