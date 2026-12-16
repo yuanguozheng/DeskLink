@@ -1,11 +1,22 @@
 pub mod files;
+pub mod link;
 #[cfg(target_os = "macos")]
 #[path = "../client/mac/mod.rs"]
 pub mod mac;
+#[cfg(any(windows, target_os = "macos", test))]
+#[cfg_attr(all(test, target_os = "linux"), allow(dead_code))]
+#[path = "../host/portable/mod.rs"]
+pub mod portable;
+#[cfg(any(target_os = "macos", test))]
+#[path = "../client/mac/resume.rs"]
+mod resume;
 #[path = "../client/session.rs"]
 pub mod session;
 pub mod traffic;
 pub mod video;
+#[cfg(windows)]
+#[path = "../client/windows/mod.rs"]
+pub mod windows;
 pub mod wire;
 #[cfg(all(target_os = "macos", feature = "apple-static", not(test)))]
 #[export_name = "main"]

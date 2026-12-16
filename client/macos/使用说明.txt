@@ -1,4 +1,4 @@
-DeskLink 2.3.2 · Apple Silicon · macOS 13 及以上
+DeskLink 2.4.0 · Apple Silicon · macOS 13 及以上
 
 连接 Linux 桌面
 
@@ -55,3 +55,14 @@ DESKLINK_CLIPBOARD=0 DESKLINK_MBPS=55 ./DeskLink.command --host alice@desktop.lo
 如果 4K H.265 画面错位，可尝试 DESKLINK_BANDS=0 ./DeskLink.command 关闭分列编码。
 DESKLINK_SCROLL=0 ./DeskLink.command 会同时关闭滚动对齐和分列编码。
 连接失败时，从终端启动查看报错，检查 SSH 登录、主机安装目录和 KDE X11 登录状态。
+
+连接 Windows 与 Mac 主机
+
+连接 Windows 使用 win://alice@desktop.local，连接 Mac 使用 mac://alice@desktop.local。
+连接 Linux 继续使用原地址。新主机保持当前主屏方向，支持键鼠、文本剪贴板和文件，不支持声音。
+
+将这台 Mac 作为主机
+
+把 DeskLink 文件夹放到 ~/DeskLink，开启系统「远程登录」。准备好 FFmpeg，可通过 brew install ffmpeg 安装。
+在当前桌面运行 DeskLink-Server.command，按系统提示允许录屏、辅助功能并重新启动主机程序。
+用当前登录用户通过 SSH 连接。保持服务器窗口打开，关闭窗口结束共享。

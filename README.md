@@ -1,17 +1,14 @@
 # DeskLink
 
-DeskLink 是一款从 Mac 操作 Linux 桌面的远程桌面工具。它连接已登录的 KDE X11 会话，保留当前打开的窗口。Linux 显示器上也能看到远程操作。
+DeskLink 远程操作已登录的桌面，保留当前打开的窗口。Windows 和 macOS 可作为主机或客户端，Linux 提供 KDE X11 主机。SSH 负责登录，视频可自动切换到加密 UDP。
 
-客户端通过 SSH 启动主机程序。视频默认使用 H.265，也可以切换到 H.264。支持键鼠操作、双向剪贴板、文件传输和系统声音。
+| 平台 | 主机 | 客户端 |
+| --- | --- | --- |
+| Linux x86-64 | KDE X11、systemd 用户服务 | 命令行探测 |
+| macOS 13+ Apple Silicon | AVFoundation、FFmpeg、Quartz | AppKit、VideoToolbox、Metal |
+| Windows x64 | Win32、FFmpeg、SendInput | Win32、FFmpeg |
 
-## 系统要求
-
-| 设备 | 要求 |
-| --- | --- |
-| Linux 主机 | x86-64、KDE X11、systemd 用户服务，可通过 SSH 登录桌面所属的账号 |
-| Mac 客户端 | Apple Silicon、macOS 13 或更高版本，构建时需要 Xcode 命令行工具 |
-
-目前没有 Windows 客户端。[Windows 移植进度](docs/windows.md)
+[Windows 和 Mac 主机与客户端安装指南](docs/windows.md) 包括依赖、授权、地址和功能边界。Windows 使用 `win://alice@desktop.local`，Mac 使用 `mac://alice@desktop.local`，Linux 直接输入 `alice@desktop.local`。新主机在当前桌面手动启动，Linux 主机仍由 SSH 按需启动。
 
 ## 从源码安装
 
@@ -42,7 +39,7 @@ make client
 
 也可以[从 Linux 调用 Mac 构建和打包](docs/technical.md#构建与安装)。应用使用本地签名，未经 Apple 公证。
 
-## 第一次连接
+## 从 Mac 第一次连接 Linux
 
 1. 在 Mac 终端运行 `ssh alice@desktop.local`，用你的 Linux 用户名和主机地址替换示例。核对主机指纹，确认能登录后输入 `exit`。直接打开应用时，建议先配置 SSH 密钥或 SSH agent。
 2. 打开 `dist/DeskLink/DeskLink.command`，输入刚才用的 `alice@desktop.local`。也可以填 IPv4、IPv6 地址或 SSH 别名。省略用户名时，DeskLink 使用系统 SSH 的登录设置。
@@ -50,7 +47,7 @@ make client
 
 要保存常用地址，编辑客户端目录里的 `desklink-hosts.txt`，每行一个。多个地址会按顺序尝试。不要把个人地址填进源码里的模板。
 
-## 常用操作
+## Mac 连接 Linux 的常用操作
 
 | 操作 | 方法 |
 | --- | --- |

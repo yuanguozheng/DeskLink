@@ -3,3 +3,5 @@
 # alice@192.0.2.10
 # alice@[2001:db8::10]
 # my-desktop
+# win://alice@windows.local
+# mac://alice@mac.local

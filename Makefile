@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := all
 -include local.mk
 export DESKLINK_DEV_ROOT DESKLINK_BUILD_MAC
-.PHONY: all client host server grab session test test-session test-takeover test-quality test-cpu test-x11 check-windows package
+.PHONY: windows all client host server grab session test test-session test-takeover test-quality test-cpu test-x11 check-windows package
 
 all: client host
 
@@ -9,6 +9,7 @@ client:
 	bash scripts/build-macos.sh
 	python3 scripts/verify-macos.py
 	zsh -n dist/DeskLink/DeskLink.command
+	zsh -n dist/DeskLink/DeskLink-Server.command
 
 host: server grab session
 
@@ -56,3 +57,6 @@ check-windows:
 
 package: test all
 	bash scripts/package.sh
+
+windows:
+	bash scripts/build-windows.sh

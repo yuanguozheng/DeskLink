@@ -12,11 +12,43 @@ use std::{
 };
 pub type Progress<'a> = dyn FnMut(usize, usize, u64, u64) -> Result<()> + 'a;
 fn valid(n: &str) -> bool {
+    #[cfg(windows)]
+    if !windows_name(n) {
+        return false;
+    }
     !n.is_empty()
         && n.len() <= 255
         && n != "."
         && n != ".."
         && !n.chars().any(|c| c.is_control() || "/\\:".contains(c))
+}
+#[cfg(any(windows, test))]
+fn windows_name(n: &str) -> bool {
+    let stem = n
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    !n.ends_with([' ', '.'])
+        && !n.contains(['<', '>', '"', '|', '?', '*'])
+        && !matches!(
+            stem.as_str(),
+            "AUX" | "PRN" | "NUL" | "CON" | "CONIN$" | "CONOUT$"
+        )
+        && !["COM", "LPT"].iter().any(|s| {
+            stem.strip_prefix(s)
+                .is_some_and(|tail| tail.chars().count() == 1 && "0123456789¹²³".contains(tail))
+        })
+}
+#[test]
+fn windows_paths() {
+    for n in [
+        "con.txt", "AUX", "lpt2.pdf", "COM¹", "foo.", "bar ", "q?", "foo|cmd",
+    ] {
+        assert!(!windows_name(n));
+    }
+    assert!(windows_name("测试 123.zip"));
 }
 fn transfer(
     r: &mut impl Read,
@@ -100,10 +132,11 @@ impl Drop for Partial {
     }
 }
 pub fn downloads() -> Result<PathBuf> {
-    Ok(
-        PathBuf::from(std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME"))?)
-            .join("Downloads/DeskLink"),
+    Ok(PathBuf::from(
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            .ok_or_else(|| anyhow::anyhow!("home directory"))?,
     )
+    .join("Downloads/DeskLink"))
 }
 pub fn receive_files(r: &mut impl Read, dir: &Path, notify: &mut Progress) -> Result<Vec<PathBuf>> {
     let mut two = [0; 2];
@@ -111,6 +144,15 @@ pub fn receive_files(r: &mut impl Read, dir: &Path, notify: &mut Progress) -> Re
     let count = be16(&two) as usize;
     ensure!(count <= 256, "too many files");
     let mut names = vec![];
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        for path in dir.ancestors().take(2) {
+            if let Ok(m) = path.symlink_metadata() {
+                ensure!(m.file_attributes() & 0x400 == 0, "接收目录不能是重解析点");
+            }
+        }
+    }
     fs::create_dir_all(dir)?;
     ensure!(dir.symlink_metadata()?.is_dir(), "无效的接收目录");
     for i in 0..count {

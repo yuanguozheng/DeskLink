@@ -1,4 +1,6 @@
-# DeskLink 2.3 技术说明
+# DeskLink 2.4 技术说明
+
+下面主要说明 Linux 主机及 Mac 客户端。[Windows 双端与 Mac 主机](windows.md) 使用独立的桌面进程。
 
 帧间隔调节、UDP 加速及逐帧日志见 [Mac 帧间隔与链路耗时](presentation.md)。
 

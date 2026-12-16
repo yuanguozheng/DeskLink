@@ -3,6 +3,8 @@
 mod objc;
 mod decode;
 mod keys;
+#[path = "../../host/portable/mac.rs"]
+pub(crate) mod platform;
 mod render;
 mod share;
 use self::{
@@ -48,6 +50,9 @@ struct App {
     board: Clipboard,
     audio: Audio,
     recovering: bool,
+    watch: crate::resume::Watch,
+    frames: render::Frames,
+    activity: Option<(u32, Instant)>,
     flags: usize,
     wheel: [f64; 2],
     rotation: String,
@@ -94,7 +99,7 @@ fn chooser(app: Id, o: &mut Options) -> bool {
     say!(
         alert,
         "setInformativeText:",
-        ns("输入用户名@主机、IP 或 SSH 别名。多个地址用逗号分隔。请只连接你信任的电脑。")
+        ns("Linux 直接输入用户名@主机。Windows 加 win:// 前缀，Mac 加 mac:// 前缀。多个地址用逗号分隔。")
     );
     let field = get!(alloc("NSTextField"), "initWithFrame:", rect(400., 26.));
     say!(
@@ -250,7 +255,7 @@ impl App {
             }
             10..=13 => self.cmd(Cmd::Codec(["fast", "cpu", "va", "hevc"][tag - 10].into())),
             14 | 15 => self.cmd(Cmd::Auto(tag == 14)),
-            16 => self.cmd(Cmd::Refresh),
+            16 => self.reset_video("manual"),
             19 => {
                 if let Some(paths) = share::choose() {
                     let _ = self.tx.send(Action::Files(Some(paths)));
@@ -295,8 +300,55 @@ impl App {
             say!(self.app, "postEvent:atStart:", wake, true)
         }
     }
+    fn reset_video(&self, reason: &str) {
+        let mut stats = self.stats.lock().unwrap();
+        stats.generation += 1;
+        eprintln!("video_resume reason={reason} generation={} received={} decoded={} submitted={} skips={} errors={}",stats.generation,stats.received,stats.decoded,stats.count,stats.skips,stats.failures);
+        drop(stats);
+        self.cmd(Cmd::Refresh);
+    }
+    fn check_video(&mut self, now: Instant) {
+        if self.probe > 0 {
+            return;
+        }
+        let active = yes!(self.win, "isKeyWindow")
+            && !yes!(self.win, "isMiniaturized")
+            && !yes!(self.app, "isHidden")
+            && get!(self.win, "occlusionState") & 2 != 0;
+        let count = self.stats.lock().unwrap().count;
+        if let Some(reason) = self.watch.tick(now, active, self.recovering, count) {
+            let recent = self.activity.is_some_and(|(_, at)| {
+                now.saturating_duration_since(at) < Duration::from_millis(1250)
+            });
+            if self.watch.rebuild(recent) {
+                let replacement = new("AVSampleBufferDisplayLayer");
+                if replacement != 0 {
+                    self.stats.lock().unwrap().pipeline += 1;
+                    let tx = class("CATransaction");
+                    say!(tx, "begin");
+                    say!(tx, "setDisableActions:", true);
+                    say!(replacement, "setFrame:", invoke!(Rect, self.view, "bounds"));
+                    say!(get!(self.view, "layer"), "addSublayer:", replacement);
+                    say!(self.layer, "removeFromSuperlayer");
+                    self.layer = replacement;
+                    say!(tx, "commit");
+                    eprintln!("video_rebuild last_rx={}", self.activity.unwrap().0);
+                    render::render(
+                        self.frames.clone(),
+                        self.tx.clone(),
+                        self.stats.clone(),
+                        replacement,
+                    );
+                }
+            }
+            self.reset_video(reason);
+        }
+    }
     fn tick(&mut self) {
         let now = Instant::now();
+        if self.watch.due(now) {
+            self.check_video(now);
+        }
         let bounds = invoke!(Rect, self.view, "bounds");
         if bounds.size.w != self.size.w || bounds.size.h != self.size.h {
             self.size = bounds.size;
@@ -362,7 +414,9 @@ impl App {
                         return;
                     }
                 }
+                Update::VideoActivity(id, at) => self.activity = Some((id, at)),
                 Update::Recovering(waiting) => {
+                    self.activity = None;
                     self.recovering = waiting;
                     self.started = now;
                     self.flags = 0;
@@ -516,7 +570,15 @@ extern "C" fn dispatch(_: Id, s: Id, e: Id) {
                     "deskTick:" => a.tick(),
                     "deskAction:" => a.action(e),
                     "windowWillClose:" | "applicationWillTerminate:" => a.quit(),
-                    "windowDidResignKey:" => a.release(),
+                    "windowDidResignKey:" => {
+                        a.release();
+                        a.check_video(Instant::now());
+                    }
+                    "windowDidBecomeKey:"
+                    | "windowDidChangeOcclusionState:"
+                    | "windowDidDeminiaturize:"
+                    | "windowDidMiniaturize:"
+                    | "applicationDidBecomeActive:" => a.check_video(Instant::now()),
                     "keyUp:" | "keyDown:" | "flagsChanged:" => a.key(name, e),
                     _ => a.mouse(name, e),
                 }
@@ -543,6 +605,11 @@ fn register() -> Id {
             "windowWillClose:",
             "applicationWillTerminate:",
             "windowDidResignKey:",
+            "windowDidBecomeKey:",
+            "windowDidChangeOcclusionState:",
+            "windowDidDeminiaturize:",
+            "windowDidMiniaturize:",
+            "applicationDidBecomeActive:",
             "keyDown:",
             "keyUp:",
             "flagsChanged:",
@@ -648,7 +715,8 @@ pub fn run(mut o: Options) -> Result<()> {
         frames,
     } = Client::open(o);
     let stats = Arc::new(Mutex::new(Stats::default()));
-    render::render(frames, tx.clone(), stats.clone(), layer);
+    let frames = Arc::new(Mutex::new(frames));
+    render::render(frames.clone(), tx.clone(), stats.clone(), layer);
     let now = Instant::now();
     let a = App {
         app,
@@ -661,6 +729,9 @@ pub fn run(mut o: Options) -> Result<()> {
         board,
         audio: Audio::default(),
         recovering: false,
+        watch: crate::resume::Watch::new(now),
+        frames,
+        activity: None,
         flags: 0,
         wheel: [0.; 2],
         rotation,

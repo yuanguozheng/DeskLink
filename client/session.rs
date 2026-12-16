@@ -20,8 +20,22 @@ pub fn setting(name: &str) -> String {
         .or_else(|_| std::env::var(format!("X870_{name}")))
         .unwrap_or_default()
 }
+// Prefixes select a fixed remote entry point, never a caller-supplied command.
+fn destination(s: &str) -> (&str, Option<&'static str>) {
+    if let Some(h) = s.strip_prefix("win://") {
+        (h, Some(r".\DeskLink\DeskLink.exe"))
+    } else if let Some(h) = s.strip_prefix("mac://") {
+        (
+            h,
+            Some("exec ./DeskLink/DeskLink.app/Contents/MacOS/DeskLink"),
+        )
+    } else {
+        (s, None)
+    }
+}
 // SSH accepts a login name. UDP needs only the network address.
 fn udp_host(destination: &str) -> &str {
+    let destination = self::destination(destination).0;
     destination.split_once('@').map_or(destination, |(_, h)| h)
 }
 pub fn hosts(list: &str) -> Result<Vec<String>> {
@@ -30,8 +44,9 @@ pub fn hosts(list: &str) -> Result<Vec<String>> {
         .lines()
         .flat_map(|l| l.split('#').next().unwrap().split(','))
     {
-        let destination = s.trim();
-        if destination.is_empty() {
+        let full = s.trim();
+        let (destination, _) = destination(full);
+        if full.is_empty() {
             continue;
         }
         let valid = |v: &str| {
@@ -46,7 +61,7 @@ pub fn hosts(list: &str) -> Result<Vec<String>> {
                 "SSH 用户名无效，请使用 用户名@主机 或 SSH 别名"
             );
         }
-        let mut h = udp_host(destination);
+        let mut h = destination.split_once('@').map_or(destination, |(_, h)| h);
         if h.starts_with('[') && h.ends_with(']') && h.contains(':') {
             h = &h[1..h.len() - 1]
         }
@@ -65,6 +80,7 @@ pub fn hosts(list: &str) -> Result<Vec<String>> {
             Some((user, _)) => format!("{user}@{h}"),
             None => h.to_string(),
         };
+        let target = format!("{}{target}", &full[..full.len() - destination.len()]);
         if !out.contains(&target) {
             out.push(target)
         }
@@ -151,6 +167,7 @@ pub enum Update {
     Info(String),
     Closed(String),
     Recovering(bool),
+    VideoActivity(u32, Instant),
     Clipboard(bool, Vec<u8>),
     Sound(Vec<u8>),
     FilesDone(String),
@@ -198,7 +215,17 @@ fn ssh(host: &str) -> Command {
     ssh_session(host, false)
 }
 fn ssh_session(host: &str, retry: bool) -> Command {
-    let mut c = Command::new(std::env::var_os("DESKLINK_SSH").unwrap_or("/usr/bin/ssh".into()));
+    #[cfg(windows)]
+    let ssh = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into()))
+        .join("System32/OpenSSH/ssh.exe");
+    #[cfg(not(windows))]
+    let ssh = PathBuf::from("/usr/bin/ssh");
+    let mut c = Command::new(
+        std::env::var_os("DESKLINK_SSH")
+            .map(PathBuf::from)
+            .unwrap_or(ssh),
+    );
+    let (host, bridge) = destination(host);
     if retry {
         // Never prompt for credentials in the background.
         c.args(["-o", "BatchMode=yes"]);
@@ -221,8 +248,8 @@ fn ssh_session(host: &str, retry: bool) -> Command {
         "ForwardX11=no",
         "--",
         host,
-        "exec",
     ]);
+    c.arg(bridge.unwrap_or("exec"));
     c.stdin(Stdio::piped()).stdout(Stdio::piped());
     c
 }
@@ -239,7 +266,11 @@ fn transfer(
 ) -> Result<()> {
     let rate = setting("FILE_MBPS").parse::<u32>().unwrap_or(870).min(2500);
     let mut c = ssh(&host);
-    c.arg(remote("desklink-media")).args(["files", &ticket]);
+    if destination(&host).1.is_some() {
+        c.arg("--bridge-files");
+    } else {
+        c.arg(remote("desklink-media")).args(["files", &ticket]);
+    }
     let mut p = Ssh(c.spawn()?);
     let mut w = p.0.stdin.take().unwrap();
     let mut r = p.0.stdout.take().unwrap();
@@ -472,14 +503,18 @@ fn connect(
         } else {
             host = targets
                 .next()
-                .context("无法连接，请检查 SSH 登录、DeskLink 安装路径和 Linux 桌面登录状态")?;
+                .context("无法连接，请检查 SSH、DeskLink 安装路径和主机桌面是否就绪")?;
             let _ = ui.send(Update::Info(format!("正在连接 {host}")));
         }
         let ticket = format!("x870.{:08x}", u32::from_be_bytes(random()?));
-        let mut p = Ssh(ssh_session(&host, retry.is_some())
-            .arg(remote("desklink-video-session"))
-            .args(["open", &ticket, "49215"])
-            .spawn()?);
+        let mut cmd = ssh_session(&host, retry.is_some());
+        if destination(&host).1.is_some() {
+            cmd.arg("--bridge");
+        } else {
+            cmd.arg(remote("desklink-video-session"))
+                .args(["open", &ticket, "49215"]);
+        }
+        let mut p = Ssh(cmd.spawn()?);
         let r = p.0.stdout.take().unwrap();
         let out = output(p.0.stdin.take().unwrap());
         let Ok((mut r, mut greeting)) = greet(r) else {
@@ -679,6 +714,8 @@ fn receive(
     let mut early = Vec::<(u32, u16, Vec<u8>)>::new();
     let mut latest = 0;
     let mut needs_key = true;
+    let mut retry_key = Instant::now();
+    let mut pulse = Instant::now();
     let mut last = Instant::now();
     loop {
         let timeout = if pending.is_empty() {
@@ -760,6 +797,7 @@ fn receive(
                     pending.pop_front();
                     needs_key = true;
                     control(out, &Cmd::Loss)?;
+                    retry_key = Instant::now();
                     continue;
                 }
                 if !a.asked && elapsed >= Duration::from_millis(3) {
@@ -770,8 +808,19 @@ fn receive(
             }
             let mut f = pending.pop_front().unwrap().frame;
             last = Instant::now();
+            if last.duration_since(pulse) >= Duration::from_millis(500) {
+                pulse = last;
+                let _ = ui.send(Update::VideoActivity(f.m.id, last));
+            }
             control(out, &Cmd::Ack(f.m.id))?;
             if needs_key && !f.m.key {
+                // A dropped or throttled refresh must not leave the client
+                // acknowledging predicted frames forever with an empty display.
+                if retry_key.elapsed() >= Duration::from_millis(750) {
+                    eprintln!("video_key_retry id={}", f.m.id);
+                    control(out, &Cmd::Refresh)?;
+                    retry_key = Instant::now();
+                }
                 continue;
             }
             f.arrived = last;
@@ -785,6 +834,7 @@ fn receive(
                 }
                 Err(mpsc::TrySendError::Full(_)) => {
                     needs_key = true;
+                    retry_key = Instant::now();
                     control(out, &Cmd::Refresh)?
                 }
                 Err(_) => return Ok(()),
@@ -846,6 +896,13 @@ fn probe(o: Options) -> Result<()> {
 }
 pub fn entry() -> i32 {
     let result = (|| -> Result<()> {
+        #[cfg(any(windows, target_os = "macos"))]
+        match std::env::args().nth(1).as_deref() {
+            Some("--server") => return crate::portable::serve(),
+            Some("--bridge") => return crate::portable::bridge(false),
+            Some("--bridge-files") => return crate::portable::bridge(true),
+            _ => (),
+        }
         let o = Options::parse()?;
         if o.probe > 0 {
             return probe(o);
@@ -854,8 +911,12 @@ pub fn entry() -> i32 {
         {
             crate::mac::run(o)
         }
-        #[cfg(not(target_os = "macos"))]
-        bail!("请在 macOS 运行查看器，或使用 --probe 120")
+        #[cfg(windows)]
+        {
+            crate::windows::run(o)
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        bail!("请在 macOS 或 Windows 运行查看器，或使用 --probe 120")
     })();
     if let Err(e) = result {
         eprintln!("DeskLink: {e:#}");
@@ -903,6 +964,21 @@ fn ssh_destinations() {
             destination.as_str()
         );
         assert_eq!(udp_host(destination), address);
+    }
+    for h in ["mac://alice@host", "win://alice@host"] {
+        assert_eq!(hosts(h).unwrap(), [h]);
+        assert_eq!(udp_host(h), "host");
+        assert!(ssh(h).get_args().any(|v| v == "alice@host"));
+    }
+    for bad in [
+        "win://",
+        "mac://-o",
+        "win://a@b & whoami",
+        "mac://foo/bar",
+        "http://foo",
+        "mac://win://a",
+    ] {
+        assert!(hosts(bad).is_err());
     }
     assert!(hosts(include_str!("macos/desklink-hosts.txt")).is_err());
 }
@@ -1038,6 +1114,9 @@ mod tests {
             .unwrap();
         assert_eq!(next(), Cmd::Missing(2, vec![0, 1]));
         assert_eq!(next(), Cmd::Loss);
+        // The initial key request is lost. Predicted frames are still ACKed,
+        // so relying on the overall 12-second network timeout would hang.
+        thread::sleep(Duration::from_millis(800));
         for id in [3, 4] {
             m.id = id;
             m.key = id == 4;
@@ -1046,6 +1125,10 @@ mod tests {
             b.push(0);
             tx.send(Incoming::Message(VIDEO, b)).unwrap();
             assert_eq!(next(), Cmd::Ack(id));
+            if id == 3 {
+                assert_eq!(next(), Cmd::Refresh);
+                assert!(fr.try_recv().is_err());
+            }
         }
         assert_eq!(fr.recv().unwrap().m.id, 4);
         tx.send(Incoming::End).unwrap();

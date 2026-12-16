@@ -14,6 +14,10 @@ use std::{
 };
 #[derive(Default)]
 pub struct Stats {
+    pub pipeline: u64,
+    pub generation: u64,
+    pub received: u64,
+    pub decoded: u64,
     pub size: Size,
     pub count: u64,
     pub bytes: u64,
@@ -23,6 +27,7 @@ pub struct Stats {
     pub gaps: Vec<u64>,
 }
 struct Ready {
+    generation: u64,
     image: Owned,
     meta: Meta,
     arrived: Instant,
@@ -39,11 +44,13 @@ fn interactive() {
     }
 }
 
-pub fn render(rx: Receiver<Frame>, tx: Sender<Action>, stats: Arc<Mutex<Stats>>, layer: Id) {
+pub type Frames = Arc<Mutex<Receiver<Frame>>>;
+pub fn render(rx: Frames, tx: Sender<Action>, stats: Arc<Mutex<Stats>>, layer: Id) {
     // The VT callback is synchronous. Hand off only the independently retained
     // CMSampleBuffer, never a borrowed block or a Metal command in flight.
     let (images, display) = sync_channel::<Ready>(1);
     let counters = stats.clone();
+    let pipeline = stats.lock().unwrap().pipeline;
     thread::spawn(move || {
         interactive();
         let _pool = Pool::new();
@@ -53,8 +60,31 @@ pub fn render(rx: Receiver<Frame>, tx: Sender<Action>, stats: Arc<Mutex<Stats>>,
         let mut wait_key = true;
         let mut bad = 0;
         let mut previous = 0;
-        while let Ok(f) = rx.recv() {
-            if f.m.id <= previous {
+        let mut generation = 0;
+        loop {
+            // Never hold the receiver lock while inside VT, Metal or AVFoundation.
+            let msg = {
+                let q = rx.lock().unwrap();
+                if counters.lock().unwrap().pipeline != pipeline {
+                    break;
+                }
+                q.recv_timeout(Duration::from_millis(100))
+            };
+            let f = match msg {
+                Ok(f) => f,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => break,
+            };
+            let requested = {
+                let mut s = counters.lock().unwrap();
+                if s.pipeline != pipeline {
+                    break;
+                }
+                s.received += 1;
+                s.generation
+            };
+            if f.m.id <= previous || generation != requested {
+                generation = requested;
                 // A fresh SSH session restarts numbering and presentation times.
                 decoder = Decoder::default();
                 parser = Parser::default();
@@ -72,6 +102,9 @@ pub fn render(rx: Receiver<Frame>, tx: Sender<Action>, stats: Arc<Mutex<Stats>>,
                 shifted = rows.is_some();
                 decoder.decode(&parser, &data, rows, &f)
             });
+            if counters.lock().unwrap().pipeline != pipeline {
+                break;
+            }
             let (image, vt) = match result {
                 Ok(img) => img,
                 Err(e) => {
@@ -102,7 +135,9 @@ pub fn render(rx: Receiver<Frame>, tx: Sender<Action>, stats: Arc<Mutex<Stats>>,
                     begin.elapsed().as_secs_f64() * 1000.
                 );
             }
+            counters.lock().unwrap().decoded += 1;
             let frame = Ready {
+                generation,
                 image,
                 meta: f.m,
                 arrived: f.arrived,
@@ -128,6 +163,11 @@ pub fn render(rx: Receiver<Frame>, tx: Sender<Action>, stats: Arc<Mutex<Stats>>,
         } else {
             layer
         };
+        let supports_flush = yes!(
+            output,
+            "respondsToSelector:",
+            sel("requiresFlushToResumeDecoding")
+        );
         let mut cadence = Cadence::default();
         let trace = setting("TRACE") == "1";
         let epoch = Instant::now();
@@ -140,6 +180,7 @@ pub fn render(rx: Receiver<Frame>, tx: Sender<Action>, stats: Arc<Mutex<Stats>>,
         let mut last = None;
         let mut recent = Vec::with_capacity(300);
         while let Ok(Ready {
+            generation,
             image,
             meta,
             arrived,
@@ -160,19 +201,40 @@ pub fn render(rx: Receiver<Frame>, tx: Sender<Action>, stats: Arc<Mutex<Stats>>,
             wait_until(deadline);
             let late = Instant::now();
             last_id = meta.id;
-            if reset || get!(output, "status") == 2 {
+            {
+                let s = stats.lock().unwrap();
+                if s.pipeline != pipeline {
+                    break;
+                }
+                if s.generation != generation {
+                    continue;
+                }
+            }
+            let required = supports_flush && yes!(output, "requiresFlushToResumeDecoding");
+            if reset || required || get!(output, "status") == 2 {
+                if reset {
+                    busy = 0;
+                    last = None;
+                    recent.clear();
+                }
+                if required || (reset && generation > 0) {
+                    eprintln!(
+                        "video_flush generation={generation} frame={} required={required}",
+                        meta.id
+                    );
+                }
                 say!(output, "flush")
             }
             if !yes!(output, "isReadyForMoreMediaData") {
                 busy += 1;
                 if busy >= 3 {
                     say!(output, "flush");
-                    busy = 0
+                    busy = usize::from(!yes!(output, "isReadyForMoreMediaData"))
                 }
             } else {
                 busy = 0
             }
-            if !reset && (arrived.elapsed() > Duration::from_millis(34) || busy > 0) {
+            if (!reset && arrived.elapsed() > Duration::from_millis(34)) || busy > 0 {
                 let mut s = stats.lock().unwrap();
                 s.skips += 1;
                 if s.skips <= 5 || s.skips % 120 == 0 {
@@ -199,6 +261,9 @@ pub fn render(rx: Receiver<Frame>, tx: Sender<Action>, stats: Arc<Mutex<Stats>>,
                 println!("{line}");
             }
             let mut s = stats.lock().unwrap();
+            if s.pipeline != pipeline {
+                break;
+            }
             s.size = Size {
                 w: meta.w as f64,
                 h: meta.h as f64,
@@ -223,6 +288,8 @@ pub fn render(rx: Receiver<Frame>, tx: Sender<Action>, stats: Arc<Mutex<Stats>>,
                 }
             }
         }
+        // Release the +1 from new(). The view separately retains its current sublayer.
+        say!(layer, "release");
     });
 }
 

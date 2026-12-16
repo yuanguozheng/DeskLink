@@ -18,7 +18,7 @@ for package in tomllib.loads((root/"Cargo.lock").read_text())["package"]:
     directory = next(registry.glob(f"*/{name}-{version}"), None)
     if not directory:
         raise RuntimeError(f"Missing source for {label}")
-    licenses = sorted(directory.glob("LICENSE*"))
+    licenses = sorted(path for path in directory.iterdir() if path.is_file() and path.name.lower().startswith("license"))
     if not licenses:
         raise RuntimeError(f"Please check notices for {label}")
     packages.append(f"{label}  https://crates.io/crates/{name}/{version}")

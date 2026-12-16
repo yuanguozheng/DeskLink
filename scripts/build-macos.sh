@@ -24,5 +24,5 @@ else
     mv "$bin.next" "$bin"
 fi
 install -m 644 "client/macos/$app/Info.plist" "$out/$app/"
-install -m 755 client/macos/DeskLink.command "$out/"
+install -m 755 client/macos/DeskLink.command client/macos/DeskLink-Server.command "$out/"
 install -m 644 LICENSE NOTICE ThirdPartyNotices.txt client/macos/{desklink-hosts.txt,使用说明.txt} "$out/"
