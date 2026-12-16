@@ -6,6 +6,8 @@
 
 ## 构建与安装
 
+Linux 图形客户端、GPU 路径和验证命令见 [Linux 说明](linux.md)。
+
 主机使用 x86-64 Linux、Rust 1.86 或更新版本、C++17、CMake、NASM、OpenMP、X11、Xext、Xdamage、Xtst、libyuv 静态库、FFmpeg 8、libva、Vulkan Video 头文件和 libdrm-amdgpu。打包使用 Bash、zsh、Python 3、zip 和 unzip。采集程序使用 -march=native，换 CPU 后请重新构建。开发依赖可用 DESKLINK_DEV_ROOT 指向解开的 usr 目录。可把该变量和 DESKLINK_BUILD_MAC 写入忽略的 local.mk。
 
 运行时需要已有的 KDE X11 登录会话、SSH、systemd 用户管理器、xrandr 和 Python 3。剪贴板与选择器依赖 /usr/bin/python3 的 PyQt6。声音使用 pactl 和 parec。构建完成后，在本机用户目录安装主机端。

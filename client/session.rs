@@ -915,8 +915,16 @@ pub fn entry() -> i32 {
         {
             crate::windows::run(o)
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        bail!("请在 macOS 或 Windows 运行查看器，或使用 --probe 120")
+        #[cfg(all(target_os = "linux", feature = "linux-gui"))]
+        {
+            crate::linux::run(o)
+        }
+        #[cfg(not(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", feature = "linux-gui")
+        )))]
+        bail!("当前构建仅含收流探测，请执行 make linux-client 构建 Linux 图形客户端")
     })();
     if let Err(e) = result {
         eprintln!("DeskLink: {e:#}");

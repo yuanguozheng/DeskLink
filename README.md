@@ -1,20 +1,24 @@
 # DeskLink
 
-DeskLink 远程操作已登录的桌面，保留当前打开的窗口。Windows 和 macOS 可作为主机或客户端，Linux 提供 KDE X11 主机。SSH 负责登录，视频可自动切换到加密 UDP。
+DeskLink 远程操作已登录的桌面，保留当前打开的窗口。Linux、Windows 和 macOS 均可作为主机或客户端。SSH 负责登录，视频可自动切换到加密 UDP。
 
 | 平台 | 主机 | 客户端 |
 | --- | --- | --- |
-| Linux x86-64 | KDE X11、systemd 用户服务 | 命令行探测 |
+| Linux x86-64 | KDE X11、systemd 用户服务 | Qt 6、VA-API、EGL / DMA-BUF、OpenGL |
 | macOS 13+ Apple Silicon | AVFoundation、FFmpeg、Quartz | AppKit、VideoToolbox、Metal |
 | Windows x64 | Win32、FFmpeg、SendInput | Win32、FFmpeg |
 
-[Windows 和 Mac 主机与客户端安装指南](docs/windows.md) 包括依赖、授权、地址和功能边界。Windows 使用 `win://alice@desktop.local`，Mac 使用 `mac://alice@desktop.local`，Linux 直接输入 `alice@desktop.local`。新主机在当前桌面手动启动，Linux 主机仍由 SSH 按需启动。
+[Linux 图形客户端](docs/linux.md) 和 [Windows 与 Mac 双端指南](docs/windows.md) 包括依赖、授权、地址和功能边界。Windows 使用 `win://alice@desktop.local`，Mac 使用 `mac://alice@desktop.local`，Linux 直接输入 `alice@desktop.local`。新主机在当前桌面手动启动，Linux 主机仍由 SSH 按需启动。
 
 ## 从源码安装
 
 两台电脑使用同一版本的源码。先按[构建说明](docs/technical.md#构建与安装)安装依赖。以下命令都在源码根目录运行。
 
 ### Linux
+
+只作为客户端时运行 `make linux-client`，然后运行 `dist/linux-client/DeskLink/desklink`。安装到应用菜单可执行 `dist/linux-client/DeskLink/install-client.sh`。依赖和硬件加速选项见 [Linux 客户端说明](docs/linux.md)。同时构建主机和客户端请运行 `make linux`。
+
+#### Linux 主机
 
 在要远程操作的电脑上编译。编译器会使用本机 CPU 支持的指令，换电脑后建议重新构建。
 
@@ -62,7 +66,7 @@ make client
 
 ## 开发与测试
 
-- [client](client/) 包含 Rust 客户端。连接和文件传输在 [session.rs](client/session.rs)，Mac 窗口、解码、显示和输入在 [mac](client/mac/)。
+- [client](client/) 包含 Rust 客户端。连接和文件传输在 [session.rs](client/session.rs)，平台窗口、硬件解码和输入在 [linux](client/linux/)、[mac](client/mac/) 和 [windows](client/windows/)。
 - [host](host/) 包含 [Rust 服务端](host/server/)、[C++ 桌面采集和编码](host/capture/)、[Python 桌面会话脚本](host/session/)。
 - [internal](internal/) 包含两端共用的通信协议、加密、视频解析和文件校验代码。
 

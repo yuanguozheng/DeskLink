@@ -159,12 +159,21 @@ pub struct Parser {
 impl Parser {
     // Convert Annex B to four-byte length prefixed CoreMedia access units.
     pub fn parse(&mut self, f: &Frame) -> Result<(Vec<u8>, Option<Rows>)> {
+        self.scan(f, true)
+    }
+    // FFmpeg consumes the original Annex B packet. Validate the same metadata
+    // without constructing a second copy of the compressed picture.
+    pub fn rows(&mut self, f: &Frame) -> Result<Option<Rows>> {
+        self.scan(f, false).map(|(_, rows)| rows)
+    }
+    fn scan(&mut self, f: &Frame, convert: bool) -> Result<(Vec<u8>, Option<Rows>)> {
         if self.hevc != f.m.hevc {
             self.params = Default::default();
             self.hevc = f.m.hevc
         }
         let d = &f.data;
-        let mut result = Vec::with_capacity(d.len() + 64);
+        let mut result = Vec::with_capacity(if convert { d.len() + 64 } else { 0 });
+        let mut picture = false;
         let mut row = None;
         let mut it = memchr::memmem::find_iter(d, &[0, 0, 1]).peekable();
         while let Some(p) = it.next() {
@@ -224,12 +233,16 @@ impl Parser {
                 continue;
             }
             if (self.hevc && k <= 31) || (!self.hevc && (1..=5).contains(&k)) {
+                picture = true;
+                if !convert {
+                    continue;
+                }
                 result.extend_from_slice(&(nal.len() as u32).to_be_bytes());
                 result.extend_from_slice(nal)
             }
         }
         ensure!(
-            !result.is_empty()
+            picture
                 && !self.params[1].is_empty()
                 && !self.params[2].is_empty()
                 && (!self.hevc || !self.params[0].is_empty()),
@@ -375,6 +388,7 @@ fn both_codecs() {
         };
         let (n, r) = parser.parse(&f).unwrap();
         assert_eq!(n.len(), 7);
+        assert_eq!(Parser::default().rows(&f).unwrap(), r);
         assert_eq!(r, hevc.then_some(Rows(0, 0, 100, 100, 2, false)));
     }
 }

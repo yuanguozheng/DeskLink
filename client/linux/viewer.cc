@@ -1,0 +1,511 @@
+#include "video.h"
+#include <QActionGroup>
+#include <QBuffer>
+#include <QCheckBox>
+#include <QClipboard>
+#include <QCloseEvent>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QElapsedTimer>
+#include <QFileDialog>
+#include <QFormLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMainWindow>
+#include <QMenuBar>
+#include <QMessageBox>
+#include <QMimeData>
+#include <QOpenGLContext>
+#include <QOpenGLWidget>
+#include <QPushButton>
+#include <QScreen>
+#include <QSpinBox>
+#include <QStatusBar>
+#include <QThread>
+#include <QTimer>
+#include <QVBoxLayout>
+#include <QtWidgets/QApplication>
+#include <cstdio>
+#include <deque>
+#include <mutex>
+
+struct Event {
+  const char *name;
+  int a = 0, b = 0, c = 0, d = 0;
+  QByteArray data{};
+};
+static std::deque<Event> events;
+static void push(Event e) {
+  if (!events.empty() && !strcmp(e.name, "mouse") && !e.c &&
+      !strcmp(events.back().name, "mouse") && !events.back().c)
+    events.pop_back();
+  events.push_back(std::move(e));
+}
+static void textEvent(const char *name, QByteArray data) {
+  push({name, 0, 0, 0, 0, std::move(data)});
+}
+
+class Screen final : public QOpenGLWidget {
+  Renderer renderer;
+  std::mutex mutex;
+  std::unique_ptr<Picture> pending, shown;
+  bool ready = false, dirty = false;
+  int wheelX = 0, wheelY = 0;
+  QElapsedTimer timer;
+  uint64_t count = 0, last = 0;
+  QRect area() const {
+    if (!shown)
+      return {};
+    QSize s(shown->frame->width, shown->frame->height);
+    s.scale(size(), Qt::KeepAspectRatio);
+    return QRect((width() - s.width()) / 2, (height() - s.height()) / 2,
+                 s.width(), s.height());
+  }
+  void clean() {
+    if (!context())
+      return;
+    makeCurrent();
+    renderer.release();
+    doneCurrent();
+    ready = false;
+  }
+  void initializeGL() override {
+    connect(context(), &QOpenGLContext::aboutToBeDestroyed, this,
+            &Screen::clean, Qt::DirectConnection);
+    ready = renderer.init();
+    if (!ready)
+      push({"gl_error"});
+  }
+  void paintGL() override {
+    if (!ready || !shown)
+      return;
+    auto r = area();
+    const auto scale = devicePixelRatioF();
+    if (!renderer.draw(*shown, qRound(r.x() * scale),
+                       qRound((height() - r.y() - r.height()) * scale),
+                       qRound(r.width() * scale), qRound(r.height() * scale))) {
+      ready = false;
+      push({"gl_error"});
+      return;
+    }
+    if (!dirty)
+      return;
+    dirty = false;
+    count++;
+    if (count == 1 || timer.elapsed() >= 1000) {
+      auto f = shown->frame.get();
+      auto fps = 1000. * (count - last) / std::max<qint64>(1, timer.elapsed());
+      QString info = QString("%1×%2 · %3 · %4 fps")
+                         .arg(f->width)
+                         .arg(f->height)
+                         .arg(f->format == AV_PIX_FMT_VAAPI ? "VA-API" : "CPU")
+                         .arg(fps, 0, 'f', 1);
+      textEvent("stats", info.toUtf8());
+      if (last)
+        std::fprintf(stderr, "linux_view submitted=%lu fps=%.2f\n", count, fps);
+      timer.restart();
+      last = count;
+    }
+    if (probe && count == probe) {
+      std::fprintf(stderr, "ui submitted=%lu\n", count);
+      push({"quit"});
+    }
+  }
+  void key(QKeyEvent *e, bool down) {
+    if (e->isAutoRepeat())
+      return;
+    auto k = e->nativeScanCode();
+    if (k >= 8 && k <= 255)
+      push({"key", int(k), down});
+  }
+  bool event(QEvent *e) override {
+    // QWidget normally consumes Tab for focus traversal.
+    if (e->type() == QEvent::KeyPress || e->type() == QEvent::KeyRelease) {
+      key(static_cast<QKeyEvent *>(e), e->type() == QEvent::KeyPress);
+      return true;
+    }
+    return QOpenGLWidget::event(e);
+  }
+  void focusOutEvent(QFocusEvent *e) override {
+    push({"release"});
+    wheelX = wheelY = 0;
+    QOpenGLWidget::focusOutEvent(e);
+  }
+  void showEvent(QShowEvent *e) override {
+    QOpenGLWidget::showEvent(e);
+    if (shown) {
+      update();
+      push({"refresh"});
+    }
+  }
+  void pointer(QPoint pt, int button, bool down) {
+    auto r = area();
+    if (r.width() < 2 || r.height() < 2 || (down && !r.contains(pt)))
+      return;
+    auto norm = [](int p, int n) {
+      return int(std::clamp(p, 0, n - 1) * 65535LL / (n - 1));
+    };
+    push({"mouse", norm(pt.x() - r.left(), r.width()),
+          norm(pt.y() - r.top(), r.height()), button, down});
+  }
+  void button(QMouseEvent *e, bool down) {
+    const int k = e->button() == Qt::LeftButton     ? 1
+                  : e->button() == Qt::MiddleButton ? 2
+                  : e->button() == Qt::RightButton  ? 3
+                                                    : 0;
+    if (k)
+      pointer(e->position().toPoint(), k, down);
+  }
+  void mousePressEvent(QMouseEvent *e) override { button(e, true); }
+  void mouseReleaseEvent(QMouseEvent *e) override { button(e, false); }
+  void mouseMoveEvent(QMouseEvent *e) override {
+    pointer(e->position().toPoint(), 0, false);
+  }
+  void wheelEvent(QWheelEvent *e) override {
+    auto delta = e->angleDelta();
+    if (delta.isNull())
+      delta = e->pixelDelta() * 3;
+    auto axis = [&](int &v, int d, int pos, int neg) {
+      v = std::clamp(v + d, -1200, 1200);
+      while (v >= 120 || v <= -120) {
+        pointer(e->position().toPoint(), v > 0 ? pos : neg, true);
+        v += v > 0 ? -120 : 120;
+      }
+    };
+    axis(wheelY, delta.y(), 4, 5);
+    axis(wheelX, delta.x(), 7, 6);
+  }
+
+public:
+  unsigned probe = qEnvironmentVariableIntValue("DESKLINK_UI_PROBE");
+  explicit Screen(QWidget *p) : QOpenGLWidget(p) {
+    setMouseTracking(true);
+    setFocusPolicy(Qt::StrongFocus);
+    setCursor(Qt::BlankCursor);
+    timer.start();
+  }
+  ~Screen() override {
+    if (context())
+      disconnect(context(), nullptr, this, nullptr);
+    clean();
+  }
+  // One queued wakeup and one replaceable surface. Never enqueue unbounded
+  // AVFrame references while minimized or while the compositor is stalled.
+  void submit(std::unique_ptr<Picture> pic) {
+    std::lock_guard<std::mutex> lock(mutex);
+    bool notify = !pending;
+    pending = std::move(pic);
+    if (notify)
+      QMetaObject::invokeMethod(
+          this,
+          [this] {
+            {
+              std::lock_guard<std::mutex> lock(mutex);
+              shown = std::move(pending);
+            }
+            dirty = true;
+            update();
+          },
+          Qt::QueuedConnection);
+  }
+};
+
+class Window final : public QMainWindow {
+  bool writing = false, automatic = false;
+  QString rotation;
+  QTimer debounce;
+  void closeEvent(QCloseEvent *e) override {
+    push({"quit"});
+    e->accept();
+  }
+  void resizeEvent(QResizeEvent *e) override {
+    QMainWindow::resizeEvent(e);
+    debounce.start(350);
+  }
+  void follow() {
+    if (!automatic)
+      return;
+    auto d = screenView->height() > screenView->width() * 1.08   ? "portrait"
+             : screenView->width() > screenView->height() * 1.08 ? "landscape"
+                                                                 : "";
+    if (*d && rotation != d) {
+      rotation = d;
+      textEvent("rotate", rotation.toUtf8());
+    }
+  }
+
+public:
+  Screen *screenView;
+  bool sync;
+  QTimer poll;
+  Window(QString direction, bool enable) : sync(enable) {
+    screenView = new Screen(this);
+    setCentralWidget(screenView);
+    setWindowTitle("DeskLink · 正在连接");
+    automatic = direction == "auto";
+    rotation = automatic ? "landscape" : direction;
+    auto video = menuBar()->addMenu("画面");
+    auto add = [this](QMenu *m, QString label, const char *cmd, int n = 0) {
+      auto a = m->addAction(label);
+      connect(a, &QAction::triggered, this, [cmd, n] { push({cmd, n}); });
+    };
+    auto full = video->addAction("切换全屏");
+    connect(full, &QAction::triggered, this,
+            [this] { isFullScreen() ? showNormal() : showFullScreen(); });
+    add(video, "刷新关键帧", "refresh");
+    add(video, "H.265", "codec", 1);
+    add(video, "H.264", "codec", 0);
+    auto rate = video->addMenu("码率上限");
+    for (int n : {15, 30, 45, 60, 75, 100, 120, 160})
+      add(rate, QString("%1 Mbps").arg(n), "rate", n);
+    add(video, "自动选择 UDP / TCP", "auto", 1);
+    add(video, "仅 TCP", "auto", 0);
+    auto rotate = menuBar()->addMenu("方向");
+    auto group = new QActionGroup(this);
+    for (auto [title, value] : {std::pair{"跟随窗口", "auto"},
+                                {"横屏", "landscape"},
+                                {"竖屏", "portrait"},
+                                {"保持原样", "keep"}}) {
+      auto a = rotate->addAction(title);
+      group->addAction(a);
+      a->setCheckable(true);
+      a->setChecked(direction == value);
+      connect(a, &QAction::triggered, this, [this, value] {
+        automatic = !strcmp(value, "auto");
+        if (automatic)
+          follow();
+        else {
+          rotation = value;
+          textEvent("rotate", rotation.toUtf8());
+        }
+      });
+    }
+    debounce.setSingleShot(true);
+    connect(&debounce, &QTimer::timeout, this, &Window::follow);
+    auto share = menuBar()->addMenu("传输");
+    auto clip = share->addAction("自动同步剪贴板");
+    clip->setCheckable(true);
+    clip->setChecked(sync);
+    connect(clip, &QAction::toggled, this, [this](bool on) {
+      sync = on;
+      push({"sync", on});
+    });
+    auto sound = share->addAction("播放远端声音");
+    sound->setCheckable(true);
+    connect(sound, &QAction::toggled, this,
+            [](bool on) { push({"audio", on}); });
+    auto upload = share->addAction("发送文件…");
+    connect(upload, &QAction::triggered, this, [this] {
+      auto picker = new QFileDialog(this, "发送文件");
+      picker->setAttribute(Qt::WA_DeleteOnClose);
+      picker->setFileMode(QFileDialog::ExistingFiles);
+      connect(picker, &QFileDialog::filesSelected, this,
+              [](const QStringList &paths) {
+                if (!paths.isEmpty())
+                  textEvent("upload", paths.join(QChar(0)).toUtf8());
+              });
+      picker->open();
+    });
+    add(share, "从远端取回文件…", "download");
+    add(share, "取消传输", "cancel");
+    add(menuBar()->addMenu("连接"), "断开", "quit");
+    connect(QApplication::clipboard(), &QClipboard::dataChanged, this, [this] {
+      if (!sync || writing || QApplication::clipboard()->ownsClipboard())
+        return;
+      auto m = QApplication::clipboard()->mimeData();
+      if (!m || m->hasUrls() ||
+          m->hasFormat("application/x-kde-passwordManagerHint") ||
+          m->hasFormat("application/x-x870-clipboard"))
+        return;
+      if (m->hasImage()) {
+        auto img = QApplication::clipboard()->image();
+        if (img.isNull() || qint64(img.width()) * img.height() > 32000000)
+          return;
+        QByteArray png;
+        QBuffer buffer(&png);
+        buffer.open(QIODevice::WriteOnly);
+        if (img.save(&buffer, "PNG") && png.size() <= 24 * 1024 * 1024)
+          textEvent("clip", "P" + png);
+      } else if (m->hasText()) {
+        auto s = m->text().toUtf8();
+        if (!s.isEmpty() && s.size() <= 4194304)
+          textEvent("clip", "T" + s);
+      }
+    });
+    auto size = direction == "portrait" ? QSize(720, 1280) : QSize(1280, 720);
+    auto avail = screen()->availableGeometry().size() * .9;
+    if (size.width() > avail.width() || size.height() > avail.height())
+      size.scale(avail, Qt::KeepAspectRatio);
+    resize(size);
+    setMinimumSize(300, 200);
+    show();
+    screenView->setFocus();
+    poll.start(16);
+    QTimer::singleShot(2000, this, [this] {
+      if (!screenView->isValid())
+        push({"gl_error"});
+    });
+  }
+  void paste(const uint8_t *data, size_t len) {
+    writing = true;
+    auto p = reinterpret_cast<const char *>(data + 1);
+    auto mime = std::make_unique<QMimeData>();
+    if (data[0] == 'T')
+      mime->setText(QString::fromUtf8(p, len - 1));
+    else {
+      auto image = QImage::fromData(data + 1, len - 1, "PNG");
+      if (!image.isNull())
+        mime->setImageData(image);
+    }
+    if (mime->hasText() || mime->hasImage()) {
+      mime->setData("application/x-x870-clipboard", "1");
+      QApplication::clipboard()->setMimeData(mime.release());
+    }
+    writing = false;
+  }
+};
+
+// Only dl_decode runs on a worker. Rust joins it before dl_close destroys the
+// UI.
+static QApplication *app;
+static Window *win;
+static int argc = 1;
+static char title[] = "DeskLink";
+static char *argv[] = {title, nullptr};
+extern "C" const char *dl_init(const char *value, bool ask, int *options) {
+  if (qEnvironmentVariableIsEmpty("QT_XCB_GL_INTEGRATION"))
+    qputenv("QT_XCB_GL_INTEGRATION", "xcb_egl");
+  QSurfaceFormat f;
+  f.setVersion(3, 3);
+  f.setProfile(QSurfaceFormat::CoreProfile);
+  f.setSwapInterval(1);
+  f.setRenderableType(QSurfaceFormat::OpenGL);
+  QSurfaceFormat::setDefaultFormat(f);
+  app = new QApplication(argc, argv);
+  app->setDesktopFileName("desklink");
+  app->setQuitOnLastWindowClosed(false);
+  static QByteArray address;
+  address = value;
+  if (ask) {
+    QDialog dialog;
+    dialog.setWindowTitle("DeskLink");
+    dialog.setMinimumWidth(480);
+    QVBoxLayout layout(&dialog);
+    layout.setContentsMargins(26, 24, 26, 22);
+    layout.setSpacing(14);
+    QLabel heading("连接远程桌面");
+    auto font = heading.font();
+    font.setPointSizeF(font.pointSizeF() * 1.35);
+    font.setBold(true);
+    heading.setFont(font);
+    layout.addWidget(&heading);
+    QLineEdit host(QString::fromUtf8(value));
+    host.setPlaceholderText("用户名@主机、IP 或 SSH 别名");
+    host.setClearButtonEnabled(true);
+    layout.addWidget(&host);
+    QLabel tip("Linux 直接输入地址，Windows 加 win://，Mac 加 "
+               "mac://。\n可用逗号分隔多个候选地址。");
+    tip.setWordWrap(true);
+    layout.addWidget(&tip);
+    QFormLayout form;
+    form.setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    QComboBox mode, codec;
+    mode.addItems({"跟随窗口", "保持主机方向", "横屏", "竖屏"});
+    mode.setCurrentIndex(options[0]);
+    codec.addItems(
+        {"H.265", "H.264", "H.264 CPU", "H.264 VA-API（主机需开启）"});
+    codec.setCurrentIndex(options[1]);
+    QSpinBox rate;
+    rate.setRange(8, 160);
+    rate.setValue(options[2]);
+    rate.setSuffix(" Mbps");
+    form.addRow("方向", &mode);
+    form.addRow("编码", &codec);
+    form.addRow("码率上限", &rate);
+    layout.addLayout(&form);
+    QCheckBox sync("连接期间自动同步剪贴板");
+    sync.setChecked(options[3]);
+    layout.addWidget(&sync);
+    QDialogButtonBox actions(QDialogButtonBox::Cancel | QDialogButtonBox::Ok);
+    actions.button(QDialogButtonBox::Cancel)->setText("取消");
+    auto ok = actions.button(QDialogButtonBox::Ok);
+    ok->setText("连接");
+    ok->setDefault(true);
+    ok->setEnabled(!host.text().trimmed().isEmpty());
+    QObject::connect(
+        &host, &QLineEdit::textChanged, ok,
+        [ok](const QString &s) { ok->setEnabled(!s.trimmed().isEmpty()); });
+    QObject::connect(&actions, &QDialogButtonBox::accepted, &dialog,
+                     &QDialog::accept);
+    QObject::connect(&actions, &QDialogButtonBox::rejected, &dialog,
+                     &QDialog::reject);
+    layout.addWidget(&actions);
+    host.setFocus();
+    host.selectAll();
+    if (dialog.exec() != QDialog::Accepted)
+      return nullptr;
+    address = host.text().trimmed().toUtf8();
+    options[0] = mode.currentIndex();
+    options[1] = codec.currentIndex();
+    options[2] = rate.value();
+    options[3] = sync.isChecked();
+  }
+  return address.constData();
+}
+extern "C" void dl_open(const char *mode, bool sync) {
+  win = new Window(QString::fromUtf8(mode), sync);
+}
+extern "C" void dl_close() {
+  delete win;
+  delete app;
+}
+extern "C" void dl_error(const char *msg) {
+  QMessageBox err(QMessageBox::Warning, "DeskLink", QString::fromUtf8(msg),
+                  QMessageBox::Ok, win);
+  err.setTextFormat(Qt::PlainText);
+  err.exec();
+}
+extern "C" bool dl_busy(const char *peer) {
+  QMessageBox q(QMessageBox::Question, "DeskLink",
+                QString("桌面正在由 %1 使用。断开旧连接并接管？")
+                    .arg(QString::fromUtf8(peer)),
+                QMessageBox::Yes | QMessageBox::No, win);
+  q.setTextFormat(Qt::PlainText);
+  q.setDefaultButton(QMessageBox::No);
+  QTimer::singleShot(55000, &q, &QDialog::reject);
+  return q.exec() == QMessageBox::Yes;
+}
+extern "C" void dl_title(const char *s) {
+  win->setWindowTitle("DeskLink · " + QString::fromUtf8(s));
+}
+extern "C" void dl_paste(const uint8_t *b, size_t n) { win->paste(b, n); }
+extern "C" const char *dl_next(int *args, const uint8_t **buf, size_t *len) {
+  if (events.empty())
+    QCoreApplication::processEvents(QEventLoop::WaitForMoreEvents);
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+  if (events.empty())
+    return nullptr;
+  static Event e;
+  e = std::move(events.front());
+  events.pop_front();
+  args[0] = e.a;
+  args[1] = e.b;
+  args[2] = e.c;
+  args[3] = e.d;
+  *buf = reinterpret_cast<const uint8_t *>(e.data.constData());
+  *len = e.data.size();
+  return e.name;
+}
+extern "C" bool dl_decode(Decoder *decoder, const uint8_t *data, int len, int w,
+                          int h, bool hevc, bool key, bool reset,
+                          const int *rows) {
+  auto pic = std::make_unique<Picture>();
+  pic->frame = decoder->decode(data, len, w, h, hevc, key, reset);
+  if (!pic->frame)
+    return false;
+  std::copy_n(rows, 6, pic->rows.begin());
+  win->screenView->submit(std::move(pic));
+  return true;
+}
+extern "C" Decoder *dl_decoder() { return new Decoder; }
+extern "C" void dl_free(Decoder *decoder) { delete decoder; }

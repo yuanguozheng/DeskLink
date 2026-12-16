@@ -16,3 +16,7 @@ also uses x265 and libyuv. Their notices are in host/x265/COPYING and
 host/capture/libyuv-LICENSE in the source tree, and in x265-COPYING and
 libyuv-LICENSE in the Linux build directory. The x265 source archive,
 changes and build instructions are in host/x265/ in the source tree.
+
+The Linux graphical viewer dynamically links to system libraries including
+Qt 6, FFmpeg (libavcodec and libavutil), EGL and OpenGL. These libraries
+and the GPU drivers are provided separately by the operating system.

@@ -23,11 +23,21 @@ cat >"$lab/ssh" <<'SH'
 #!/bin/bash
 set -eu
 cd "$HOME"
+if [[ -n "${DESKLINK_TEST_AUTH:-}" ]]; then
+    export DISPLAY=:186 XAUTHORITY="$DESKLINK_TEST_AUTH"
+fi
 if [[ "${@: -2:1}" == files ]]; then exec ./desklink-media files "${@: -1}";fi
 t=${@: -2:1}
 exec ./desklink-media "$HOME/x870-orientation/$t.sock" "$t" 49215
 SH
 chmod 700 "$lab/ssh"
 export DESKLINK_SHARE_TEST=1 DESKLINK_SSH="$lab/ssh" DBUS_SESSION_BUS_ADDRESS="unix:path=$lab/no-bus"
+if [[ "${1:-}" == --viewer ]]; then
+    test ! -e /tmp/.X11-unix/X187
+    export QT_QPA_PLATFORM=xcb QT_IM_MODULE=compose QT_SCREEN_SCALE_FACTORS=1
+    export DESKLINK_VIEWER="$PWD/dist/linux-client/DeskLink/desklink"
+    HOME="$lab" timeout 40 xvfb-run -n 186 -s '-screen 0 1280x720x24 -nolisten tcp -noreset' /usr/bin/python3 client/testdata/linux_viewer.py
+    exit
+fi
 testbin=$(cargo test --locked --test isolated --no-run --message-format=json | python3 -c 'import json,sys;print([x["executable"] for x in map(json.loads,sys.stdin) if x.get("executable") and x["target"]["name"]=="isolated"][0])')
 HOME="$lab" LIBGL_ALWAYS_SOFTWARE=1 timeout 40 xvfb-run -n 186 -s '-screen 0 1280x720x24 -extension GLX -extension DRI2 -extension DRI3 -nolisten tcp -noreset' "$testbin" --ignored

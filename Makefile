@@ -60,3 +60,15 @@ package: test all
 
 windows:
 	bash scripts/build-windows.sh
+
+.PHONY: linux linux-client test-linux-client test-linux-gpu
+linux: host linux-client
+
+linux-client:
+	bash scripts/build-linux-client.sh
+
+test-linux-client: host linux-client
+	bash scripts/test-session.sh --viewer
+
+test-linux-gpu:
+	bash scripts/test-linux-gpu.sh

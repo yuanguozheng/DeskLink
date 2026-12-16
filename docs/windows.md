@@ -27,7 +27,7 @@ DeskLink 2.4 的 Windows x64 和 Apple Silicon 包都可以当主机或客户端
 - Mac 主机通过 AVFoundation 采集主屏，优先 VideoToolbox，使用 Quartz 模拟键鼠。输出长边最多 3840 像素。两种新主机均以 60 fps 为目标，保持原主屏方向。实际帧率取决于桌面、驱动、编码器和网络。
 - 两种新主机都通过本机回环中继接入当前桌面。每次启动生成本机认证凭据，保存在用户目录的 .desklink 中。请勿共享此目录。中继与主机双向验证后才转发 SSH 字节流。视频优先通过加密 UDP 传递，IPv6 或无法直达时走 SSH。占用中的会话需要显式确认接管，自动重连不会接管。
 - 涉及新端的连接支持文本剪贴板和双向文件传输。文件保存至登录用户的 Downloads/DeskLink。新主机每次通过对话框选一个要传出的文件。剪贴板会在连接期间同步新文本，可关闭同步。Windows 菜单提供上传、下载、取消、切换编码和传输方式。
-- 图片剪贴板、声音、跟随窗口自动旋转仍以 Mac 客户端连接 Linux 主机为完整支持组合。新端没有实现系统音频。Windows 客户端没有 Mac 的 Metal 还原和显示调度。
+- Linux 和 Mac 客户端连接 Linux 主机支持图片剪贴板、声音、跟随窗口自动旋转。新端没有实现系统音频。Windows 客户端没有 Mac 的 Metal 还原和显示调度。
 - Mac 从后台恢复时会检查视频提交进度，必要时请求关键帧、刷新解码器并重建显示层。命令行可查 video_resume、video_key_retry、video_flush、video_rebuild 和 video_timeout。
 
 ## 构建

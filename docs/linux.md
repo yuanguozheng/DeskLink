@@ -1,0 +1,48 @@
+# DeskLink Linux 图形客户端
+
+在已登录的 Linux 图形桌面上运行。此包仅安装客户端，不修改 SSH 服务、开机启动、现有 Linux 主机或其他平台。主机安装步骤见源码 README。
+
+## 使用
+
+解压后进入 DeskLink，执行 `./desklink` 即可使用。也可运行 `./install-client.sh` 安装到当前用户的应用菜单和 `~/.local/bin/desklink`。从菜单启动会保留终端，供 SSH 核对主机指纹、输入密码和查看日志。自动重连需要 SSH 密钥或 agent。
+
+| 远程主机 | 输入示例 |
+| --- | --- |
+| Linux KDE X11 | `alice@workstation.local` |
+| Windows x64 | `win://alice@pc.local` |
+| Apple Silicon Mac | `mac://alice@macbook.local` |
+
+可输入 IP、域名、SSH 别名，多个地址用逗号分隔。也可将常用地址逐行填入程序旁的 desklink-hosts.txt。Windows 和 Mac 主机需要先在本地图形桌面启动 DeskLink Server。Linux 主机由 SSH 按需启动。已占用的连接会询问是否接管。
+
+```sh
+./desklink --host alice@workstation.local
+./desklink --host win://alice@pc.local keep
+./desklink --host mac://alice@macbook.local keep
+DESKLINK_CLIPBOARD=0 ./desklink --host alice@workstation.local tcp fast keep
+```
+
+- 默认请求 H.265，网络允许时切到加密 UDP。菜单可切换 H.264、码率、传输方式、全屏和关键帧刷新。
+- Linux 主机单屏时可跟随窗口比例旋转，或手动选方向。多屏请选择“保持主机方向”或命令行加 `keep`。Windows 和 Mac 主机保持主屏方向。
+- 剪贴板默认同步连接后的新内容。Linux 主机支持文字和 PNG，新主机支持文字。传输菜单可随时关闭同步、发送或取回文件、取消传输。文件保存在接收端的 ~/Downloads/DeskLink。
+- Linux 主机可在传输菜单开启远端声音，默认静音。需要主机上的 pactl、parec 和客户端的 pacat。
+- 窗口失焦时释放远端键鼠，重连期间暂停输入。桌面环境拦截的全局快捷键仍在本机执行。
+
+## 运行环境与加速
+
+本次预编译包适用于 x86-64 Linux，构建环境为 Ubuntu 26.04、Qt 6.10、FFmpeg 8。需要桌面 OpenGL 3.3、Qt 6 Widgets/OpenGLWidgets、libavcodec.so.62、libavutil.so.60、EGL、SSH 客户端及显卡驱动。可用 `ldd ./desklink` 检查缺少的库。其他发行版建议用源码构建。已测试 X11，原生 Wayland 仍需实机验证。
+
+1. FFmpeg 通过 VA-API 解码 H.264/H.265。支持 EGL DMA-BUF 的驱动可直接采样 NV12 表面。OpenGL 着色器同时完成滚动行还原、五列复原、颜色转换和等比例缩放。
+2. 无法直接导入时在保留硬解的情况下上传 NV12，硬解不可用时改为软件解码。窗口只保留最新待显示的帧。标题栏 fps 统计客户端绘制提交，不能代表显示器扫描或输入延迟。
+3. 终端出现 `backend=vaapi` 表示已获得硬解帧。`path=dmabuf` 表示直接导入，`path=vaapi-upload` 表示硬解后上传，`path=yuv-upload` 表示软件解码后上传。核对 `linux_gl renderer` 是否为目标 GPU。
+4. 用 `DESKLINK_VA_DEVICE=/dev/dri/renderD128` 选择解码设备，`DESKLINK_DMABUF=0` 关闭直接导入，`DESKLINK_HWDEC=0` 强制软解。X11 默认优先 EGL，若驱动无法建立 EGL 上下文可尝试 `QT_XCB_GL_INTEGRATION=xcb_glx`。
+
+## 源码构建与验证
+
+使用 Rust 1.86+、C++17、pkg-config、Qt6OpenGLWidgets、libavcodec、libavutil、gl、egl 和 libdrm 的开发包。在本项目源码根目录运行。
+
+```sh
+make linux-client
+dist/linux-client/DeskLink/desklink
+```
+
+`make linux` 另外编译 Linux 主机。`make test-linux-client` 在两个隔离 Xvfb 桌面验证真实窗口、键鼠、剪贴板与退出，需要 Python 3 的 Xlib、PyQt6、xauth 和主机构建依赖。测试用进程管道替代 SSH 登录。`make test-linux-gpu` 需要带 libx265 的 ffmpeg 和支持 EGL 无窗口绘制的驱动，生成 120 帧 4K 测试片，逐像素检查分列滚动还原。报告去掉首帧后的解码和 GPU 绘制完成耗时，不计入网络、采集、编码和窗口合成。

@@ -1,5 +1,8 @@
 pub mod files;
 pub mod link;
+#[cfg(all(target_os = "linux", feature = "linux-gui"))]
+#[path = "../client/linux/mod.rs"]
+mod linux;
 #[cfg(target_os = "macos")]
 #[path = "../client/mac/mod.rs"]
 pub mod mac;
