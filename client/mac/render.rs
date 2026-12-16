@@ -52,7 +52,16 @@ pub fn render(rx: Receiver<Frame>, tx: Sender<Action>, stats: Arc<Mutex<Stats>>,
         let mut decoder = Decoder::default();
         let mut wait_key = true;
         let mut bad = 0;
+        let mut previous = 0;
         while let Ok(f) = rx.recv() {
+            if f.m.id <= previous {
+                // A fresh SSH session restarts numbering and presentation times.
+                decoder = Decoder::default();
+                parser = Parser::default();
+                wait_key = true;
+                bad = 0;
+            }
+            previous = f.m.id;
             let _pool = Pool::new();
             if wait_key && !f.m.key {
                 continue;
@@ -151,7 +160,7 @@ pub fn render(rx: Receiver<Frame>, tx: Sender<Action>, stats: Arc<Mutex<Stats>>,
             wait_until(deadline);
             let late = Instant::now();
             last_id = meta.id;
-            if get!(output, "status") == 2 {
+            if reset || get!(output, "status") == 2 {
                 say!(output, "flush")
             }
             if !yes!(output, "isReadyForMoreMediaData") {

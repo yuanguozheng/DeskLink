@@ -93,6 +93,9 @@ impl Clipboard {
     }
     pub fn toggle(&mut self) {
         self.enabled = !self.enabled;
+        self.reset()
+    }
+    pub fn reset(&mut self) {
         self.count = get!(self.p, "changeCount");
         self.seq = 0
     }

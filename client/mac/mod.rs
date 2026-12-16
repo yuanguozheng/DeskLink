@@ -47,6 +47,7 @@ struct App {
     stats: Arc<Mutex<Stats>>,
     board: Clipboard,
     audio: Audio,
+    recovering: bool,
     flags: usize,
     wheel: [f64; 2],
     rotation: String,
@@ -218,6 +219,10 @@ impl App {
     fn action(&mut self, item: Id) {
         self.release();
         let tag = get!(item, "tag");
+        if self.recovering && matches!(tag, 8 | 9 | 17..=20) {
+            self.notice("正在重连，恢复后请重新操作");
+            return;
+        }
         match tag {
             1 => self.quit(),
             2 => say!(self.win, "toggleFullScreen:", 0usize),
@@ -314,7 +319,7 @@ impl App {
             (s.size, s.count, s.bytes, s.skips, s.failures)
         };
         self.video = shown;
-        if total > 0 {
+        if total > 0 && !self.recovering {
             self.board.poll(&self.tx)
         }
         while let Ok(u) = self.updates.try_recv() {
@@ -357,6 +362,18 @@ impl App {
                         return;
                     }
                 }
+                Update::Recovering(waiting) => {
+                    self.recovering = waiting;
+                    self.started = now;
+                    self.flags = 0;
+                    self.wheel = [0.; 2];
+                    self.board.reset();
+                    self.notice(if waiting {
+                        "连接中断，正在自动重连…"
+                    } else {
+                        "桌面已重新连接"
+                    });
+                }
                 Update::Mode(c, b, udp) => {
                     self.mode = format!(
                         "{} · {} · {} Mbps",
@@ -382,7 +399,14 @@ impl App {
             }
         }
         if self.probe > 0
-            && (total >= self.probe || self.started.elapsed() > Duration::from_secs(20))
+            && (total >= self.probe
+                || self.started.elapsed()
+                    > Duration::from_secs(20)
+                        + if self.recovering {
+                            Duration::from_secs(100)
+                        } else {
+                            Duration::ZERO
+                        })
         {
             self.quit();
             return;
@@ -391,7 +415,9 @@ impl App {
             let elapsed = self.report.elapsed().as_secs_f64();
             let fps = (total - self.total) as f64 / elapsed;
             let mbps = (bytes - self.bytes) as f64 * 8e-6 / elapsed;
-            if now >= self.until {
+            if self.recovering && now >= self.until {
+                self.title("正在重连，输入已暂停…");
+            } else if now >= self.until {
                 self.title(&format!(
                     "{}×{} · {} · {:.1} fps · {:.1} Mbps",
                     shown.w, shown.h, self.mode, fps, mbps
@@ -404,6 +430,9 @@ impl App {
         }
     }
     fn key(&mut self, what: &str, e: Id) {
+        if self.recovering {
+            return;
+        }
         let flags = get!(e, "modifierFlags");
         for (m, k) in [(1 << 17, 50), (1 << 18 | 1 << 20, 37), (1 << 19, 64)] {
             if (self.flags & m != 0) != (flags & m != 0) {
@@ -425,6 +454,9 @@ impl App {
         }
     }
     fn mouse(&mut self, what: &str, e: Id) {
+        if self.recovering {
+            return;
+        }
         let p = invoke!(Point, e, "locationInWindow");
         let v = self.video;
         let s = self.size;
@@ -628,6 +660,7 @@ pub fn run(mut o: Options) -> Result<()> {
         stats: stats.clone(),
         board,
         audio: Audio::default(),
+        recovering: false,
         flags: 0,
         wheel: [0.; 2],
         rotation,

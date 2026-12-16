@@ -150,6 +150,7 @@ pub enum Update {
     Mode(String, u8, bool),
     Info(String),
     Closed(String),
+    Recovering(bool),
     Clipboard(bool, Vec<u8>),
     Sound(Vec<u8>),
     FilesDone(String),
@@ -194,7 +195,14 @@ impl Drop for Ssh {
     }
 }
 fn ssh(host: &str) -> Command {
+    ssh_session(host, false)
+}
+fn ssh_session(host: &str, retry: bool) -> Command {
     let mut c = Command::new(std::env::var_os("DESKLINK_SSH").unwrap_or("/usr/bin/ssh".into()));
+    if retry {
+        // Never prompt for credentials in the background.
+        c.args(["-o", "BatchMode=yes"]);
+    }
     c.args([
         "-T",
         "-o",
@@ -281,6 +289,7 @@ enum Incoming {
     Message(u8, Vec<u8>),
     Part(u32, u16, Vec<u8>),
     End,
+    ReadError(anyhow::Error),
 }
 fn udp(
     host: String,
@@ -351,16 +360,123 @@ fn greet(mut r: std::process::ChildStdout) -> Result<(std::process::ChildStdout,
     });
     Ok(rx.recv_timeout(Duration::from_secs(15))?)
 }
+// Only persist preferences. Input, clipboard and file actions belong to the
+// connection on which they were issued and must never be replayed.
+struct Controls {
+    actions: Receiver<Action>,
+    options: Options,
+    audio: bool,
+    quit: bool,
+}
+impl Controls {
+    fn remember(&mut self, action: &Action) -> bool {
+        if let Action::Cmd(c) = action {
+            let o = &mut self.options;
+            match c {
+                Cmd::Rotate(d) => o.mode.clone_from(d),
+                Cmd::Rate(n) => o.limit = *n,
+                Cmd::Codec(c) => o.codec.clone_from(c),
+                Cmd::NoScroll => o.scroll = false,
+                Cmd::Sync(v) => o.sync = *v,
+                Cmd::Audio(v) => self.audio = *v,
+                Cmd::Auto(v) => o.tcp = !v,
+                Cmd::Quit => self.quit = true,
+                _ => return false,
+            }
+            true
+        } else {
+            false
+        }
+    }
+    fn start(&self, out: &Output) -> Result<()> {
+        let o = &self.options;
+        let mode = if o.mode == "auto" {
+            "landscape".to_owned()
+        } else {
+            o.mode.clone()
+        };
+        control(
+            out,
+            &Cmd::Start {
+                mode,
+                codec: o.codec.clone(),
+                limit: o.limit,
+                scroll: o.scroll,
+                bands: o.scroll && setting("BANDS") != "0",
+                trace: setting("TRACE") == "1",
+                burst: cfg!(target_os = "macos") && setting("BURST") != "0",
+            },
+        )?;
+        control(out, &Cmd::Auto(!o.tcp))?;
+        // Apply the initial state before any queued user toggles, regardless of first-frame latency.
+        if o.sync {
+            control(out, &Cmd::Sync(true))?;
+        }
+        if self.audio {
+            control(out, &Cmd::Audio(true))?;
+        }
+        Ok(())
+    }
+    fn offline(&mut self, wait: Duration) {
+        let until = Instant::now() + wait;
+        loop {
+            match self
+                .actions
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+            {
+                Ok(event) => {
+                    self.remember(&event);
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => self.quit = true,
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+            }
+            if self.quit {
+                break;
+            }
+        }
+    }
+}
+const RETRY_WINDOW: Duration = Duration::from_secs(90);
 fn connect(
     o: Options,
     actions: Receiver<Action>,
     ui: Sender<Update>,
     frames: SyncSender<Frame>,
 ) -> Result<()> {
-    let ticket = format!("x870.{:08x}", u32::from_be_bytes(random()?));
-    for host in hosts(&o.addr)? {
-        let _ = ui.send(Update::Info(format!("正在连接 {host}")));
-        let mut p = Ssh(ssh(&host)
+    let mut targets = hosts(&o.addr)?.into_iter();
+    let mut state = Controls {
+        actions,
+        options: o,
+        audio: false,
+        quit: false,
+    };
+    let mut retry: Option<Instant> = None;
+    let mut host = String::new();
+    let mut attempt = 0;
+    loop {
+        if let Some(start) = retry {
+            attempt += 1;
+            state.offline(Duration::from_secs(attempt.min(4)));
+            if state.quit {
+                return Ok(());
+            }
+            ensure!(
+                start.elapsed() < RETRY_WINDOW,
+                "网络中断后 90 秒内未能恢复原桌面，请检查网络或已有连接"
+            );
+            eprintln!(
+                "reconnect attempt={attempt} elapsed_ms={}",
+                start.elapsed().as_millis()
+            );
+            let _ = ui.send(Update::Info(format!("正在重连原主机 · 第 {attempt} 次")));
+        } else {
+            host = targets
+                .next()
+                .context("无法连接，请检查 SSH 登录、DeskLink 安装路径和 Linux 桌面登录状态")?;
+            let _ = ui.send(Update::Info(format!("正在连接 {host}")));
+        }
+        let ticket = format!("x870.{:08x}", u32::from_be_bytes(random()?));
+        let mut p = Ssh(ssh_session(&host, retry.is_some())
             .arg(remote("desklink-video-session"))
             .args(["open", &ticket, "49215"])
             .spawn()?);
@@ -370,12 +486,19 @@ fn connect(
             continue;
         };
         if let Cmd::Busy(peer, generation) = greeting {
+            if retry.is_some() {
+                // Old server may still be draining a dead SSH session.
+                // Never send REPLACE during recovery, even for the same IP.
+                eprintln!("reconnect waiting=busy");
+                let _ = ui.send(Update::Info("桌面仍被占用，等待释放…".into()));
+                continue;
+            }
             ensure!(
                 generation.len() == 32 && generation.bytes().all(|b| b.is_ascii_hexdigit()),
                 "会话标识无效"
             );
             ensure!(
-                o.probe == 0 && setting("UI_PROBE").is_empty(),
+                state.options.probe == 0 && setting("UI_PROBE").is_empty(),
                 "已有桌面连接，探测不会接管"
             );
             let (reply, decision) = mpsc::channel();
@@ -400,35 +523,28 @@ fn connect(
                 file_key,
                 port,
             } => (key, file_key, port),
+            Cmd::Error(e) if retry.is_some() && e == "桌面服务正在切换或不可用，请稍后重试" => {
+                continue
+            }
             Cmd::Error(e) => bail!("{e}"),
             _ => bail!("桌面会话已变化，请重试"),
         };
-        let mode = if o.mode == "auto" {
-            "landscape".to_owned()
-        } else {
-            o.mode.clone()
-        };
-        control(
-            &out,
-            &Cmd::Start {
-                mode,
-                codec: o.codec,
-                limit: o.limit,
-                scroll: o.scroll,
-                bands: o.scroll && setting("BANDS") != "0",
-                trace: setting("TRACE") == "1",
-                burst: cfg!(target_os = "macos") && setting("BURST") != "0",
-            },
-        )?;
-        control(&out, &Cmd::Auto(!o.tcp))?;
-        // Apply the initial state before any queued user toggles, regardless of first-frame latency.
-        if o.sync {
-            control(&out, &Cmd::Sync(true))?;
+        if retry.is_some() {
+            state.offline(Duration::ZERO);
+            if state.quit {
+                return Ok(());
+            }
+        }
+        if let Err(e) = state.start(&out) {
+            if retry.is_some() && retryable(&e) {
+                continue;
+            }
+            return Err(e);
         }
         let (tx, rx) = mpsc::sync_channel(1024);
         let (alive, auto) = (
             Arc::new(AtomicBool::new(true)),
-            Arc::new(AtomicBool::new(!o.tcp)),
+            Arc::new(AtomicBool::new(!state.options.tcp)),
         );
         if port > 0 {
             let (u, v, a, l, h) = (
@@ -445,73 +561,118 @@ fn connect(
             });
         }
         let t = tx.clone();
-        thread::spawn(move || {
-            while let Ok((k, b)) = read(&mut r) {
-                if t.send(Incoming::Message(k, b)).is_err() {
+        thread::spawn(move || loop {
+            match read(&mut r) {
+                Ok((k, b)) => {
+                    if t.send(Incoming::Message(k, b)).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = t.send(Incoming::ReadError(e));
                     return;
                 }
             }
-            let _ = t.send(Incoming::End);
         });
         let (u, w, live) = (ui.clone(), out.clone(), alive.clone());
-        thread::spawn(move || {
-            let mut cancel = Arc::new(AtomicBool::new(false));
-            while live.load(Ordering::Relaxed) {
-                let event = match actions.recv_timeout(Duration::from_millis(200)) {
-                    Ok(x) => x,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(_) => Action::Cmd(Cmd::Quit),
-                };
-                let result = match event {
-                    Action::Cmd(Cmd::Quit) => {
-                        let _ = control(&w, &Cmd::Quit);
+        let ready = Arc::new(AtomicBool::new(false));
+        let active = ready.clone();
+        let reconnecting = retry.is_some();
+        let result = thread::scope(|scope| {
+            let controls = &mut state;
+            let host = host.clone();
+            scope.spawn(move || {
+                let mut cancel = Arc::new(AtomicBool::new(false));
+                while live.load(Ordering::Relaxed) {
+                    let event = match controls.actions.recv_timeout(Duration::from_millis(200)) {
+                        Ok(x) => x,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(_) => Action::Cmd(Cmd::Quit),
+                    };
+                    let persistent = controls.remember(&event);
+                    if !live.load(Ordering::Acquire) {
                         break;
                     }
-                    Action::Cmd(c) => {
-                        if let Cmd::Auto(v) = c {
-                            auto.store(v, Ordering::Relaxed)
+                    if reconnecting && !active.load(Ordering::Acquire) && !persistent {
+                        continue;
+                    }
+                    let result = match event {
+                        Action::Cmd(Cmd::Quit) => {
+                            let _ = control(&w, &Cmd::Quit);
+                            break;
                         }
-                        control(&w, &c)
+                        Action::Cmd(c) => {
+                            if let Cmd::Auto(v) = c {
+                                auto.store(v, Ordering::Relaxed)
+                            }
+                            control(&w, &c)
+                        }
+                        Action::Data(k, data) => send(&w, k, &[], &data),
+                        Action::Cancel => {
+                            cancel.store(true, Ordering::Relaxed);
+                            Ok(())
+                        }
+                        Action::Files(paths) => {
+                            cancel.store(true, Ordering::Relaxed);
+                            cancel = Arc::new(AtomicBool::new(false));
+                            let (h, t, ui, flag) =
+                                (host.clone(), ticket.clone(), u.clone(), cancel.clone());
+                            thread::spawn(move || {
+                                let result = transfer(h, t, file_key, paths, ui.clone(), flag);
+                                let _ = ui.send(Update::FilesDone(match result {
+                                    Ok(()) => "文件已校验，保存至 ~/Downloads/DeskLink".into(),
+                                    Err(e) => e.to_string(),
+                                }));
+                            });
+                            Ok(())
+                        }
+                    };
+                    if result.is_err() {
+                        break;
                     }
-                    Action::Data(k, data) => send(&w, k, &[], &data),
-                    Action::Cancel => {
-                        cancel.store(true, Ordering::Relaxed);
-                        Ok(())
-                    }
-                    Action::Files(paths) => {
-                        cancel.store(true, Ordering::Relaxed);
-                        cancel = Arc::new(AtomicBool::new(false));
-                        let (h, t, ui, flag) =
-                            (host.clone(), ticket.clone(), u.clone(), cancel.clone());
-                        thread::spawn(move || {
-                            let result = transfer(h, t, file_key, paths, ui.clone(), flag);
-                            let _ = ui.send(Update::FilesDone(match result {
-                                Ok(()) => "文件已校验，保存至 ~/Downloads/DeskLink".into(),
-                                Err(e) => e.to_string(),
-                            }));
-                        });
-                        Ok(())
-                    }
-                };
-                if result.is_err() {
-                    break;
                 }
-            }
-            cancel.store(true, Ordering::Relaxed);
-            let _ = tx.send(Incoming::End);
+                cancel.store(true, Ordering::Relaxed);
+                let _ = tx.send(Incoming::End);
+            });
+            let result = receive(rx, frames.clone(), ui.clone(), &out, &ready, reconnecting);
+            alive.store(false, Ordering::Release);
+            // Closing SSH also releases any writer blocked in a full pipe. Join
+            // the old action reader before handing its queue to the new session.
+            drop(p);
+            result
         });
-        let result = receive(rx, frames, ui, &out);
-        alive.store(false, Ordering::Relaxed);
-        let _ = control(&out, &Cmd::Quit);
-        return result;
+        if state.quit {
+            return Ok(());
+        }
+        let Err(err) = result else { return Ok(()) };
+        let established = ready.load(Ordering::Acquire);
+        if !retryable(&err) || (!established && !reconnecting) || state.options.probe > 0 {
+            return Err(err);
+        }
+        if established {
+            retry = Some(Instant::now());
+            attempt = 0;
+            eprintln!("reconnect begin reason={err}");
+            let _ = ui.send(Update::Recovering(true));
+        }
     }
-    bail!("无法连接，请检查 SSH 登录、DeskLink 安装路径和 Linux 桌面登录状态")
+}
+fn retryable(err: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::*;
+    err.downcast_ref::<std::io::Error>().is_some_and(|e| {
+        matches!(
+            e.kind(),
+            BrokenPipe | UnexpectedEof | TimedOut | ConnectionReset | ConnectionAborted
+        )
+    })
 }
 fn receive(
     rx: Receiver<Incoming>,
     frames: SyncSender<Frame>,
     ui: Sender<Update>,
     out: &Output,
+    ready: &AtomicBool,
+    reconnecting: bool,
 ) -> Result<()> {
     let mut traffic = crate::traffic::Traffic::new("media_rx_mbps");
     let mut pending = VecDeque::<Assembly>::new();
@@ -527,7 +688,12 @@ fn receive(
         };
         let msg = rx.recv_timeout(timeout);
         match msg {
-            Ok(Incoming::End) | Err(mpsc::RecvTimeoutError::Disconnected) => bail!("连接已关闭"),
+            Ok(Incoming::ReadError(e)) => return Err(e.context("连接已关闭")),
+            Ok(Incoming::End) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(
+                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "连接已关闭").into(),
+                )
+            }
             Ok(Incoming::Message(CONTROL, data)) => match serde_json::from_slice(&data)? {
                 Cmd::Mode(c, b, u) => {
                     let _ = ui.send(Update::Mode(c, b, u));
@@ -610,7 +776,13 @@ fn receive(
             }
             f.arrived = last;
             match frames.try_send(f) {
-                Ok(()) => needs_key = false,
+                Ok(()) => {
+                    if needs_key && !ready.swap(true, Ordering::AcqRel) && reconnecting {
+                        eprintln!("reconnect ready frame={latest}");
+                        let _ = ui.send(Update::Recovering(false));
+                    }
+                    needs_key = false;
+                }
                 Err(mpsc::TrySendError::Full(_)) => {
                     needs_key = true;
                     control(out, &Cmd::Refresh)?
@@ -618,10 +790,19 @@ fn receive(
                 Err(_) => return Ok(()),
             }
         }
-        ensure!(
-            last.elapsed() < Duration::from_secs(12),
-            "超过 12 秒无有效视频帧"
-        );
+        if last.elapsed() >= Duration::from_secs(12) {
+            eprintln!(
+                "video_timeout last_id={latest} pending={} early={} idle_ms={}",
+                pending.len(),
+                early.len(),
+                last.elapsed().as_millis()
+            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "超过 12 秒无有效视频帧",
+            )
+            .into());
+        }
     }
 }
 fn probe(o: Options) -> Result<()> {
@@ -741,6 +922,83 @@ mod tests {
         }
     }
     #[test]
+    fn offline_only_keeps_settings_and_quit() {
+        let (tx, actions) = mpsc::channel();
+        let mut c = Controls {
+            actions,
+            options: Options {
+                addr: "lab".into(),
+                mode: "landscape".into(),
+                codec: "fast".into(),
+                limit: 75,
+                tcp: false,
+                sync: true,
+                direct: true,
+                probe: 0,
+                scroll: true,
+            },
+            audio: false,
+            quit: false,
+        };
+        for cmd in [
+            Cmd::Key(37, true),
+            Cmd::Mouse(1, 2, 1, true),
+            Cmd::Copy(true),
+        ] {
+            assert!(!c.remember(&Action::Cmd(cmd)));
+        }
+        tx.send(Action::Data(PASTE, b"Told".to_vec())).unwrap();
+        tx.send(Action::Files(None)).unwrap();
+        for cmd in [
+            Cmd::Rotate("portrait".into()),
+            Cmd::Rate(35),
+            Cmd::Codec("hevc".into()),
+            Cmd::Auto(false),
+            Cmd::Audio(true),
+            Cmd::Sync(false),
+        ] {
+            tx.send(Action::Cmd(cmd)).unwrap();
+        }
+        c.offline(Duration::ZERO);
+        assert!(!c.quit && c.actions.try_recv().is_err());
+        let (t, requests) = mpsc::channel();
+        c.start(&output(Tap(t, vec![]))).unwrap();
+        let sent: Vec<Cmd> = requests
+            .try_iter()
+            .map(|b| {
+                let (k, j) = read(&mut &b[..]).unwrap();
+                assert_eq!(k, CONTROL);
+                serde_json::from_slice(&j).unwrap()
+            })
+            .collect();
+        assert!(
+            matches!(&sent[..], [Cmd::Start {mode,codec,limit:35,..},Cmd::Auto(false),Cmd::Audio(true)] if mode=="portrait" && codec=="hevc")
+        );
+        tx.send(Action::Cmd(Cmd::Quit)).unwrap();
+        c.offline(Duration::ZERO);
+        assert!(c.quit);
+    }
+    #[test]
+    fn retry_only_on_transport_failure() {
+        use std::io::ErrorKind;
+        for kind in [
+            ErrorKind::TimedOut,
+            ErrorKind::BrokenPipe,
+            ErrorKind::UnexpectedEof,
+        ] {
+            assert!(retryable(
+                &anyhow::Error::new(std::io::Error::from(kind)).context("closed")
+            ));
+        }
+        assert!(!retryable(&anyhow::anyhow!(
+            "此会话已结束，桌面可能已被其他客户端接管"
+        )));
+        assert!(!retryable(&anyhow::anyhow!("帧号错误")));
+        assert!(ssh_session("lab", true)
+            .get_args()
+            .any(|s| s == "BatchMode=yes"));
+    }
+    #[test]
     fn recover_missing_and_resume() {
         let (tx, rx) = mpsc::sync_channel(32);
         let (ft, fr) = mpsc::sync_channel(3);
@@ -748,7 +1006,7 @@ mod tests {
         let (t, requests) = mpsc::channel();
         let reader = thread::spawn(move || {
             let out: Output = Arc::new(Mutex::new(Box::new(Tap(t, vec![]))));
-            let _ = receive(rx, ft, ui, &out);
+            let _ = receive(rx, ft, ui, &out, &AtomicBool::new(false), false);
         });
         let next = || {
             let b = requests.recv_timeout(Duration::from_secs(1)).unwrap();
