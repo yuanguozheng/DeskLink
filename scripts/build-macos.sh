@@ -1,0 +1,28 @@
+#!/bin/bash
+# On Linux only the final link needs the Mac SDK. The SSH target is explicit.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+out=dist/DeskLink
+app=DeskLink.app/Contents
+bin="$out/$app/MacOS/DeskLink"
+mkdir -p "$out/$app/MacOS"
+RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build" \
+    cargo build --release --locked --lib --features apple-static --target aarch64-apple-darwin
+lib="${CARGO_TARGET_DIR:-target}/aarch64-apple-darwin/release/libdesklink.a"
+if [[ "$(uname -s)" == Darwin ]]; then
+    bash scripts/link-macos.sh "$lib" "$bin"
+else
+    : "${DESKLINK_BUILD_MAC:?Specify the macOS SSH build host with DESKLINK_BUILD_MAC}"
+    remote=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=6 -- "$DESKLINK_BUILD_MAC")
+    stage=$("${remote[@]}" 'mktemp -d /tmp/desklink-build.XXXXXXXX')
+    [[ "$stage" =~ ^/tmp/desklink-build\.[a-zA-Z0-9]{8}$ ]]
+    trap '"${remote[@]}" "cd $stage && rm -f lib.a DeskLink && cd /tmp && rmdir $stage" || true' EXIT
+    "${remote[@]}" "cd $stage && cat >lib.a" <"$lib"
+    "${remote[@]}" "cd $stage && bash -s -- lib.a DeskLink" <scripts/link-macos.sh
+    "${remote[@]}" "cat $stage/DeskLink" >"$bin.next"
+    chmod 755 "$bin.next"
+    mv "$bin.next" "$bin"
+fi
+install -m 644 "client/macos/$app/Info.plist" "$out/$app/"
+install -m 755 client/macos/DeskLink.command "$out/"
+install -m 644 LICENSE NOTICE ThirdPartyNotices.txt client/macos/{desklink-hosts.txt,使用说明.txt} "$out/"

@@ -1,0 +1,58 @@
+.DEFAULT_GOAL := all
+-include local.mk
+export DESKLINK_DEV_ROOT DESKLINK_BUILD_MAC
+.PHONY: all client host server grab session test test-session test-takeover test-quality test-cpu test-x11 check-windows package
+
+all: client host
+
+client:
+	bash scripts/build-macos.sh
+	python3 scripts/verify-macos.py
+	zsh -n dist/DeskLink/DeskLink.command
+
+host: server grab session
+
+server:
+	mkdir -p dist/linux
+	RUSTFLAGS="$${RUSTFLAGS:-} --remap-path-prefix=$$HOME=/build" cargo build --release --locked --bin desklink-media
+	install -m 700 "$${CARGO_TARGET_DIR:-target}/release/desklink-media" dist/linux/
+
+grab:
+	bash host/capture/build.sh
+
+session:
+	mkdir -p dist/linux
+	install -m 700 host/session/desklink-* dist/linux/
+	install -m 644 LICENSE NOTICE ThirdPartyNotices.txt host/capture/libyuv-LICENSE dist/linux/
+	install -m 644 host/x265/COPYING dist/linux/x265-COPYING
+
+test:
+	cargo test --locked
+	cargo check --locked --target aarch64-apple-darwin --lib --features apple-static
+
+test-session: host
+	bash scripts/test-session.sh
+
+test-takeover: host
+	bash scripts/test-takeover.sh
+
+test-quality:
+	bash host/capture/tests/test_scroll_quality.sh
+
+test-cpu:
+	bash host/capture/tests/test_clock.sh
+	bash host/capture/tests/test_scroll.sh
+	bash host/capture/tests/test_cpu.sh
+	mkdir -p dist/tests
+	$(CXX) -std=c++17 -O2 -Ihost/capture host/capture/tests/hevc_payload_test.cc -o dist/tests/hevc_payload_test
+	dist/tests/hevc_payload_test
+
+test-x11:
+	bash host/capture/tests/test_damage.sh
+
+check-windows:
+	cargo check --locked --target x86_64-pc-windows-gnu --lib --bin desklink
+	cargo check --locked --target aarch64-pc-windows-msvc --lib --bin desklink
+
+package: test all
+	bash scripts/package.sh

@@ -1,0 +1,431 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -8,5 +8,5 @@
+ message(STATUS "cmake version ${CMAKE_VERSION}")
+ if(POLICY CMP0025)
+-    cmake_policy(SET CMP0025 OLD) # report Apple's Clang as just Clang
++    cmake_policy(SET CMP0025 NEW) # report Apple's Clang as just Clang
+ endif()
+ if(POLICY CMP0042)
+@@ -14,5 +14,5 @@
+ endif()
+ if(POLICY CMP0054)
+-    cmake_policy(SET CMP0054 OLD) # Only interpret if() arguments as variables or keywords when unquoted
++    cmake_policy(SET CMP0054 NEW) # Only interpret if() arguments as variables or keywords when unquoted
+ endif()
+ 
+--- a/encoder/encoder.cpp
++++ b/encoder/encoder.cpp
+@@ -540,5 +540,7 @@
+     }
+ 
+-    m_bZeroLatency = !m_param->bframes && !m_param->lookaheadDepth && m_param->frameNumThreads == 1 && m_param->maxSlices == 1;
++    // DeskLink 2026-12-15：单帧、无前瞻时等待当前图像所有软件分片完成，
++    // 避免把已经编码好的帧留到下一次输入再取出。
++    m_bZeroLatency = !m_param->bframes && !m_param->lookaheadDepth && m_param->frameNumThreads == 1;
+     m_aborted |= parseLambdaFile(m_param);
+ 
+--- a/encoder/api.cpp
++++ b/encoder/api.cpp
+@@ -335,5 +335,10 @@
+     else
+     {
++        // DeskLink 2026-12-15：configure 会改写 m_param。码控仍引用初始配置。
++        // 恢复指针以便在目标帧真正将新参数复制给同一个 RateControl。
++        x265_param* active = encoder->m_param;
+         encoder->configure(encoder->m_latestParam);
++        if (isReconfigureRc)
++            encoder->m_param = active;
+         if (strlen(encoder->m_latestParam->scalingLists) && strcmp(encoder->m_latestParam->scalingLists, encoder->m_param->scalingLists))
+         {
+--- a/encoder/level.cpp
++++ b/encoder/level.cpp
+@@ -247,5 +247,8 @@
+         }
+         else
+-            vps.ptl.tierFlag = Level::MAIN;
++            // DeskLink 2026-12-15：显式请求 5.2 High 时整个会话保持该档。
++            // 调低网络目标不改变接收端参数集，允许降至 Main 所覆盖的码率。
++            vps.ptl.tierFlag = (param.levelIdc == 52 && param.bHighTier)
++                ? Level::HIGH : Level::MAIN;
+ #undef CHECK_RANGE
+ 
+--- a/encoder/slicetype.h
++++ b/encoder/slicetype.h
+@@ -136,5 +136,5 @@
+     void calcAdaptiveQuantFrame(Frame *curFrame, x265_param* param);
+     void calcFrameSegment(Frame *curFrame);
+-    void lowresIntraEstimate(Lowres& fenc, uint32_t qgSize);
++    void lowresIntraEstimate(Lowres& fenc, uint32_t qgSize, int first, int end, int& costEst, int& costEstAq);
+ 
+     void weightsAnalyse(Lowres& fenc, Lowres& ref);
+--- a/encoder/slicetype.cpp
++++ b/encoder/slicetype.cpp
+@@ -702,5 +702,5 @@
+ }
+ 
+-void LookaheadTLD::lowresIntraEstimate(Lowres& fenc, uint32_t qgSize)
++void LookaheadTLD::lowresIntraEstimate(Lowres& fenc, uint32_t qgSize, int first, int end, int& costEst, int& costEstAq)
+ {
+     ALIGN_VAR_32(pixel, prediction[X265_LOWRES_CU_SIZE * X265_LOWRES_CU_SIZE]);
+@@ -720,7 +720,5 @@
+     int planar = !!(cuSize >= 8);
+ 
+-    int costEst = 0, costEstAq = 0;
+-
+-    for (int cuY = 0; cuY < heightInCU; cuY++)
++    for (int cuY = first; cuY < end; cuY++)
+     {
+         fenc.rowSatds[0][0][cuY] = 0;
+@@ -809,7 +807,38 @@
+     }
+ 
+-    fenc.costEst[0][0] = costEst;
+-    fenc.costEstAq[0][0] = costEstAq;
+-}
++}
++
++// DeskLink 2026-12-15：每行只读原图和量化参数，工作线程写入互不重叠的
++// CU 区域。线程局部整型求和，最后只合并一次，不改变各块的估算方法。
++struct IntraRows : public BondedTaskGroup
++{
++    LookaheadTLD& tld;
++    Lowres& fenc;
++    uint32_t qg;
++    int cost, aq;
++    IntraRows(LookaheadTLD& ctx, Lowres& picture, uint32_t size)
++        : tld(ctx), fenc(picture), qg(size), cost(0), aq(0)
++    {
++        m_jobTotal = ctx.heightInCU;
++    }
++
++    void processTasks(int)
++    {
++        int local = 0, localAq = 0;
++        m_lock.acquire();
++        while (m_jobAcquired < m_jobTotal)
++        {
++            int first = m_jobAcquired;
++            int end = X265_MIN(m_jobTotal, first + 4);
++            m_jobAcquired = end;
++            m_lock.release();
++            tld.lowresIntraEstimate(fenc, qg, first, end, local, localAq);
++            m_lock.acquire();
++        }
++        cost += local;
++        aq += localAq;
++        m_lock.release();
++    }
++};
+ 
+ uint32_t LookaheadTLD::weightCostLuma(Lowres& fenc, Lowres& ref, WeightParam& wp)
+@@ -1752,5 +1781,11 @@
+             tld.collectPictureStatistics(preFrame);
+ 
+-        tld.lowresIntraEstimate(preFrame->m_lowres, m_lookahead.m_param->rc.qgSize);
++        IntraRows rows(tld, preFrame->m_lowres, m_lookahead.m_param->rc.qgSize);
++        if (m_lookahead.m_pool && m_jobTotal == 1 && rows.m_jobTotal >= 48)
++            rows.tryBondPeers(*m_lookahead.m_pool, 9);
++        rows.processTasks(-1);
++        rows.waitForExit();
++        preFrame->m_lowres.costEst[0][0] = rows.cost;
++        preFrame->m_lowres.costEstAq[0][0] = rows.aq;
+         preFrame->m_lowresInit = true;
+ 
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -74,9 +74,18 @@
+ }
+ 
+ #else // if _WIN32
++#include <sys/mman.h>
+ void *x265_malloc(size_t size)
+ {
+     void *ptr;
++    // 大面积像素和运动估计缓存只建议使用完整大页，仍由 free 回收。
++    // 不依赖系统启用透明大页，分配失败时走原有对齐路径。
++    const size_t huge = 2u << 20;
++    if (size >= huge && posix_memalign(&ptr, huge, size) == 0)
++    {
++        madvise(ptr, size - size % huge, MADV_HUGEPAGE);
++        return ptr;
++    }
+ 
+     if (posix_memalign((void**)&ptr, X265_ALIGNBYTES, size) == 0)
+         return ptr;
+--- a/encoder/analysis.cpp
++++ b/encoder/analysis.cpp
+@@ -581,5 +581,9 @@
+         checkBestMode(md.pred[PRED_INTRA], depth);
+ 
+-        if (cuGeom.log2CUSize == 3 && m_slice->m_sps->quadtreeTULog2MinSize < 3)
++        // 桌面中平坦区域很多，当前模式没有编码残差时跳过额外的帧内细分。
++        // DeskLink：大幅换景时仅保留 8×8 的整块预测。首帧仍搜索 4×4 的文字边缘。
++        const bool cut = m_frame->m_userData && m_frame->m_poc > 0 && m_slice->isIntra();
++        if (!cut && cuGeom.log2CUSize == 3 && m_slice->m_sps->quadtreeTULog2MinSize < 3 &&
++            md.bestMode && md.bestMode->cu.getQtRootCbf(0))
+         {
+             md.pred[PRED_INTRA_NxN].cu.initSubCU(parentCTU, cuGeom, qp);
+@@ -720,5 +724,6 @@
+     mightSplit &= !(bAlreadyDecided && bDecidedDepth) || split;
+ 
+-    if (mightSplit)
++    // 边缘强制切分和尚无可用模式的块仍然递归。
++    if (mightSplit && (!md.bestMode || !mightNotSplit || md.bestMode->cu.getQtRootCbf(0)))
+     {
+         Mode* splitPred = &md.pred[PRED_SPLIT];
+@@ -1486,5 +1491,5 @@
+                     if (depth)
+                         skipRecursion = recursionDepthCheck(parentCTU, cuGeom, *md.bestMode);
+-                    if (m_bHD && !skipRecursion && m_param->rdLevel == 2 && md.fencYuv.m_size != MAX_CU_SIZE)
++                    if (m_bHD && !skipRecursion && (m_param->rdLevel == 2 || m_param->rdLevel == 3) && md.fencYuv.m_size != MAX_CU_SIZE)
+                         skipRecursion = complexityCheckCU(*md.bestMode);
+                 }
+@@ -1578,4 +1583,9 @@
+-            if (!skipModes)
++            // DeskLink: after evaluating merge and all child CUs, avoid a second
++            // 32x32 motion/intra search on aligned scroll frames. Never suppress
++            // mandatory edge splitting or the 16x16 / 8x8 detail search.
++            const bool scrollRoot = m_frame->m_userData && m_slice->isInterP() && !depth &&
++                cuGeom.log2CUSize == 5 && m_param->rdLevel == 3 && md.bestMode;
++            if (!skipModes && !scrollRoot)
+             {
+                 uint32_t refMasks[2];
+                 refMasks[0] = allSplitRefs;
+@@ -1790,5 +1800,7 @@
+                     }
+ 
+-                    if ((bTryIntra && md.bestMode->cu.getQtRootCbf(0)) ||
++                    // DeskLink 2026-12-16：P 帧的小块已有可用的帧间候选时不再
++                    // 单独做帧内搜索。无有效候选时仍走原来的帧内兜底。
++                    if ((bTryIntra && (m_param->rdLevel != 3 || cuGeom.log2CUSize >= 5) && md.bestMode->cu.getQtRootCbf(0)) ||
+                         md.bestMode->sa8dCost == MAX_INT64)
+                     {
+@@ -4047,5 +4059,8 @@
+         homo = homo / (cuSize * cuSize);
+ 
+-        if (homo < (.1 * mean))
++        // DeskLink 2026-12-16：RD 3 只对非常平坦的区域提前结束细分。
++        // 文字边缘和细线仍然搜索小块，窗口大面积底色避免递归。
++        const double threshold = m_param->rdLevel == 3 ? .02 : .1;
++        if (homo < (threshold * mean))
+             return true;
+ 
+--- a/encoder/ratecontrol.cpp
++++ b/encoder/ratecontrol.cpp
+@@ -849,6 +849,13 @@
+         int vbvMaxBitrate = m_param->rc.vbvMaxBitrate * 1000;
+         m_bufferRate = vbvMaxBitrate / m_fps;
+         m_vbvMaxRate = vbvMaxBitrate;
++        // DeskLink：切换预算保持缓冲已占用的比例，避免把旧的绝对位数带到新容量。
++        if (m_bufferSize > 0 && m_isAbr && m_param->frameNumThreads == 1 && !m_2pass && !m_param->totalFrames)
++        {
++            const double ratio = (double)vbvBufferSize / m_bufferSize;
++            m_bufferFillFinal *= ratio;
++            m_bufferFillActual *= ratio;
++        }
+         m_bufferSize = vbvBufferSize;
+         m_singleFrameVbv = m_bufferRate * 1.1 > m_bufferSize;
+     }
+@@ -1855,6 +1862,10 @@
+     double overflow = 1.0;
+     double timeDone = (double)(m_framesDone - m_param->frameNumThreads + 1) * m_frameDuration;
+     double wantedBits = timeDone * m_bitrate;
++    // DeskLink：连续单帧输入的目标按每帧当时的码率累计，扣去约一帧的初始化余量。
++    // 切换预算时不能用最新码率重算整个会话，否则降档后会长期误判为超支。
++    if (m_isAbr && m_isVbv && m_param->frameNumThreads == 1 && !m_2pass && !m_param->totalFrames)
++        wantedBits = m_wantedBitsWindow - m_frameDuration * m_bitrate;
+     int64_t encodedBits = m_totalBits;
+     if (m_param->totalFrames && m_param->totalFrames <= 2 * m_fps)
+     {
+@@ -2289,6 +2300,14 @@
+                 if (!m_param->rc.bStatRead)
+                     checkAndResetABR(rce, false);
+                 double initialQScale = getQScale(rce, m_wantedBitsWindow / m_cplxrSum);
++                // DeskLink：升档时历史平均预算恢复较慢。只在当前目标明显高于均值时
++                // 提升初始质量，约 14% 内的轻微变化仍沿用原始估算。VBV 继续限峰。
++                if (m_isVbv && m_isAbr && !m_2pass && !m_param->totalFrames &&
++                    m_param->frameNumThreads == 1 && m_wantedBitsWindow > 0 && m_bitrate > 0)
++                {
++                    const double nominal = (m_framesDone + 1.0) * m_frameDuration * m_bitrate;
++                    initialQScale *= X265_MIN(1.0, 1.14 * (m_wantedBitsWindow / nominal));
++                }
+                 x265_zone* zone = getZone();
+                 if (zone)
+                 {
+@@ -2390,6 +2409,27 @@
+             {
+                 q = tuneQscaleToUpdatedBitrate(curFrame, q);
+                 rce->qpNoVbv = x265_qScale2qp(q);
++            }
++
++            // DeskLink 2026-12-16：低预算的短 VBV 在连续 P 帧中可能反复
++            // 超调。限制相邻帧初始 QP 的变化，保留原有行级码控。
++            // 单帧模式在本帧估算前已推进窗口，前一帧的实际比特数在 -2。
++            if (m_isVbv && m_isAbr && m_param->frameNumThreads == 1 &&
++                !m_2pass && !m_param->totalFrames && m_sliderPos >= 3 &&
++                m_sliceType == P_SLICE && m_bitrate <= 18000000 && m_bufferRate > 0)
++            {
++                const double last = x265_qScale2qp(m_lastQScaleFor[P_SLICE]);
++                const double curr = x265_qScale2qp(q);
++                double desired = x265_clip3(last - 1.0, last + 1.0, curr);
++                const int prior = (m_sliderPos - 2) % s_slidingWindowFrames;
++                const double ratio = double(m_encodedBitsWindow[prior]) / m_bufferRate;
++                const double costs = double(m_currentSatd) / X265_MAX(1, m_leadingNoBSatd);
++                // 前一帧严重超支或当前复杂度突增时允许立即提高量化值。
++                if (ratio > 3.0 || costs > 2.0)
++                    desired = X265_MAX(desired, curr);
++                desired = x265_clip3((double)m_param->rc.qpMin, (double)m_param->rc.qpMax, desired);
++                q = x265_qp2qScale(desired);
++                rce->qpNoVbv = desired;
+             }
+ 
+             if (m_2pass)
+--- a/common/threadpool.cpp
++++ b/common/threadpool.cpp
+@@ -28,4 +28,8 @@
+ 
+ #include <new>
++#if defined(__linux__)
++#include <sched.h>
++#include <unistd.h>
++#endif
+ 
+ #if defined(_WIN32_WINNT) && _WIN32_WINNT >= _WIN32_WINNT_WIN7
+@@ -90,4 +94,35 @@
+ // x265 private namespace
+ 
++#if defined(__linux__)
++// DeskLink 2026-12-16：只在识别出 16 个完整 SMT 核、线程编号逐对相隔 16
++// 时分散工作线程。受限的 cpuset、其他拓扑和读不到 sysfs 时保留系统调度。
++static bool canPairWorkers(int workers)
++{
++    cpu_set_t allowed;
++    if (workers != 16 || !access("no-pin", F_OK) ||
++        sched_getaffinity(0, sizeof(allowed), &allowed) || CPU_COUNT(&allowed) != 32)
++        return false;
++
++    for (int i = 0; i < workers; ++i)
++    {
++        if (!CPU_ISSET(i, &allowed) || !CPU_ISSET(i + workers, &allowed))
++            return false;
++        char path[112];
++        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", i);
++        FILE* f = fopen(path, "r");
++        if (!f)
++            return false;
++        int first, second;
++        char end;
++        bool paired = fscanf(f, "%d,%d%c", &first, &second, &end) == 3 &&
++                      end == '\n' && first == i && second == i + workers;
++        fclose(f);
++        if (!paired)
++            return false;
++    }
++    return true;
++}
++#endif
++
+ class WorkerThread : public Thread
+ {
+@@ -96,4 +131,5 @@
+     ThreadPool&  m_pool;
+     int          m_id;
++    bool         m_pair;
+     Event        m_wakeEvent;
+ 
+@@ -105,5 +141,5 @@
+     BondedTaskGroup* m_bondMaster;
+ 
+-    WorkerThread(ThreadPool& pool, int id) : m_pool(pool), m_id(id) {}
++    WorkerThread(ThreadPool& pool, int id, bool pair) : m_pool(pool), m_id(id), m_pair(pair) {}
+     virtual ~WorkerThread() {}
+ 
+@@ -118,9 +154,24 @@
+ #if _WIN32
+     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+-#else
+-    __attribute__((unused)) int val = nice(10);
+ #endif
+ 
+     m_pool.setCurrentThreadAffinity();
++#if defined(__linux__)
++    if (m_pair)
++    {
++        cpu_set_t mask;
++        CPU_ZERO(&mask);
++        CPU_SET(m_id, &mask);
++        CPU_SET(m_id + m_pool.m_numWorkers, &mask);
++        if (sched_setaffinity(0, sizeof(mask), &mask))
++            m_pair = false;
++    }
++#endif
++#if !_WIN32
++    if (!m_pair)
++    {
++        __attribute__((unused)) int val = nice(10);
++    }
++#endif
+ 
+     sleepbitmap_t idBit = (sleepbitmap_t)1 << m_id;
+@@ -503,4 +554,10 @@
+ 
+     m_numWorkers = numThreads;
++    bool pair = false;
++#if defined(__linux__)
++    pair = canPairWorkers(numThreads);
++    if (pair)
++        fprintf(stderr, "hevc_cpu_affinity smt_pairs=%d\n", numThreads);
++#endif
+ 
+     m_workers = X265_MALLOC(WorkerThread, numThreads);
+@@ -508,5 +565,5 @@
+     if (m_workers)
+         for (int i = 0; i < numThreads; i++)
+-            new (m_workers + i)WorkerThread(*this, i);
++            new (m_workers + i)WorkerThread(*this, i, pair);
+ 
+     m_jpTable = X265_MALLOC(JobProvider*, maxProviders);
+--- a/encoder/search.cpp
++++ b/encoder/search.cpp
+@@ -1551,5 +1551,7 @@
+             uint32_t rdModeList[MAX_RD_INTRA_MODES];
+             uint64_t bcost;
+-            int maxCandCount = 2 + m_param->rdLevel + ((depth + initTuDepth) >> 1);
++            // DeskLink：只有标记的帧内图像采用快速搜索。普通 P 帧中的帧内块不受影响。
++            const bool rapidIntra = m_frame->m_userData && m_slice->isIntra();
++            int maxCandCount = rapidIntra ? 1 : 2 + m_param->rdLevel + ((depth + initTuDepth) >> 1);
+ 
+             {
+@@ -1642,4 +1644,11 @@
+             }
+ 
++            // 仍比较全部 35 种亮度预测。直接用变换域代价最低者，保留下方
++            // 最终变换和强制切分，省去对同一候选的多次试编码。
++            if (rapidIntra && candCostList[0] != MAX_INT64)
++            {
++                bmode = rdModeList[0];
++                maxCandCount = 0;
++            }
+             /* measure best candidates using simple RDO (no TU splits) */
+             bcost = MAX_INT64;
+@@ -1808,4 +1817,9 @@
+             maxMode = 1;
+         }
++        // 当前私有构建为 I420。色度沿用当前亮度方向，保留完整的色度
++        // 编码表和索引，只收窄搜索范围。已预选方向的块保持原样。
++        if (m_frame->m_userData && m_slice->isIntra() && maxMode == NUM_CHROMA_MODE &&
++            modeList[maxMode - 1] == DM_CHROMA_IDX)
++            minMode = maxMode - 1;
+         // check chroma modes
+         for (uint32_t mode = minMode; mode < maxMode; mode++)
+@@ -5526,4 +5540,9 @@
+             fullCost.rdcost = m_rdCost.calcRdCost(fullCost.distortion, fullCost.bits);
+ 
++        // DeskLink 2026-12-16：只在非滚动帧对 8×8 额外尝试 4×4 变换。
++        // 必须在整块候选完成后裁剪。强制切分及码流中的分裂标志保持原样。
++        if (bCheckFull && bCheckSplit && (log2TrSize != 3 || m_frame->m_userData))
++            bCheckSplit = false;
++
+         if (m_param->limitTU && bCheckSplit)
+         {

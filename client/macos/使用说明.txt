@@ -1,0 +1,51 @@
+DeskLink 2.2.0 · Apple Silicon · macOS 13 及以上
+
+连接 Linux 桌面
+
+先在 Linux 上安装主机程序到 ~/.local/opt/desklink-rs，并登录 KDE X11。
+在 Mac 终端用 ssh alice@desktop.local 确认能登录同一个账号。请换成自己的用户名和地址。
+直接打开 DeskLink.app 时，建议使用 SSH 密钥或 SSH agent。应用使用本地签名，未经 Apple 公证。
+
+打开 DeskLink.command 或 DeskLink.app，输入用户名@主机、IP、域名或 SSH 别名。
+省略用户名时使用系统 SSH 设置。多个地址用逗号分隔，按顺序尝试。
+常用地址可写在 DeskLink.command 旁边的 desklink-hosts.txt 里，每行一个。
+如果 macOS 询问是否允许访问本地网络，请允许连接。
+
+已有其他客户端连接时，点击“断开并接管”会中断对方的操作和文件传输，桌面应用会保留。
+取消或 55 秒内不做选择，原连接不受影响。如果提示原连接已变化，请重新连接。
+
+剪贴板和文件
+
+默认自动同步新复制的文字和图片。只连接你信任的电脑。处理敏感内容前，请在连接窗口取消勾选，
+或在“传输”菜单里关闭“自动同步剪贴板”。
+在 Linux 应用里按 Ctrl+C 后，可在 Mac 应用里按 ⌘V。反过来，在 Mac 按 ⌘C 后可在 Linux 按 Ctrl+V。
+远程窗口里的 ⌘C 和 ⌘V 可手动复制和粘贴。终端等应用请使用各自的快捷键。
+
+在“传输”菜单里选择“发送 Mac 文件…”或“接收主机文件…”。接收时在 Linux 桌面选择文件。
+文件传输会另开一条 SSH 连接。两端收到的文件都放在 ~/Downloads/DeskLink，同名文件自动编号。
+发送文件夹前请先压缩。
+
+画面和声音
+
+“桌面”菜单可以切换全屏、横竖屏、跟随窗口比例和声音。声音默认关闭。
+“视频”菜单可以切换 H.265 和 H.264。标题栏的码率是目标上限，实际流量会随画面变化。
+自动模式先通过 SSH 传输视频，再尝试 UDP。UDP 不稳定时会暂时改用 SSH，恢复后自动切回。
+只有 SSH 能解析的别名可能一直使用 TCP。“连接”菜单可以固定使用 SSH / TCP 或刷新关键帧。
+
+终端示例（在 DeskLink.command 所在目录运行）
+
+指定账号和主机
+./DeskLink.command --host alice@desktop.local
+
+依次尝试两个地址，固定使用 TCP 和 H.264，保持显示器方向不变
+./DeskLink.command --host alice@192.0.2.10,alice@2001:db8::10 tcp fast keep
+
+多台显示器同时启用时保持原来的布局
+./DeskLink.command keep
+
+关闭剪贴板同步，将目标码率上限设为 55 Mbps
+DESKLINK_CLIPBOARD=0 DESKLINK_MBPS=55 ./DeskLink.command --host alice@desktop.local
+
+如果 4K H.265 画面错位，可尝试 DESKLINK_BANDS=0 ./DeskLink.command 关闭分列编码。
+DESKLINK_SCROLL=0 ./DeskLink.command 会同时关闭滚动对齐和分列编码。
+连接失败时，从终端启动查看报错，检查 SSH 登录、主机安装目录和 KDE X11 登录状态。

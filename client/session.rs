@@ -1,0 +1,796 @@
+use crate::{files::*, video::*, wire::*};
+use anyhow::{bail, ensure, Context, Result};
+use std::{
+    collections::VecDeque,
+    io::{Read, Write},
+    net::{ToSocketAddrs, UdpSocket},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender, SyncSender},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub fn setting(name: &str) -> String {
+    std::env::var(format!("DESKLINK_{name}"))
+        .or_else(|_| std::env::var(format!("X870_{name}")))
+        .unwrap_or_default()
+}
+// SSH accepts a login name. UDP needs only the network address.
+fn udp_host(destination: &str) -> &str {
+    destination.split_once('@').map_or(destination, |(_, h)| h)
+}
+pub fn hosts(list: &str) -> Result<Vec<String>> {
+    let mut out = vec![];
+    for s in list
+        .lines()
+        .flat_map(|l| l.split('#').next().unwrap().split(','))
+    {
+        let destination = s.trim();
+        if destination.is_empty() {
+            continue;
+        }
+        let valid = |v: &str| {
+            !v.is_empty()
+                && !v.starts_with(['-', '.'])
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        if let Some((user, _)) = destination.split_once('@') {
+            ensure!(
+                user.len() <= 255 && valid(user),
+                "SSH 用户名无效，请使用 用户名@主机 或 SSH 别名"
+            );
+        }
+        let mut h = udp_host(destination);
+        if h.starts_with('[') && h.ends_with(']') && h.contains(':') {
+            h = &h[1..h.len() - 1]
+        }
+        let ip = if let Some((a, z)) = h.split_once('%') {
+            a.parse::<std::net::Ipv6Addr>().is_ok() && valid(z)
+        } else {
+            h.parse::<std::net::IpAddr>().is_ok()
+        };
+        let numeric =
+            h.matches('.').count() == 3 && h.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        ensure!(
+            h.len() <= 255 && (ip || (!numeric && valid(h))),
+            "请输入有效的 IP、主机名或 SSH 别名"
+        );
+        let target = match destination.split_once('@') {
+            Some((user, _)) => format!("{user}@{h}"),
+            None => h.to_string(),
+        };
+        if !out.contains(&target) {
+            out.push(target)
+        }
+    }
+    ensure!(!out.is_empty(), "请至少输入一个地址");
+    Ok(out)
+}
+#[derive(Clone)]
+pub struct Options {
+    pub addr: String,
+    pub mode: String,
+    pub codec: String,
+    pub limit: u8,
+    pub tcp: bool,
+    pub sync: bool,
+    pub direct: bool,
+    pub probe: u32,
+    pub scroll: bool,
+}
+impl Options {
+    pub fn parse() -> Result<Self> {
+        let exe = std::env::current_exe()?;
+        let mut base = exe.parent().unwrap();
+        if base.ends_with("MacOS") {
+            base = base.ancestors().nth(3).unwrap_or(base)
+        }
+        let configured = ["DESKLINK_HOSTS", "DESKLINK_HOST", "X870_HOSTS", "X870_HOST"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok().filter(|s| !s.is_empty()));
+        let direct = configured.is_some();
+        let addr = configured.unwrap_or_else(|| {
+            std::fs::read_to_string(base.join("desklink-hosts.txt")).unwrap_or_default()
+        });
+        let rate = setting("MBPS");
+        let limit = if rate.is_empty() { 75 } else { rate.parse()? };
+        ensure!((8..=160).contains(&limit), "码率范围 8–160 Mbps");
+        let mut o = Self {
+            addr,
+            mode: "auto".into(),
+            codec: "hevc".into(),
+            limit,
+            tcp: false,
+            sync: setting("CLIPBOARD") != "0",
+            direct,
+            probe: 0,
+            scroll: setting("SCROLL") != "0",
+        };
+        let mut args = std::env::args().skip(1);
+        while let Some(s) = args.next() {
+            match s.as_str() {
+                "--host" => {
+                    o.addr = args
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("--host 后需要 IP 或主机名"))?;
+                    o.direct = true
+                }
+                "--connect" => o.direct = true,
+                "tcp" => o.tcp = true,
+                "--probe" => {
+                    o.probe = args.next().unwrap_or("120".into()).parse()?;
+                    ensure!(o.probe > 0, "frames");
+                    o.direct = true;
+                    o.sync = false
+                }
+                "fast" | "cpu" | "hevc" | "va" => o.codec = s,
+                "auto" | "keep" | "landscape" | "portrait" => o.mode = s,
+                _ if s.starts_with("--host=") => {
+                    o.addr = s[7..].into();
+                    o.direct = true
+                }
+                _ if s.starts_with("-psn_") => (),
+                _ => bail!("未知参数 {s}"),
+            }
+        }
+        if o.direct {
+            hosts(&o.addr)?;
+        }
+        Ok(o)
+    }
+}
+pub enum Update {
+    Busy(String, String, Sender<bool>),
+    Mode(String, u8, bool),
+    Info(String),
+    Closed(String),
+    Clipboard(bool, Vec<u8>),
+    Sound(Vec<u8>),
+    FilesDone(String),
+}
+pub enum Action {
+    Cmd(Cmd),
+    Data(u8, Vec<u8>),
+    Files(Option<Vec<PathBuf>>),
+    Cancel,
+}
+pub struct Client {
+    pub tx: Sender<Action>,
+    pub updates: Receiver<Update>,
+    pub frames: Receiver<Frame>,
+}
+impl Client {
+    pub fn open(o: Options) -> Self {
+        let (tx, actions) = mpsc::channel();
+        let (u, updates) = mpsc::channel();
+        let (f, frames) = mpsc::sync_channel(5);
+        thread::spawn(move || {
+            let result = connect(o, actions, u.clone(), f);
+            let _ = u.send(Update::Closed(
+                result.err().map(|e| e.to_string()).unwrap_or_default(),
+            ));
+        });
+        Self {
+            tx,
+            updates,
+            frames,
+        }
+    }
+    pub fn send(&self, c: Cmd) {
+        let _ = self.tx.send(Action::Cmd(c));
+    }
+}
+struct Ssh(Child);
+impl Drop for Ssh {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn ssh(host: &str) -> Command {
+    let mut c = Command::new(std::env::var_os("DESKLINK_SSH").unwrap_or("/usr/bin/ssh".into()));
+    c.args([
+        "-T",
+        "-o",
+        "ConnectTimeout=4",
+        "-o",
+        "ConnectionAttempts=1",
+        "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        "Compression=no",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ForwardX11=no",
+        "--",
+        host,
+        "exec",
+    ]);
+    c.stdin(Stdio::piped()).stdout(Stdio::piped());
+    c
+}
+fn remote(bin: &str) -> String {
+    format!("~/.local/opt/desklink-rs/{bin}")
+}
+fn transfer(
+    host: String,
+    ticket: String,
+    key: [u8; 32],
+    paths: Option<Vec<PathBuf>>,
+    ui: Sender<Update>,
+    cancel: Arc<AtomicBool>,
+) -> Result<()> {
+    let rate = setting("FILE_MBPS").parse::<u32>().unwrap_or(870).min(2500);
+    let mut c = ssh(&host);
+    c.arg(remote("desklink-media")).args(["files", &ticket]);
+    let mut p = Ssh(c.spawn()?);
+    let mut w = p.0.stdin.take().unwrap();
+    let mut r = p.0.stdout.take().unwrap();
+    w.write_all(&key)?;
+    w.write_all(&[if paths.is_some() { 1 } else { 2 }])?;
+    w.write_all(&rate.to_be_bytes())?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut last = Instant::now();
+        let mut report = |i: usize, n: usize, d: u64, total: u64| {
+            if last.elapsed() > Duration::from_millis(200) {
+                let _ = ui.send(Update::Info(format!(
+                    "文件 {i}/{n} · {:.1}/{:.1} MiB",
+                    d as f64 / 1048576.,
+                    total as f64 / 1048576.
+                )));
+                last = Instant::now()
+            }
+            Ok(())
+        };
+        let job = (|| -> Result<()> {
+            if let Some(list) = paths {
+                send_files(&mut w, &list, rate, &mut report)?;
+                let mut ack = [0; 2];
+                r.read_exact(&mut ack)?;
+                ensure!(&ack == b"OK", "文件校验失败")
+            } else {
+                let names = receive_files(&mut r, &downloads()?, &mut report)?;
+                ensure!(!names.is_empty(), "已取消")
+            }
+            Ok(())
+        })();
+        let _ = tx.send(job);
+    });
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("已取消")
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(v) => return v,
+            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("文件通道已关闭"),
+            _ => (),
+        }
+    }
+}
+enum Incoming {
+    Message(u8, Vec<u8>),
+    Part(u32, u16, Vec<u8>),
+    End,
+}
+fn udp(
+    host: String,
+    port: u16,
+    key: [u8; 32],
+    tx: SyncSender<Incoming>,
+    out: Output,
+    auto: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+) -> Result<()> {
+    let addr = (udp_host(&host), port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("UDP 地址不可用"))?;
+    let s = UdpSocket::bind(if addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    })?;
+    #[cfg(unix)]
+    unsafe {
+        use std::os::fd::AsRawFd;
+        let size: i32 = 4 << 20;
+        libc::setsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&size as *const i32).cast(),
+            4,
+        );
+    }
+    s.set_read_timeout(Some(Duration::from_millis(80)))?;
+    let (mut send_key, mut receive_key) = (Datagram::new(&key, 2), Datagram::new(&key, 1));
+    let mut b = [0u8; 1280];
+    let mut probe = Instant::now();
+    let mut ok = 0u64;
+    while alive.load(Ordering::Relaxed) {
+        if probe <= Instant::now() && auto.load(Ordering::Relaxed) {
+            let _ = send_key.transmit(&s, addr, 0, 0, &[]);
+            probe = Instant::now() + Duration::from_millis(if ok < 3 { 60 } else { 300 });
+        }
+        if let Ok((n, _)) = s.recv_from(&mut b) {
+            if let Some((id, i, chunk)) = receive_key.open(&mut b[..n]) {
+                if id == 0 {
+                    ok += 1;
+                    if ok >= 3 {
+                        control(&out, &Cmd::Probe)?
+                    }
+                } else if tx.send(Incoming::Part(id, i, chunk.to_vec())).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+fn greet(mut r: std::process::ChildStdout) -> Result<(std::process::ChildStdout, Cmd)> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut magic = [0; MAGIC.len()];
+        if r.read_exact(&mut magic).is_ok() && magic == MAGIC {
+            if let Ok((CONTROL, json)) = read(&mut r) {
+                if let Ok(cmd) = serde_json::from_slice::<Cmd>(&json) {
+                    let _ = tx.send((r, cmd));
+                }
+            }
+        }
+    });
+    Ok(rx.recv_timeout(Duration::from_secs(15))?)
+}
+fn connect(
+    o: Options,
+    actions: Receiver<Action>,
+    ui: Sender<Update>,
+    frames: SyncSender<Frame>,
+) -> Result<()> {
+    let ticket = format!("x870.{:08x}", u32::from_be_bytes(random()?));
+    for host in hosts(&o.addr)? {
+        let _ = ui.send(Update::Info(format!("正在连接 {host}")));
+        let mut p = Ssh(ssh(&host)
+            .arg(remote("desklink-video-session"))
+            .args(["open", &ticket, "49215"])
+            .spawn()?);
+        let r = p.0.stdout.take().unwrap();
+        let out = output(p.0.stdin.take().unwrap());
+        let Ok((mut r, mut greeting)) = greet(r) else {
+            continue;
+        };
+        if let Cmd::Busy(peer, generation) = greeting {
+            ensure!(
+                generation.len() == 32 && generation.bytes().all(|b| b.is_ascii_hexdigit()),
+                "会话标识无效"
+            );
+            ensure!(
+                o.probe == 0 && setting("UI_PROBE").is_empty(),
+                "已有桌面连接，探测不会接管"
+            );
+            let (reply, decision) = mpsc::channel();
+            if ui.send(Update::Busy(host.clone(), peer, reply)).is_err() {
+                return Ok(());
+            }
+            match decision.recv_timeout(Duration::from_secs(55)) {
+                Ok(true) => {
+                    let mut w = out.lock().unwrap();
+                    writeln!(w, "REPLACE {generation}")?;
+                    w.flush()?;
+                }
+                Ok(false) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(_) => bail!("接管确认已超时，未断开原连接"),
+            }
+            let _ = ui.send(Update::Info("正在等待原桌面恢复…".into()));
+            (r, greeting) = greet(r).context("接管未完成，请重新连接")?;
+        }
+        let (key, file_key, port) = match greeting {
+            Cmd::Hello {
+                key,
+                file_key,
+                port,
+            } => (key, file_key, port),
+            Cmd::Error(e) => bail!("{e}"),
+            _ => bail!("桌面会话已变化，请重试"),
+        };
+        let mode = if o.mode == "auto" {
+            "landscape".to_owned()
+        } else {
+            o.mode.clone()
+        };
+        control(
+            &out,
+            &Cmd::Start {
+                mode,
+                codec: o.codec,
+                limit: o.limit,
+                scroll: o.scroll,
+                bands: o.scroll && setting("BANDS") != "0",
+                trace: setting("TRACE") == "1",
+                burst: cfg!(target_os = "macos") && setting("BURST") != "0",
+            },
+        )?;
+        control(&out, &Cmd::Auto(!o.tcp))?;
+        // Apply the initial state before any queued user toggles, regardless of first-frame latency.
+        if o.sync {
+            control(&out, &Cmd::Sync(true))?;
+        }
+        let (tx, rx) = mpsc::sync_channel(1024);
+        let (alive, auto) = (
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(!o.tcp)),
+        );
+        if port > 0 {
+            let (u, v, a, l, h) = (
+                tx.clone(),
+                out.clone(),
+                auto.clone(),
+                alive.clone(),
+                host.clone(),
+            );
+            thread::spawn(move || {
+                if let Err(e) = udp(h, port, key, u, v, a, l) {
+                    eprintln!("UDP unavailable: {e}")
+                }
+            });
+        }
+        let t = tx.clone();
+        thread::spawn(move || {
+            while let Ok((k, b)) = read(&mut r) {
+                if t.send(Incoming::Message(k, b)).is_err() {
+                    return;
+                }
+            }
+            let _ = t.send(Incoming::End);
+        });
+        let (u, w, live) = (ui.clone(), out.clone(), alive.clone());
+        thread::spawn(move || {
+            let mut cancel = Arc::new(AtomicBool::new(false));
+            while live.load(Ordering::Relaxed) {
+                let event = match actions.recv_timeout(Duration::from_millis(200)) {
+                    Ok(x) => x,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(_) => Action::Cmd(Cmd::Quit),
+                };
+                let result = match event {
+                    Action::Cmd(Cmd::Quit) => {
+                        let _ = control(&w, &Cmd::Quit);
+                        break;
+                    }
+                    Action::Cmd(c) => {
+                        if let Cmd::Auto(v) = c {
+                            auto.store(v, Ordering::Relaxed)
+                        }
+                        control(&w, &c)
+                    }
+                    Action::Data(k, data) => send(&w, k, &[], &data),
+                    Action::Cancel => {
+                        cancel.store(true, Ordering::Relaxed);
+                        Ok(())
+                    }
+                    Action::Files(paths) => {
+                        cancel.store(true, Ordering::Relaxed);
+                        cancel = Arc::new(AtomicBool::new(false));
+                        let (h, t, ui, flag) =
+                            (host.clone(), ticket.clone(), u.clone(), cancel.clone());
+                        thread::spawn(move || {
+                            let result = transfer(h, t, file_key, paths, ui.clone(), flag);
+                            let _ = ui.send(Update::FilesDone(match result {
+                                Ok(()) => "文件已校验，保存至 ~/Downloads/DeskLink".into(),
+                                Err(e) => e.to_string(),
+                            }));
+                        });
+                        Ok(())
+                    }
+                };
+                if result.is_err() {
+                    break;
+                }
+            }
+            cancel.store(true, Ordering::Relaxed);
+            let _ = tx.send(Incoming::End);
+        });
+        let result = receive(rx, frames, ui, &out);
+        alive.store(false, Ordering::Relaxed);
+        let _ = control(&out, &Cmd::Quit);
+        return result;
+    }
+    bail!("无法连接，请检查 SSH 登录、DeskLink 安装路径和 Linux 桌面登录状态")
+}
+fn receive(
+    rx: Receiver<Incoming>,
+    frames: SyncSender<Frame>,
+    ui: Sender<Update>,
+    out: &Output,
+) -> Result<()> {
+    let mut traffic = crate::traffic::Traffic::new("media_rx_mbps");
+    let mut pending = VecDeque::<Assembly>::new();
+    let mut early = Vec::<(u32, u16, Vec<u8>)>::new();
+    let mut latest = 0;
+    let mut needs_key = true;
+    let mut last = Instant::now();
+    loop {
+        let timeout = if pending.is_empty() {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(1)
+        };
+        let msg = rx.recv_timeout(timeout);
+        match msg {
+            Ok(Incoming::End) | Err(mpsc::RecvTimeoutError::Disconnected) => bail!("连接已关闭"),
+            Ok(Incoming::Message(CONTROL, data)) => match serde_json::from_slice(&data)? {
+                Cmd::Mode(c, b, u) => {
+                    let _ = ui.send(Update::Mode(c, b, u));
+                }
+                Cmd::Error(s) => bail!("{s}"),
+                Cmd::Status(s) => {
+                    let _ = ui.send(Update::Info(s));
+                }
+                _ => (),
+            },
+            Ok(Incoming::Message(AUDIO, data)) => {
+                let _ = ui.send(Update::Sound(data));
+            }
+            Ok(Incoming::Message(k @ (CLIP | MANUAL), data)) => {
+                if (k == CLIP && data.len() >= 4 && (data.len() == 4 || valid_clip(&data[4..])))
+                    || (k == MANUAL && valid_clip(&data))
+                {
+                    let _ = ui.send(Update::Clipboard(k == CLIP, data));
+                }
+            }
+            Ok(Incoming::Message(k @ (ANNOUNCE | VIDEO), mut data)) => {
+                traffic.add(data.len() + 5);
+                let m = Meta::parse(&data)?;
+                ensure!(m.id == latest + 1, "帧号错误");
+                latest = m.id;
+                let mut a = if k == VIDEO {
+                    ensure!(data.len() == m.size + 14, "视频尺寸错误");
+                    data.drain(..14);
+                    Assembly::complete(m, data)
+                } else {
+                    ensure!(m.size <= 512 * 1024, "UDP 帧过大");
+                    Assembly::new(m)
+                };
+                early.retain(|(id, i, b)| {
+                    if *id == m.id {
+                        a.add(*i, b)
+                    }
+                    *id > m.id
+                });
+                pending.push_back(a);
+            }
+            Ok(Incoming::Message(REPAIR, b)) if b.len() >= 6 => {
+                traffic.add(b.len() + 5);
+                if let Some(a) = pending.iter_mut().find(|v| v.frame.m.id == be32(&b)) {
+                    a.add(be16(&b[4..]), &b[6..])
+                }
+            }
+            Ok(Incoming::Part(id, i, b)) => {
+                traffic.add(b.len() + crate::wire::DATAGRAM_OVERHEAD);
+                if id > latest {
+                    if early.len() < 1200 {
+                        early.push((id, i, b))
+                    }
+                } else if let Some(a) = pending.iter_mut().find(|v| v.frame.m.id == id) {
+                    a.add(i, &b)
+                }
+            }
+            _ => (),
+        }
+        while let Some(a) = pending.front_mut() {
+            if !a.done() {
+                let elapsed = a.frame.arrived.elapsed();
+                if elapsed > Duration::from_millis(35) {
+                    pending.pop_front();
+                    needs_key = true;
+                    control(out, &Cmd::Loss)?;
+                    continue;
+                }
+                if !a.asked && elapsed >= Duration::from_millis(3) {
+                    a.asked = true;
+                    control(out, &Cmd::Missing(a.frame.m.id, a.missing()))?
+                }
+                break;
+            }
+            let mut f = pending.pop_front().unwrap().frame;
+            last = Instant::now();
+            control(out, &Cmd::Ack(f.m.id))?;
+            if needs_key && !f.m.key {
+                continue;
+            }
+            f.arrived = last;
+            match frames.try_send(f) {
+                Ok(()) => needs_key = false,
+                Err(mpsc::TrySendError::Full(_)) => {
+                    needs_key = true;
+                    control(out, &Cmd::Refresh)?
+                }
+                Err(_) => return Ok(()),
+            }
+        }
+        ensure!(
+            last.elapsed() < Duration::from_secs(12),
+            "超过 12 秒无有效视频帧"
+        );
+    }
+}
+fn probe(o: Options) -> Result<()> {
+    let count = o.probe;
+    let client = Client::open(o);
+    let mut parser = Parser::default();
+    let mut udp = false;
+    let mut udp_frames = 0;
+    let mut first = None;
+    let mut shifts = 0;
+    #[cfg(target_os = "macos")]
+    let mut decoder = crate::mac::Decoder::default();
+    for i in 0..count {
+        let f = client.frames.recv_timeout(Duration::from_secs(16))?;
+        let (data, rows) = parser.parse(&f)?;
+        ensure!(!data.is_empty(), "no picture");
+        shifts += rows.is_some() as usize;
+        #[cfg(target_os = "macos")]
+        crate::mac::probe_frame(&mut decoder, &parser, &data, rows, &f)?;
+        if i == 0 {
+            println!("first={}x{} hevc={}", f.m.w, f.m.h, f.m.hevc);
+            first = Some(Instant::now())
+        }
+        while let Ok(u) = client.updates.try_recv() {
+            if let Update::Mode(c, r, v) = u {
+                println!("mode={c} budget={r} udp={v}");
+                udp = v
+            }
+        }
+        if udp {
+            udp_frames += 1
+        }
+    }
+    println!(
+        "frames={count} fps={:.2} udp_frames={udp_frames} scroll={shifts}",
+        (count - 1) as f64 / first.unwrap().elapsed().as_secs_f64()
+    );
+    client.send(Cmd::Quit);
+    let _ = client.updates.recv_timeout(Duration::from_millis(300));
+    Ok(())
+}
+pub fn entry() -> i32 {
+    let result = (|| -> Result<()> {
+        let o = Options::parse()?;
+        if o.probe > 0 {
+            return probe(o);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            crate::mac::run(o)
+        }
+        #[cfg(not(target_os = "macos"))]
+        bail!("请在 macOS 运行查看器，或使用 --probe 120")
+    })();
+    if let Err(e) = result {
+        eprintln!("DeskLink: {e:#}");
+        1
+    } else {
+        0
+    }
+}
+#[test]
+fn addresses() {
+    assert_eq!(
+        hosts("box,[2001:db8::1],box,192.0.2.1").unwrap(),
+        ["box", "2001:db8::1", "192.0.2.1"]
+    );
+    for s in [
+        "-v",
+        "a b",
+        "1.2.3.456",
+        "x;pwd",
+        "",
+        "@box",
+        "user@",
+        "a@b@c",
+        "-v@box",
+        "user@-o",
+        "a b@box",
+        "user@x;pwd",
+        "user@[::1]extra",
+    ] {
+        assert!(hosts(s).is_err())
+    }
+}
+#[test]
+fn ssh_destinations() {
+    let targets = hosts("lab, alice@[2001:db8::1], alice@2001:db8::1\nbob@lab # backup").unwrap();
+    assert_eq!(targets, ["lab", "alice@2001:db8::1", "bob@lab"]);
+    for (destination, address) in targets.iter().zip(["lab", "2001:db8::1", "lab"]) {
+        let command = ssh(destination);
+        assert_eq!(
+            command
+                .get_args()
+                .skip_while(|s| *s != "--")
+                .nth(1)
+                .unwrap(),
+            destination.as_str()
+        );
+        assert_eq!(udp_host(destination), address);
+    }
+    assert!(hosts(include_str!("macos/desklink-hosts.txt")).is_err());
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    struct Tap(Sender<Vec<u8>>, Vec<u8>);
+    impl Write for Tap {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.1.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            let _ = self.0.send(std::mem::take(&mut self.1));
+            Ok(())
+        }
+    }
+    #[test]
+    fn recover_missing_and_resume() {
+        let (tx, rx) = mpsc::sync_channel(32);
+        let (ft, fr) = mpsc::sync_channel(3);
+        let (ui, _) = mpsc::channel();
+        let (t, requests) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let out: Output = Arc::new(Mutex::new(Box::new(Tap(t, vec![]))));
+            let _ = receive(rx, ft, ui, &out);
+        });
+        let next = || {
+            let b = requests.recv_timeout(Duration::from_secs(1)).unwrap();
+            let (k, j) = read(&mut &b[..]).unwrap();
+            assert_eq!(k, CONTROL);
+            serde_json::from_slice::<Cmd>(&j).unwrap()
+        };
+        let mut m = Meta {
+            id: 1,
+            size: CHUNK + 1,
+            w: 3840,
+            h: 2160,
+            key: true,
+            hevc: true,
+            rate: 75,
+        };
+        tx.send(Incoming::Part(1, 1, vec![42])).unwrap();
+        tx.send(Incoming::Message(ANNOUNCE, m.pack().to_vec()))
+            .unwrap();
+        assert_eq!(next(), Cmd::Missing(1, vec![0]));
+        let mut fix = vec![0, 0, 0, 1, 0, 0];
+        fix.resize(CHUNK + 6, 0);
+        tx.send(Incoming::Message(REPAIR, fix)).unwrap();
+        assert_eq!(next(), Cmd::Ack(1));
+        assert_eq!(fr.recv().unwrap().data[CHUNK], 42);
+        m.id = 2;
+        m.key = false;
+        tx.send(Incoming::Message(ANNOUNCE, m.pack().to_vec()))
+            .unwrap();
+        assert_eq!(next(), Cmd::Missing(2, vec![0, 1]));
+        assert_eq!(next(), Cmd::Loss);
+        for id in [3, 4] {
+            m.id = id;
+            m.key = id == 4;
+            m.size = 1;
+            let mut b = m.pack().to_vec();
+            b.push(0);
+            tx.send(Incoming::Message(VIDEO, b)).unwrap();
+            assert_eq!(next(), Cmd::Ack(id));
+        }
+        assert_eq!(fr.recv().unwrap().m.id, 4);
+        tx.send(Incoming::End).unwrap();
+        reader.join().unwrap()
+    }
+}

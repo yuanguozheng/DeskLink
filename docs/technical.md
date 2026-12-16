@@ -1,0 +1,85 @@
+# DeskLink 2.2 技术说明
+
+帧间隔调节、UDP 加速及逐帧日志见 [Mac 帧间隔与链路耗时](presentation.md)。
+
+## 构建与安装
+
+主机使用 x86-64 Linux、Rust 1.86 或更新版本、C++17、CMake、NASM、OpenMP、X11、Xext、Xdamage、Xtst、libyuv 静态库、FFmpeg 8、libva、Vulkan Video 头文件和 libdrm-amdgpu。打包使用 Bash、zsh、Python 3、zip 和 unzip。采集程序使用 -march=native，换 CPU 后请重新构建。开发依赖可用 DESKLINK_DEV_ROOT 指向解开的 usr 目录。可把该变量和 DESKLINK_BUILD_MAC 写入忽略的 local.mk。
+
+运行时需要已有的 KDE X11 登录会话、SSH、systemd 用户管理器、xrandr 和 Python 3。剪贴板与选择器依赖 /usr/bin/python3 的 PyQt6。声音使用 pactl 和 parec。构建完成后，在本机用户目录安装主机端。
+
+```sh
+make host
+base="$HOME/.local/opt/desklink-rs"
+install -d -m 700 "$base"
+install -m 700 dist/linux/desklink-* "$base/"
+install -m 644 dist/linux/{LICENSE,NOTICE,ThirdPartyNotices.txt,x265-COPYING,libyuv-LICENSE} "$base/"
+```
+
+Mac 客户端针对 macOS 13 及以上 Apple Silicon。Linux 上先添加 aarch64-apple-darwin Rust 目标，再运行 make package DESKLINK_BUILD_MAC=your-mac。构建脚本把静态库经 SSH 送到指定 Mac 临时目录，使用 xcrun clang、系统 SDK 和 codesign，回收可执行文件并清理临时目录。需要已确认主机身份、支持非交互登录的 Mac。在 Mac 本地也可以直接运行 bash scripts/build-macos.sh。
+
+在 Git 工作目录中运行 `make package DESKLINK_BUILD_MAC=your-mac` 会生成 `dist/DeskLink.zip` 和 `dist/desklink-source.zip`。源码包使用 Git 跟踪的文件列表，读取当前磁盘内容，包括尚未提交的修改。打包前请检查 `git status`，确保新文件已加入 Git，个人配置没有加入。解压源码包后无需 Git 就能运行 `make host` 或 `make client`。
+
+在 Mac 空目录中解开 dist/DeskLink.zip，切换到包含 DeskLink 目录的上层目录，运行 bash /path/to/scripts/sign-macos.sh。得到的 DeskLink-signed.zip 带本地签名，未公证。依赖变更后，可用 Python 3.11、rust-docs 以及本地 Cargo 源码缓存运行 python3 scripts/notices.py 更新声明。
+
+## 连接设置和版本兼容
+
+在 Mac 上输入 `alice@desktop.local`，或使用 `./DeskLink.command --host alice@desktop.local`。省略用户名时，系统 SSH 会读取 `~/.ssh/config` 中的用户设置，默认使用本地登录名。文件传输使用相同的 SSH 目标。UDP 直接解析主机地址，不读取 SSH 的 HostName 或跳板设置。IPv6 可以写成 `alice@[2001:db8::10]`。
+
+客户端没有内置服务器地址。`--host` 优先于 `DESKLINK_HOSTS` 和 `DESKLINK_HOST`。未指定时，连接窗口从客户端目录里的 `desklink-hosts.txt` 读取地址。文件中每行一个地址，`#` 后的内容会被忽略。使用 `--connect` 可跳过窗口，直接连接已配置的地址。
+
+2.1 与 2.0 可以建立基本连接。接管确认和 4K H.265 五列并行编码要求两端都升级到 2.1。1.x 与 2.x 使用不同协议，不能互连。两个版本可以同时安装，切换前先退出正在使用的客户端。部分旧环境变量、会话锁和视频标记保留了早期的 `X870` 命名，以兼容旧版设置和协议。
+
+## 启动和退出
+
+客户端调用系统 SSH，远端 desklink-video-session 通过 systemd-run --user --pipe 启动 desklink-media。使用已有桌面，不新建登录会话，也不常驻监听 HTTP 端口。旧版共享的 x870-orientation 单元防止两个客户端同时切换方向。退出时 ExecStopPost 负责按记录恢复，若用户自行修改布局则不强制覆盖。只有一个活动输出时支持自动旋转。keep 跳过初始旋转。
+
+主机端默认使用 CPU 编码。测试 AMD 显卡的 VA-API 多切片编码时，曾发生 VCN 超时，导致 X11 停止响应。`use-vaapi` 和 `use-vulkan` 是实验选项，默认关闭。H.265 采集器报告失败时尝试 H.264 fast。采集超时或无法继续时结束会话。
+
+已有会话时，SSH 启动器检查用户级服务的主进程、套接字参数和本次 systemd InvocationID。新客户端显示来源 IP，旧服务可能没有地址。用户需在 55 秒内选择接管，默认取消。探测模式拒绝接管。确认后再次核对实例标识，通过一直持有的 pidfd 向原进程发送 SIGTERM。原连接变化、确认过期或无法核对时中止。原服务的退出清理与方向恢复结束后才可启动新服务。2.1 主机端会主动释放键鼠并通知原客户端。接管依赖 Linux pidfd 和 Python 3.9 及以上版本。
+
+## 采集、编码及画质
+
+XShm 将 X11 像素读入共享内存。采集、转换和编码分别运行，各阶段优先处理最新的未编码帧。XDamage 检测静止画面后可复用上一次的转换结果。libyuv 按 CPU 特性使用 SIMD，分八段直接生成 x265 要求的 I420 布局，避免一次整帧输入拷贝。用 AVBufferRef 保持输入有效，并校验步幅、填充、单参考帧和编码线程配置。X11 读屏本身仍有一次像素传输。4K 及以下的直接输入模式中，转换线程在首帧读屏期间申请并归还两个 I420 缓冲。每个 XShm 槽位首次参与滚动检测时才用八线程分行采样，后续检测使用原来的一条线程。启动目录下的 `copy-i420` 普通文件让编码器自拷贝输入，`no-damage` 关闭静态复用，删除对应文件并重连恢复默认。
+
+CPU H.265 把编码器初始化、首个 I420 表面分配和首次 XShm 读屏并行执行。默认预算下，首帧保留 4×4 文字边缘搜索，亮度先比较所有预测方向，再对最优候选做最终编码。
+
+CPU H.265 在 XDamage 可用时按屏幕变化通知安排读屏。每 18 次有效读屏检查一次耗时，反复慢读时微调等待窗口。没有通知也按截止时间唤醒，连续两次未发现变化后最多复用五帧。启动目录的 `no-event-clock` 文件可切回固定时钟，静态复用仍有效。日志 `capture_clock=damage` 或 `capture_clock=timer` 表示实际选择。
+
+通知晚于截止时间到达时，上一帧的 XShm 读取可能已经包含这次更新。按独占采集连接上的 X11 请求序号，过滤早于上一次 XDamageSubtract 的本对象通知，保留序号相等、后续更新和其他事件。没有额外的同步往返。每 120 帧的 `hevc_detail` 包含累计过滤数 `damage_covered_total` 和以帧周期百分比表示的等待窗口参数 `clock_lead_pct`。固定时钟为 0，默认通知模式从 135 开始。实际采集延迟需结合源帧时间测量。
+
+默认无 B 帧、无前瞻、单帧编码、同一 4K 帧并行处理五个切片，CTU 32、最小 CU 8。4K 主机的 `hevc_cpu` 日志可核对 `slices=5 direct=1 avx512=1`。目标达到 35 Mbps 时使用 24 ms VBV，低于 35 Mbps 时使用 30 ms VBV。目标不超过 18 Mbps 时平滑相邻 P 帧的初始 QP，复杂度突增时允许迅速提高 QP。热切码率时按比例保留缓冲占用，按每帧当时的码率计算累计预算，减少升降档后实际码率长时间偏低的情况。每帧校验包的 PTS，可随时请求关键帧。私有构建的源代码、变更及许可证见 `host/x265`。进程对大块内存使用透明大页提示，无需更改内核配置。
+
+对即将编码的亮度平面取 64×36 个点。平均绝对变化至少 42 且 16 档亮度直方图的总变差距离至少 25% 时，考虑生成一个独立关键帧。启动、外部关键帧以及大面积变化后保留 24 帧冷却，连续闪烁会延长冷却期。只有主机收到的编码预算至少为 35 Mbps、滚动调整后目标至少为 20 Mbps 时才会主动切换。这个关键帧临时缩短 4 ms VBV，后续普通帧恢复原窗口。可查 `hevc_cut` 的帧号、目标、大小、提交耗时和关键帧标记。主机启动目录下的 `no-scene-cut` 文件会关闭主动识别，不阻止丢包恢复、转向或外部关键帧请求。
+
+私有 x265 使用 RD 3。非滚动帧对 8×8 的变换块额外评估 4×4，滚动时省去这一步。检测到 16 个物理核心、每核两条相隔 16 的 SMT 线程且当前进程可用全部 32 条线程时，16 个编码工作线程各使用一个核心的两个逻辑 CPU，继承启动进程的一般调度优先级。日志 `hevc_cpu_affinity smt_pairs=16` 表示拓扑匹配。启动目录下建立 `no-pin` 后重连可关闭绑定。其他拓扑或绑定失败会退回原有的工作线程调度。没有改系统策略或保留独占 CPU。
+
+自动滚动对齐只用于双方协商成功的 H.265。主机逐列采样确定矩形内的垂直位移，先核对相邻列间的细节能否随位移对齐，排除窗口拖动和缩放中的重复底纹，再用 120 条稀疏横线校准正文和工具栏边界，在色度采样边界上循环移动像素行，固定栏留在原位。需要还原的帧附带位移 SEI。Mac 解码完成后用 Metal 复制 IOSurface 的亮度和色度平面，重排后的图像只用于显示，不会改变解码器的参考帧。主机确认持续滚动后，在编码目标高于 24 Mbps 时将其调到约 58%，最低 22 Mbps。连续 15 帧未确认移动后恢复。默认预算 75 Mbps 对应一般目标 45 Mbps、滚动目标 26 Mbps，实际净码率取决于内容。
+
+新版在双方协商后，对 4K 及以上且宽高都是 10 的倍数的 CPU H.265 图像，将每列的像素行按整屏高度的 0、1/5、2/5、3/5、4/5 循环错开。新增行可以由不同分片同时编码。转换时合并两次位移，客户端根据 shift02 后缀直接从解码表面复制至最终表面。每帧使用相同列布局，零行位移时也保留后缀。DESKLINK_BANDS=0 可单独关闭。未协商时保持 shift01。编码器在滚动的 P 帧保留 16×16 和 8×8 搜索，当 32×32 根块已有合并候选时省略另一次整块搜索。
+
+DESKLINK_SCROLL=0 关闭行对齐与分列。若带行位移的帧还原失败，客户端请求停止该优化。
+
+## 传输与恢复
+
+DeskLink/2 以 SSH 标准输入输出为可靠通道。SSH 传送控制消息、密钥、帧边界、补包、音频、剪贴板以及 TCP 模式下的视频。与 1.x 的 WebRTC 传输不兼容。客户端按顺序尝试候选主机，不聚合多个地址的带宽。
+
+主机在会话期间绑定临时 UDP 端口。双方通过 SSH 交换每次会话独立的随机密钥，UDP 数据报使用 AES-256-GCM、方向标识和序号。首帧先走 SSH。收到三次有效探测回包后，客户端通过 SSH 确认 UDP 可用。仅能由 SSH 解析的别名、跳板或防火墙可能令 UDP 无法直达，SSH 通道继续可用。
+
+每片最多 1180 字节，超过 512 KiB 的帧直接走 SSH。主机保留最近八帧。客户端收到帧描述后等待约 3 ms，再按索引请求缺片。超过 35 ms 仍不完整时请求恢复参考链并回退。退避从 2 秒递增到最多 30 秒，自动模式持续探测。固定 TCP 时停止主动探测。
+
+客户端反馈完整帧的到达情况。主机根据确认延迟、待确认帧数和修复请求降低预算，稳定后逐步恢复。默认预算 75 Mbps，H.265 的初始编码目标为 45 Mbps。标题栏预算不代表实际流量或硬性峰值上限。单帧大小、重传和其它业务都会影响短时带宽。
+
+media_tx_mbps 和 media_rx_mbps 每约五秒报告最近各窗口的峰值。按毫秒分桶，统计应用层视频数据、分片、帧描述及补包，排除音频、剪贴板、文件和底层网络开销。发送端按发送时间记账，接收端按组帧线程读取时间记账。SSH 整帧集中计入一次，短窗口数值可能明显高于物理链路速率。
+
+## 显示与音频
+
+客户端在 SSH 建连期间用合成参数集和私有测试表面预热硬解服务及 Metal，不显示预热画面。render_start 和 render_skip 分别提供启动与跳过提交的耗时数据。client/mac 使用 Rust 调用 AppKit、VideoToolbox、CoreVideo、Metal 和 AVFoundation。视频接收与显示间的通道容量为五帧。队列满时等待新的关键帧。渲染线程维护解码参考，必要时跳过迟到的画面提交。可用 DESKLINK_PACING=0 对照关闭节奏控制。render fps 统计向显示层提交的速率，无法反映实际面板扫描或输入到显示的延迟。音频默认关闭，开启后从 Linux 默认输出的 monitor 读取 48 kHz 双声道 16 位 PCM，经 SSH 发送给 Mac。
+
+## 共享与测试
+
+剪贴板双向同步可用 DESKLINK_CLIPBOARD=0 关闭。纯文本上限 4 MiB，PNG 上限 24 MiB 和 3200 万像素。文件使用单独的 SSH 连接和当前会话的临时授权，最多一次 256 个普通文件，逐文件 SHA-256 验证后以不覆盖方式保存。DESKLINK_FILE_MBPS 默认 870，0 表示不限速，最高可配置 2500。
+
+make test-takeover 使用 Xvfb :187 和独立的临时 systemd 用户单元检查拒绝探测、取消、确认接管和过期确认。make test-quality 用相同合成图样比较两种布局的解码亮度、色度和新露出区域的 PSNR。make test 运行 Rust 单元测试并检查 Apple Silicon 代码。make test-session 使用 Xvfb :186、临时 HOME、模拟 SSH 启动器和模拟文件选择，验证两端程序、实际采集、UDP 与 TCP 切换、输入、中文剪贴板和双向文件。make test-cpu 和 make test-x11 检查 C++ 采集、时钟、滚动、编码与 XDamage。上述测试不接管真实桌面。
+
+在已获授权的测试主机上可运行 ./DeskLink.command --host HOST --probe 120 keep 检查媒体会话。该命令会占用目标的桌面锁。DESKLINK_UI_PROBE=180 ./DeskLink.command --host HOST keep 使用隐藏窗口和独立剪贴板，输出帧提交间隔统计。测试不测物理屏幕刷新。

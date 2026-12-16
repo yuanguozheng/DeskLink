@@ -1,0 +1,171 @@
+#!/usr/bin/python3 -I
+"""当前桌面的手动传输与仅限连接期间的双向剪贴板。"""
+import ctypes as c
+import json
+import sys
+import os
+import struct
+from PyQt6.QtCore import QMimeData, QSocketNotifier
+from PyQt6.QtCore import QBuffer, QIODevice, QTimer, QStandardPaths
+from PyQt6.QtGui import QImage
+from PyQt6.QtWidgets import QApplication, QFileDialog
+
+app = QApplication(["DeskLink"])
+clip = app.clipboard()
+action = sys.argv[1]
+
+
+def shortcut(letter):
+    # 单独的 Display 连接，避免在 Qt 线程外复用输入注入状态。
+    x = c.CDLL("libX11.so.6")
+    test = c.CDLL("libXtst.so.6")
+    x.XOpenDisplay.restype = c.c_void_p
+    display = c.c_void_p(x.XOpenDisplay(None))
+    if not display:
+        raise RuntimeError("X11 unavailable")
+    try:
+        ctrl = x.XKeysymToKeycode(display, 0xffe3)
+        key = x.XKeysymToKeycode(display, ord(letter))
+        for code, down in ((ctrl, 1), (key, 1), (key, 0), (ctrl, 0)):
+            test.XTestFakeKeyEvent(display, code, down, c.c_ulong(0))
+        x.XSync(display, 0)
+    finally:
+        x.XCloseDisplay(display)
+
+
+def read_clip():
+    mime = clip.mimeData()
+    if not mime or (mime.hasUrls() and any(u.isLocalFile() for u in mime.urls())):
+        sys.exit(3)
+    if mime.hasImage():
+        image = clip.image()
+        if image.isNull() or image.width() * image.height() > 32000000:
+            sys.exit(3)
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        if not image.save(buf, "PNG"):
+            sys.exit(3)
+        data = bytes(buf.data())
+        if len(data) > 24 << 20:
+            sys.exit(3)
+        return b"P" + data
+    if mime.hasText():
+        data = mime.text().encode("utf-8")
+        if 0 < len(data) <= 4 << 20 and b"\0" not in data:
+            return b"T" + data
+    sys.exit(3)
+
+
+ORIGIN = "application/x-x870-clipboard"
+
+
+def install_clip(data):
+    mime = QMimeData()
+    if data[:1] == b"T":
+        mime.setText(data[1:].decode("utf-8"))
+    elif data[:1] == b"P":
+        image = QImage.fromData(data[1:], "PNG")
+        if image.isNull() or image.width() * image.height() > 32000000:
+            return False
+        mime.setImageData(image)
+    else:
+        return False
+    mime.setData(ORIGIN, b"1")
+    clip.setMimeData(mime)
+    return clip.ownsClipboard()
+
+
+def sync_clip():
+    # 不读取连接前的内容，只响应 CLIPBOARD 的新变更，忽略鼠标选区。
+    revision = bytes(4)
+    buf = bytearray()
+    events = QSocketNotifier(0, QSocketNotifier.Type.Read)
+    pending = QTimer()
+    pending.setSingleShot(True)
+
+    def publish(data=b""):
+        sys.stdout.buffer.write(struct.pack(">I", len(data)+4)+revision+data)
+        sys.stdout.buffer.flush()
+
+    def local_copy():
+        if clip.ownsClipboard():
+            return
+        mime = clip.mimeData()
+        if not mime or mime.hasFormat(ORIGIN) or mime.hasFormat("application/x-kde-passwordManagerHint"):
+            return
+        try:
+            data = read_clip()
+        except (SystemExit, UnicodeError, RuntimeError):
+            return
+        if not clip.ownsClipboard():
+            publish(data)
+
+    def receive():
+        nonlocal revision
+        chunk = os.read(0, 65536)
+        if not chunk:
+            app.quit()
+            return
+        buf.extend(chunk)
+        while len(buf) >= 4:
+            size = int.from_bytes(buf[:4], "big")
+            if not 6 <= size <= (24 << 20)+5:
+                app.exit(3)
+                return
+            if len(buf) < 4+size:
+                return
+            revision = bytes(buf[4:8])
+            data = bytes(buf[8:4+size])
+            del buf[:4+size]
+            pending.stop()
+            if not install_clip(data):
+                app.exit(3)
+                return
+            publish()
+
+    events.activated.connect(receive)
+    pending.timeout.connect(local_copy)
+    clip.dataChanged.connect(lambda: pending.start(12))
+    publish()
+    return app.exec()
+
+
+if action == "sync":
+    sys.exit(sync_clip())
+elif action == "choose":
+    base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.HomeLocation)
+    files, _ = QFileDialog.getOpenFileNames(None, "DeskLink · 选择要发往 Mac 的文件", base,
+        options=QFileDialog.Option.DontUseNativeDialog)
+    print(json.dumps(files))
+elif action in ("read", "capture"):
+    if action == "capture":
+        # 只读取本次 Ctrl+C 产生的内容，复制失败时保留 Mac 上原有的剪贴板。
+        changed = []
+        def accepted():
+            if not changed:
+                changed.append(True)
+                QTimer.singleShot(30, app.quit)
+        clip.dataChanged.connect(accepted)
+        QTimer.singleShot(0, lambda: shortcut("c"))
+        QTimer.singleShot(1500, app.quit)
+        app.exec()
+        if not changed:
+            sys.exit(4)
+    sys.stdout.buffer.write(read_clip())
+elif action in ("write", "paste"):
+    data = sys.stdin.buffer.read((24 << 20) + 2)
+    if not install_clip(data):
+        sys.exit(3)
+    def ready():
+        if not clip.ownsClipboard():
+            app.exit(3)
+            return
+        if action == "paste":
+            shortcut("v")
+        print("OK", flush=True)
+    # X11 由选择区所有者供应内容，收到所有权变化后退出。
+    clip.dataChanged.connect(lambda: None if clip.ownsClipboard() else app.quit())
+    QTimer.singleShot(10, ready)
+    sys.exit(app.exec())
+else:
+    sys.exit(2)

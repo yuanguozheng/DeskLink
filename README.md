@@ -1,0 +1,78 @@
+# DeskLink
+
+DeskLink 是一款从 Mac 操作 Linux 桌面的远程桌面工具。它连接已登录的 KDE X11 会话，保留当前打开的窗口。Linux 显示器上也能看到远程操作。
+
+客户端通过 SSH 启动主机程序。视频默认使用 H.265，也可以切换到 H.264。支持键鼠操作、双向剪贴板、文件传输和系统声音。
+
+## 系统要求
+
+| 设备 | 要求 |
+| --- | --- |
+| Linux 主机 | x86-64、KDE X11、systemd 用户服务，可通过 SSH 登录桌面所属的账号 |
+| Mac 客户端 | Apple Silicon、macOS 13 或更高版本，构建时需要 Xcode 命令行工具 |
+
+目前没有 Windows 客户端。[Windows 移植进度](docs/windows.md)
+
+## 从源码安装
+
+两台电脑使用同一版本的源码。先按[构建说明](docs/technical.md#构建与安装)安装依赖。以下命令都在源码根目录运行。
+
+### Linux
+
+在要远程操作的电脑上编译。编译器会使用本机 CPU 支持的指令，换电脑后建议重新构建。
+
+```sh
+make host
+base="$HOME/.local/opt/desklink-rs"
+install -d -m 700 "$base"
+install -m 700 dist/linux/desklink-* "$base/"
+install -m 644 dist/linux/LICENSE dist/linux/NOTICE dist/linux/*.txt dist/linux/*-COPYING dist/linux/*-LICENSE "$base/"
+```
+
+用当前账号登录 KDE X11 桌面。连接时 DeskLink 会自动启动，无需另设开机启动项。
+
+### Mac
+
+安装 Rust 和 Xcode 命令行工具后，在 Mac 上运行以下命令。
+
+```sh
+rustup target add aarch64-apple-darwin
+make client
+```
+
+也可以[从 Linux 调用 Mac 构建和打包](docs/technical.md#构建与安装)。应用使用本地签名，未经 Apple 公证。
+
+## 第一次连接
+
+1. 在 Mac 终端运行 `ssh alice@desktop.local`，用你的 Linux 用户名和主机地址替换示例。核对主机指纹，确认能登录后输入 `exit`。直接打开应用时，建议先配置 SSH 密钥或 SSH agent。
+2. 打开 `dist/DeskLink/DeskLink.command`，输入刚才用的 `alice@desktop.local`。也可以填 IPv4、IPv6 地址或 SSH 别名。省略用户名时，DeskLink 使用系统 SSH 的登录设置。
+3. 确认是否同步剪贴板，再点击“连接”。如果已有其他客户端连接，选择“断开并接管”会停止对方的操作和文件传输。点击“取消”或 55 秒内不做选择，原连接不受影响。
+
+要保存常用地址，编辑客户端目录里的 `desklink-hosts.txt`，每行一个。多个地址会按顺序尝试。不要把个人地址填进源码里的模板。
+
+## 常用操作
+
+| 操作 | 方法 |
+| --- | --- |
+| 复制文字和图片 | 默认自动同步。在 Linux 中按 `Ctrl+C`，切到 Mac 应用按 `⌘V`。反向复制用 `⌘C` 和 `Ctrl+V`。处理敏感内容前，在“传输”菜单里关闭“自动同步剪贴板”。 |
+| 发送或接收文件 | 在“传输”菜单里选择文件。两端都保存到 `~/Downloads/DeskLink`。发送文件夹前请先压缩。 |
+| 听到 Linux 的声音 | 在“桌面”菜单里选择“开启或关闭声音”。声音默认关闭。 |
+| 切换横竖屏 | 在“桌面”菜单里选择方向或“跟随窗口比例”。自动旋转只支持一个启用的显示器。多屏请用 `./DeskLink.command keep` 启动。 |
+
+刚连接时标题栏显示 TCP，视频通过 SSH 传输。UDP 可用时客户端会自动切换，网络不稳时会暂时改用 SSH。只有 SSH 能解析的别名可能一直使用 TCP。
+
+连接失败时，从终端运行 `./DeskLink.command` 查看报错。更多选项见 [Mac 使用说明](client/macos/使用说明.txt)。
+
+## 开发与测试
+
+- [client](client/) 包含 Rust 客户端。连接和文件传输在 [session.rs](client/session.rs)，Mac 窗口、解码、显示和输入在 [mac](client/mac/)。
+- [host](host/) 包含 [Rust 服务端](host/server/)、[C++ 桌面采集和编码](host/capture/)、[Python 桌面会话脚本](host/session/)。
+- [internal](internal/) 包含两端共用的通信协议、加密、视频解析和文件校验代码。
+
+在 Linux 上运行 `rustup target add aarch64-apple-darwin` 和 `make test`，执行 Rust 单元测试并检查 Mac 代码。画质、采集、接管和文件传输的测试方法见[技术说明](docs/technical.md#共享与测试)。
+
+## 许可证
+
+DeskLink 的源码、构建脚本和文档采用 [GPL-3.0-or-later](LICENSE)。分发二进制时，请保留许可和版权声明，并按许可证要求提供对应源码。
+
+第三方组件保留各自的许可证，详见 [NOTICE](NOTICE) 和 [Rust 依赖声明](ThirdPartyNotices.txt)。Linux 采集程序静态链接 [x265](host/x265/COPYING) 和 [libyuv](host/capture/libyuv-LICENSE)。仓库包含 [x265 原始源码、补丁和构建说明](host/x265/README.md)。

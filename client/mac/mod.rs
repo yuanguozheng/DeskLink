@@ -1,0 +1,686 @@
+#![allow(unused_unsafe)]
+#[macro_use]
+mod objc;
+mod decode;
+mod keys;
+mod render;
+mod share;
+use self::{
+    objc::*,
+    render::Stats,
+    share::{Audio, Clipboard},
+};
+use crate::{
+    session::{hosts, setting, Action, Client, Options, Update},
+    wire::Cmd,
+};
+use anyhow::{ensure, Result};
+pub use decode::{probe_frame, Decoder};
+use std::{
+    cell::RefCell,
+    ffi::CStr,
+    sync::{
+        mpsc::{Receiver, Sender},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {
+    static NSRunLoopCommonModes: Id;
+    static NSModalPanelRunLoopMode: Id;
+}
+#[link(name = "AVFoundation", kind = "framework")]
+extern "C" {}
+#[link(name = "AVFAudio", kind = "framework")]
+extern "C" {}
+#[link(name = "QuartzCore", kind = "framework")]
+extern "C" {}
+thread_local! {static VIEW:RefCell<Option<App>>=const{RefCell::new(None)};}
+struct App {
+    app: Id,
+    win: Id,
+    view: Id,
+    layer: Id,
+    tx: Sender<Action>,
+    updates: Receiver<Update>,
+    stats: Arc<Mutex<Stats>>,
+    board: Clipboard,
+    audio: Audio,
+    flags: usize,
+    wheel: [f64; 2],
+    rotation: String,
+    auto: bool,
+    changed: Instant,
+    size: Size,
+    video: Size,
+    mode: String,
+    report: Instant,
+    total: u64,
+    bytes: u64,
+    until: Instant,
+    probe: u64,
+    started: Instant,
+}
+fn group(bar: Id, title: &str) -> Id {
+    let it = new("NSMenuItem");
+    say!(bar, "addItem:", it);
+    let menu = get!(alloc("NSMenu"), "initWithTitle:", ns(title));
+    say!(it, "setSubmenu:", menu);
+    menu
+}
+fn chooser(app: Id, o: &mut Options) -> bool {
+    let bar = new("NSMenu");
+    group(bar, "DeskLink");
+    let edit = group(bar, "编辑");
+    for (t, a, k) in [
+        ("剪切", "cut:", "x"),
+        ("复制", "copy:", "c"),
+        ("粘贴", "paste:", "v"),
+        ("全选", "selectAll:", "a"),
+    ] {
+        get!(
+            edit,
+            "addItemWithTitle:action:keyEquivalent:",
+            ns(t),
+            sel(a),
+            ns(k)
+        );
+    }
+    say!(app, "setMainMenu:", bar);
+    let alert = new("NSAlert");
+    say!(alert, "setMessageText:", ns("连接 DeskLink 桌面"));
+    say!(
+        alert,
+        "setInformativeText:",
+        ns("输入用户名@主机、IP 或 SSH 别名。多个地址用逗号分隔。请只连接你信任的电脑。")
+    );
+    let field = get!(alloc("NSTextField"), "initWithFrame:", rect(400., 26.));
+    say!(
+        field,
+        "setStringValue:",
+        ns(&hosts(&o.addr).unwrap_or_default().join(", "))
+    );
+    say!(field, "setPlaceholderString:", ns("alice@desktop.local"));
+    say!(alert, "setAccessoryView:", field);
+    say!(alert, "setShowsSuppressionButton:", true);
+    let check = get!(alert, "suppressionButton");
+    say!(check, "setTitle:", ns("连接期间双向同步新复制的文本和图片"));
+    say!(check, "setState:", o.sync as isize);
+    get!(alert, "addButtonWithTitle:", ns("连接"));
+    let cancel = get!(alert, "addButtonWithTitle:", ns("取消"));
+    say!(cancel, "setKeyEquivalent:", ns("\x1b"));
+    say!(get!(alert, "window"), "setInitialFirstResponder:", field);
+    say!(app, "activateIgnoringOtherApps:", true);
+    while get!(alert, "runModal") == 1000 {
+        o.addr = text(get!(field, "stringValue"));
+        o.sync = get!(check, "state") == 1;
+        match hosts(&o.addr) {
+            Ok(_) => return true,
+            Err(e) => say!(alert, "setInformativeText:", ns(&e.to_string())),
+        }
+    }
+    false
+}
+fn menu(app: Id, view: Id, sync: bool) {
+    let bar = new("NSMenu");
+    let add = |menu: Id, title: &str, tag: usize, key: &str| {
+        let it = get!(
+            alloc("NSMenuItem"),
+            "initWithTitle:action:keyEquivalent:",
+            ns(title),
+            sel("deskAction:"),
+            ns(key)
+        );
+        say!(it, "setTag:", tag);
+        say!(it, "setTarget:", view);
+        say!(menu, "addItem:", it);
+        if tag == 23 {
+            say!(it, "setState:", sync as isize)
+        }
+    };
+    add(group(bar, "DeskLink"), "退出 DeskLink", 1, "q");
+    let desk = group(bar, "桌面");
+    for (i, t) in [
+        "进入或退出全屏",
+        "跟随窗口比例",
+        "横屏",
+        "竖屏",
+        "锁定当前方向",
+        "开启或关闭声音",
+    ]
+    .iter()
+    .enumerate()
+    {
+        add(desk, t, 2 + i, "")
+    }
+    let files = group(bar, "传输");
+    for (t, k, n) in [
+        ("自动同步剪贴板", "", 23),
+        ("复制主机选中内容到 Mac", "c", 17),
+        ("粘贴 Mac 内容到主机", "v", 18),
+        ("读取主机剪贴板", "", 8),
+        ("发送 Mac 剪贴板", "", 9),
+        ("发送 Mac 文件…", "", 19),
+        ("接收主机文件…", "", 20),
+        ("打开 Mac 接收目录", "", 21),
+        ("取消文件传输", "", 22),
+    ] {
+        add(files, t, n, k)
+    }
+    let video = group(bar, "视频");
+    for (i, t) in [
+        "H.264 · 低延迟",
+        "H.264 · CPU 极速",
+        "H.264 · VA-API（需主机开启）",
+        "H.265 · 自适应（默认）",
+    ]
+    .iter()
+    .enumerate()
+    {
+        add(video, t, i + 10, "")
+    }
+    let rates = group(bar, "码率上限");
+    for rate in [12, 20, 25, 35, 55, 75, 100, 130, 160] {
+        add(rates, &format!("{rate} Mbps"), 1000 + rate, "")
+    }
+    let link = group(bar, "连接");
+    add(link, "自动 · 优先 UDP", 14, "");
+    add(link, "固定 SSH / TCP", 15, "");
+    add(link, "刷新关键帧", 16, "");
+    say!(app, "setMainMenu:", bar);
+}
+fn direction(s: Size, prev: &str) -> String {
+    if s.w > 1.12 * s.h {
+        "landscape"
+    } else if s.h > 1.12 * s.w {
+        "portrait"
+    } else {
+        prev
+    }
+    .into()
+}
+impl App {
+    fn cmd(&self, c: Cmd) {
+        let _ = self.tx.send(Action::Cmd(c));
+    }
+    fn title(&self, t: &str) {
+        say!(self.win, "setTitle:", ns(&format!("DeskLink  ·  {t}")))
+    }
+    fn notice(&mut self, t: &str) {
+        self.until = Instant::now() + Duration::from_millis(1500);
+        self.title(t)
+    }
+    fn release(&mut self) {
+        self.flags = 0;
+        self.cmd(Cmd::Release)
+    }
+    fn action(&mut self, item: Id) {
+        self.release();
+        let tag = get!(item, "tag");
+        match tag {
+            1 => self.quit(),
+            2 => say!(self.win, "toggleFullScreen:", 0usize),
+            3..=6 => {
+                self.auto = tag == 3;
+                let d = match tag {
+                    3 => direction(self.size, &self.rotation),
+                    4 => "landscape".into(),
+                    5 => "portrait".into(),
+                    _ => return,
+                };
+                self.rotation = d.clone();
+                self.cmd(Cmd::Rotate(d))
+            }
+            7 => {
+                let v = self.audio.toggle();
+                self.cmd(Cmd::Audio(v));
+                self.notice(if v { "声音已开" } else { "声音已关" })
+            }
+            8 | 17 => self.cmd(Cmd::Copy(tag == 17)),
+            9 | 18 => {
+                if !self.board.send(&self.tx, tag == 18) {
+                    self.notice("请先复制文本或图片")
+                }
+            }
+            10..=13 => self.cmd(Cmd::Codec(["fast", "cpu", "va", "hevc"][tag - 10].into())),
+            14 | 15 => self.cmd(Cmd::Auto(tag == 14)),
+            16 => self.cmd(Cmd::Refresh),
+            19 => {
+                if let Some(paths) = share::choose() {
+                    let _ = self.tx.send(Action::Files(Some(paths)));
+                }
+            }
+            20 => {
+                self.notice("请在主机选择文件");
+                let _ = self.tx.send(Action::Files(None));
+            }
+            21 => {
+                if let Ok(dir) = crate::files::downloads() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    yes!(
+                        get!(class("NSWorkspace"), "sharedWorkspace"),
+                        "openURL:",
+                        get!(
+                            class("NSURL"),
+                            "fileURLWithPath:",
+                            ns(&dir.to_string_lossy())
+                        )
+                    );
+                }
+            }
+            22 => {
+                let _ = self.tx.send(Action::Cancel);
+            }
+            23 => {
+                self.board.toggle();
+                say!(item, "setState:", self.board.enabled as isize);
+                self.cmd(Cmd::Sync(self.board.enabled))
+            }
+            1008..=1160 => self.cmd(Cmd::Rate((tag - 1000) as u8)),
+            _ => (),
+        }
+    }
+    fn quit(&mut self) {
+        self.release();
+        self.cmd(Cmd::Quit);
+        say!(self.app, "stop:", 0usize);
+        let wake=get!(class("NSEvent"),"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",15usize,Point::default(),0usize,0f64,0isize,0usize,0i16,0isize,0isize);
+        if wake != 0 {
+            say!(self.app, "postEvent:atStart:", wake, true)
+        }
+    }
+    fn tick(&mut self) {
+        let now = Instant::now();
+        let bounds = invoke!(Rect, self.view, "bounds");
+        if bounds.size.w != self.size.w || bounds.size.h != self.size.h {
+            self.size = bounds.size;
+            self.changed = now;
+            let t = class("CATransaction");
+            say!(t, "begin");
+            say!(t, "setDisableActions:", true);
+            say!(self.layer, "setFrame:", bounds);
+            say!(t, "commit");
+        }
+        if self.auto && self.changed.elapsed() >= Duration::from_millis(350) {
+            let d = direction(self.size, &self.rotation);
+            if self.rotation != d {
+                self.rotation = d.clone();
+                self.cmd(Cmd::Rotate(d))
+            }
+        }
+        let (shown, total, bytes, skips, failures) = {
+            let s = self.stats.lock().unwrap();
+            (s.size, s.count, s.bytes, s.skips, s.failures)
+        };
+        self.video = shown;
+        if total > 0 {
+            self.board.poll(&self.tx)
+        }
+        while let Ok(u) = self.updates.try_recv() {
+            match u {
+                Update::Busy(host, peer, reply) => {
+                    let a = new("NSAlert");
+                    say!(a, "setMessageText:", ns("要断开已有连接并接管桌面吗？"));
+                    say!(a, "setInformativeText:", ns(&format!(
+                        "主机 {host} 已有来自 {peer} 的连接。接管会中断对方的操作和文件传输，已打开的桌面应用会保留。请在 55 秒内选择。"
+                    )));
+                    // Confirming the default button must never replace a session.
+                    let cancel = get!(a, "addButtonWithTitle:", ns("取消"));
+                    say!(cancel, "setKeyEquivalent:", ns("\r"));
+                    let take = get!(a, "addButtonWithTitle:", ns("断开并接管"));
+                    say!(take, "setKeyEquivalent:", ns(""));
+                    if yes!(take, "respondsToSelector:", sel("setHasDestructiveAction:")) {
+                        say!(take, "setHasDestructiveAction:", true);
+                    }
+                    let timer = get!(
+                        class("NSTimer"),
+                        "timerWithTimeInterval:target:selector:userInfo:repeats:",
+                        55f64,
+                        self.view,
+                        sel("expireTakeover:"),
+                        get!(a, "window"),
+                        false
+                    );
+                    say!(
+                        get!(class("NSRunLoop"), "currentRunLoop"),
+                        "addTimer:forMode:",
+                        timer,
+                        NSModalPanelRunLoopMode
+                    );
+                    let yes = get!(a, "runModal") == 1001;
+                    say!(timer, "invalidate");
+                    say!(a, "release");
+                    let _ = reply.send(yes);
+                    if !yes {
+                        self.quit();
+                        return;
+                    }
+                }
+                Update::Mode(c, b, udp) => {
+                    self.mode = format!(
+                        "{} · {} · {} Mbps",
+                        if c == "hevc" { "H.265" } else { "H.264" },
+                        if udp { "UDP" } else { "TCP" },
+                        b
+                    );
+                    eprintln!("mode {}", self.mode)
+                }
+                Update::Info(t) | Update::FilesDone(t) => self.notice(&t),
+                Update::Sound(data) => self.audio.play(&data),
+                Update::Clipboard(a, b) => self.board.update(a, &b),
+                Update::Closed(reason) => {
+                    if self.probe == 0 && !reason.is_empty() {
+                        let a = new("NSAlert");
+                        say!(a, "setMessageText:", ns("DeskLink 连接已停止"));
+                        say!(a, "setInformativeText:", ns(&reason));
+                        get!(a, "runModal");
+                    }
+                    self.quit();
+                    return;
+                }
+            }
+        }
+        if self.probe > 0
+            && (total >= self.probe || self.started.elapsed() > Duration::from_secs(20))
+        {
+            self.quit();
+            return;
+        }
+        if self.report.elapsed() >= Duration::from_secs(1) {
+            let elapsed = self.report.elapsed().as_secs_f64();
+            let fps = (total - self.total) as f64 / elapsed;
+            let mbps = (bytes - self.bytes) as f64 * 8e-6 / elapsed;
+            if now >= self.until {
+                self.title(&format!(
+                    "{}×{} · {} · {:.1} fps · {:.1} Mbps",
+                    shown.w, shown.h, self.mode, fps, mbps
+                ))
+            }
+            eprintln!("render fps={fps:.2} Mbps={mbps:.2} submitted={total} skip={skips} errors={failures}");
+            self.report = now;
+            self.total = total;
+            self.bytes = bytes;
+        }
+    }
+    fn key(&mut self, what: &str, e: Id) {
+        let flags = get!(e, "modifierFlags");
+        for (m, k) in [(1 << 17, 50), (1 << 18 | 1 << 20, 37), (1 << 19, 64)] {
+            if (self.flags & m != 0) != (flags & m != 0) {
+                self.cmd(Cmd::Key(k, flags & m != 0))
+            }
+        }
+        self.flags = flags;
+        if what == "flagsChanged:" {
+            return;
+        }
+        if let Some(&k) = keys::KEYS.get(invoke!(u16, e, "keyCode") as usize) {
+            if k != 0 {
+                let down = what == "keyDown:";
+                self.cmd(Cmd::Key(k, down));
+                if down && flags & (1 << 20) != 0 {
+                    self.cmd(Cmd::Key(k, false))
+                }
+            }
+        }
+    }
+    fn mouse(&mut self, what: &str, e: Id) {
+        let p = invoke!(Point, e, "locationInWindow");
+        let v = self.video;
+        let s = self.size;
+        if v.w <= 0. || v.h <= 0. || s.w <= 0. || s.h <= 0. {
+            return;
+        }
+        let scale = (s.w / v.w).min(s.h / v.h);
+        let x = 0.5 + (p.x - s.w / 2.) / (scale * v.w);
+        let y = 0.5 - (p.y - s.h / 2.) / (scale * v.h);
+        if !what.ends_with("Up:")
+            && !what.ends_with("Dragged:")
+            && (!(0.0..=1.).contains(&x) || !(0.0..=1.).contains(&y))
+        {
+            return;
+        }
+        let (x, y) = ((x * 65535.).round() as u16, (y * 65535.).round() as u16);
+        if what == "scrollWheel:" {
+            let factor = if yes!(e, "hasPreciseScrollingDeltas") {
+                0.06
+            } else {
+                1.
+            };
+            for (i, a) in ["scrollingDeltaY", "scrollingDeltaX"]
+                .into_iter()
+                .enumerate()
+            {
+                self.wheel[i] += factor * invoke!(f64, e, a);
+                let n = self.wheel[i].trunc();
+                self.wheel[i] -= n;
+                for _ in 0..(n.abs() as usize).min(10) {
+                    self.cmd(Cmd::Mouse(x, y, 4 + i as u8 * 2 + (n < 0.) as u8, true))
+                }
+            }
+        } else {
+            let down = what.ends_with("Down:");
+            let k = if !down && !what.ends_with("Up:") {
+                0
+            } else if what.starts_with("right") {
+                3
+            } else if what.starts_with("other") {
+                2
+            } else {
+                1
+            };
+            self.cmd(Cmd::Mouse(x, y, k, down))
+        }
+    }
+}
+extern "C" fn dispatch(_: Id, s: Id, e: Id) {
+    let name = unsafe { CStr::from_ptr(sel_getName(s)) }
+        .to_str()
+        .unwrap_or("");
+    VIEW.with(|v| {
+        if let Ok(mut v) = v.try_borrow_mut() {
+            if let Some(a) = v.as_mut() {
+                match name {
+                    "deskTick:" => a.tick(),
+                    "deskAction:" => a.action(e),
+                    "windowWillClose:" | "applicationWillTerminate:" => a.quit(),
+                    "windowDidResignKey:" => a.release(),
+                    "keyUp:" | "keyDown:" | "flagsChanged:" => a.key(name, e),
+                    _ => a.mouse(name, e),
+                }
+            }
+        }
+    });
+}
+// A modal alert runs a nested event loop while App is mutably borrowed.
+extern "C" fn expire_takeover(_: Id, _: Id, timer: Id) {
+    let app = get!(class("NSApplication"), "sharedApplication");
+    if get!(app, "modalWindow") == get!(timer, "userInfo") {
+        say!(app, "abortModal")
+    }
+}
+extern "C" fn accepts(_: Id, _: Id) -> bool {
+    true
+}
+fn register() -> Id {
+    unsafe {
+        let c = objc_allocateClassPair(class("NSView"), c"DeskLinkRustView".as_ptr(), 0);
+        for name in [
+            "deskTick:",
+            "deskAction:",
+            "windowWillClose:",
+            "applicationWillTerminate:",
+            "windowDidResignKey:",
+            "keyDown:",
+            "keyUp:",
+            "flagsChanged:",
+            "mouseDown:",
+            "mouseUp:",
+            "mouseDragged:",
+            "mouseMoved:",
+            "rightMouseDown:",
+            "rightMouseUp:",
+            "rightMouseDragged:",
+            "otherMouseDown:",
+            "otherMouseUp:",
+            "otherMouseDragged:",
+            "scrollWheel:",
+        ] {
+            class_addMethod(c, sel(name), dispatch as *const (), c"v@:@".as_ptr());
+        }
+        class_addMethod(
+            c,
+            sel("expireTakeover:"),
+            expire_takeover as *const (),
+            c"v@:@".as_ptr(),
+        );
+        class_addMethod(
+            c,
+            sel("acceptsFirstResponder"),
+            accepts as *const (),
+            c"B@:".as_ptr(),
+        );
+        objc_registerClassPair(c);
+        c
+    }
+}
+pub fn run(mut o: Options) -> Result<()> {
+    let _pool = Pool::new();
+    let app = get!(class("NSApplication"), "sharedApplication");
+    let probe = setting("UI_PROBE").parse::<u64>().unwrap_or(0);
+    yes!(
+        app,
+        "setActivationPolicy:",
+        if probe > 0 { 1isize } else { 0isize }
+    );
+    if probe > 0 {
+        o.sync = false;
+        o.direct = true
+    }
+    if !o.direct && !chooser(app, &mut o) {
+        return Ok(());
+    }
+    let screen = get!(class("NSScreen"), "mainScreen");
+    let area = invoke!(Rect, screen, "visibleFrame").size;
+    let auto = o.mode == "auto";
+    if auto {
+        o.mode = direction(area, "landscape")
+    }
+    let rotation = o.mode.clone();
+    let mut dims = if rotation == "portrait" {
+        rect(648., 1152.)
+    } else {
+        rect(1152., 648.)
+    };
+    if area.w > 0. && area.h > 0. {
+        let f = (area.w / dims.size.w).min(area.h / dims.size.h) * 0.83;
+        dims.size.w *= f;
+        dims.size.h *= f
+    }
+    let win = get!(
+        alloc("NSWindow"),
+        "initWithContentRect:styleMask:backing:defer:",
+        dims,
+        15usize,
+        2usize,
+        false
+    );
+    say!(win, "setReleasedWhenClosed:", false);
+    say!(win, "setAcceptsMouseMovedEvents:", true);
+    say!(win, "setContentMinSize:", Size { w: 320., h: 240. });
+    say!(
+        win,
+        "setBackgroundColor:",
+        get!(class("NSColor"), "blackColor")
+    );
+    let view = get!(get!(register(), "alloc"), "initWithFrame:", dims);
+    say!(win, "setContentView:", view);
+    say!(win, "setDelegate:", view);
+    say!(app, "setDelegate:", view);
+    say!(view, "setWantsLayer:", true);
+    let layer = new("AVSampleBufferDisplayLayer");
+    ensure!(layer != 0, "display layer unavailable");
+    say!(layer, "setFrame:", dims);
+    say!(get!(view, "layer"), "addSublayer:", layer);
+    menu(app, view, o.sync);
+    say!(win, "center");
+    yes!(win, "makeFirstResponder:", view);
+    if probe == 0 {
+        say!(win, "makeKeyAndOrderFront:", 0usize);
+        say!(app, "activateIgnoringOtherApps:", true)
+    }
+    let board = Clipboard::new(o.sync, probe > 0);
+    let Client {
+        tx,
+        updates,
+        frames,
+    } = Client::open(o);
+    let stats = Arc::new(Mutex::new(Stats::default()));
+    render::render(frames, tx.clone(), stats.clone(), layer);
+    let now = Instant::now();
+    let a = App {
+        app,
+        win,
+        view,
+        layer,
+        tx,
+        updates,
+        stats: stats.clone(),
+        board,
+        audio: Audio::default(),
+        flags: 0,
+        wheel: [0.; 2],
+        rotation,
+        auto,
+        changed: now,
+        size: dims.size,
+        video: Size::default(),
+        mode: "SSH".into(),
+        report: now,
+        total: 0,
+        bytes: 0,
+        until: now,
+        probe,
+        started: now,
+    };
+    a.title("正在连接");
+    VIEW.with(|v| v.replace(Some(a)));
+    let timer = get!(
+        class("NSTimer"),
+        "timerWithTimeInterval:target:selector:userInfo:repeats:",
+        0.004f64,
+        view,
+        sel("deskTick:"),
+        0usize,
+        true
+    );
+    say!(
+        get!(class("NSRunLoop"), "currentRunLoop"),
+        "addTimer:forMode:",
+        timer,
+        NSRunLoopCommonModes
+    );
+    say!(app, "run");
+    say!(timer, "invalidate");
+    VIEW.with(|v| v.replace(None));
+    if probe > 0 {
+        let mut s = stats.lock().unwrap();
+        s.gaps.sort_unstable();
+        let pct = |p: usize| s.gaps.get(s.gaps.len() * p / 100).copied().unwrap_or(0);
+        println!(
+            "ui submitted={} errors={} skipped={} restored={} p50_us={} p99_us={} max_us={}",
+            s.count,
+            s.failures,
+            s.skips,
+            s.shifted,
+            pct(50),
+            pct(99),
+            s.gaps.last().unwrap_or(&0)
+        );
+        ensure!(
+            s.count >= probe && s.failures == 0,
+            "UI verification failed"
+        )
+    }
+    Ok(())
+}

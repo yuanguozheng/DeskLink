@@ -1,0 +1,48 @@
+# Per-machine settings, build overrides and credentials
+/local.mk
+/.env
+/.env.*
+!/.env.example
+
+*.pem
+*.key
+*.p12
+*.pfx
+*.mobileprovision
+
+# DeskLink builds, x265 cache and local signing
+/dist/
+/host/x265/.cache/
+/DeskLink-signed.zip
+/client/macos/DeskLink.app/Contents/MacOS/
+/client/macos/DeskLink.app/Contents/_CodeSignature/
+*.dSYM/
+DerivedData/
+xcuserdata/
+
+# Direct builds outside Make and diagnostics
+*.test
+*.test.exe
+*.o
+*.obj
+*.prof
+*.pprof
+coverage.out
+coverage.html
+*.log
+__pycache__/
+*.py[cod]
+
+# Local editor and OS files
+.idea/
+.vscode/
+.cache/clangd/
+compile_commands.json
+*.swp
+*.swo
+.DS_Store
+._*
+Thumbs.db
+
+# Cargo
+/target/

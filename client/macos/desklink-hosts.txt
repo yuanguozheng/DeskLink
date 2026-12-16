@@ -1,0 +1,5 @@
+# 在解压后的客户端目录里编辑此文件。每行填一个地址，# 开头的行会被忽略。
+# alice@desktop.local
+# alice@192.0.2.10
+# alice@[2001:db8::10]
+# my-desktop

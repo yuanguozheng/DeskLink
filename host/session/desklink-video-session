@@ -1,0 +1,148 @@
+#!/usr/bin/python3
+"""SSH 私有会话，不创建对外的 HTTP 端口。"""
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import select
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+UNIT = "x870-orientation"
+
+
+def first_message(message):
+    body = b"\x01" + json.dumps(message).encode()
+    sys.stdout.buffer.write(b"DeskLink/2\n" + struct.pack(">I", len(body)) + body)
+    sys.stdout.buffer.flush()
+
+
+def refuse(reason):
+    first_message({"Error": reason})
+    sys.exit(1)
+
+
+def peer(address):
+    try:
+        return str(ipaddress.ip_address(address.split()[0]))
+    except (ValueError, IndexError):
+        return "未知地址"
+
+
+def active():
+    # The unit name is shared with older versions. Never stop the unit by name.
+    p = subprocess.run(["/usr/bin/systemctl", "--user", "show", UNIT + ".service",
+                        "-p", "ActiveState,MainPID,InvocationID"], capture_output=True,
+                       timeout=3, text=True)
+    props = dict(line.split("=", 1) for line in p.stdout.splitlines() if "=" in line)
+    if props.get("ActiveState") == "inactive":
+        return None
+    if props.get("ActiveState") != "active" or not props.get("InvocationID"):
+        refuse("桌面服务正在切换或不可用，请稍后重试")
+    pid = int(props["MainPID"])
+    if pid <= 1:
+        refuse("无法确认当前会话")
+    return pid, props["InvocationID"]
+
+
+def check_owner(pid):
+    proc = Path("/proc") / str(pid)
+    args = (proc / "cmdline").read_bytes().split(b"\0")
+    exe = Path(os.readlink(proc / "exe").removesuffix(" (deleted)"))
+    if (exe.name not in ("desklink-media", "x870-media")
+            or len(args) < 4 or not re.fullmatch(rb"x870\.[A-Za-z0-9]{8}", args[2])
+            or args[1] != os.fsencode(state.parent / (args[2].decode() + ".sock"))):
+        refuse("桌面正在被其他服务使用，未中断连接")
+    for item in (proc / "environ").read_bytes().split(b"\0"):
+        if item.startswith(b"DESKLINK_PEER="):
+            return peer(os.fsdecode(item.split(b"=", 1)[1]))
+    return "旧版客户端，地址未知"
+
+
+def ask_before_replacing():
+    owner = active()
+    if owner is None:
+        return
+    pid, generation = owner
+    # Keep an identity-bound process handle while the user decides. An old
+    # reply cannot target a replacement connection even if Linux reuses a PID.
+    try:
+        fd = os.pidfd_open(pid)
+        try:
+            address = check_owner(pid)
+            if active() != owner:
+                refuse("当前连接已变化，请重新连接")
+            first_message({"Busy": [address, generation]})
+            expected = ("REPLACE " + generation + "\n").encode()
+            deadline = time.monotonic() + 60
+            while expected:
+                left = deadline - time.monotonic()
+                if left <= 0 or not select.select([sys.stdin], [], [], left)[0]:
+                    sys.exit(0)
+                reply = os.read(0, len(expected))
+                if not reply or not expected.startswith(reply):
+                    sys.exit(0)
+                expected = expected[len(reply):]
+            if active() != owner:
+                refuse("原连接已变化，未中断其他会话，请重新连接")
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+        finally:
+            os.close(fd)
+    except (OSError, AttributeError):
+        refuse("无法核对或结束原连接，请重新连接")
+    # ExecStopPost restores the previous rotation before the next owner starts.
+    until = time.monotonic() + 10
+    while time.monotonic() < until:
+        if not state.parent.exists():
+            return
+        time.sleep(.08)
+    refuse("原会话仍在清理，请稍后重试")
+
+
+BASE=Path(__file__).resolve().parent
+v=runpy.run_path(str(BASE/'desklink-live'))
+state=v['STATE']
+action,ticket,value=sys.argv[1:]
+if not re.fullmatch('x870[.][A-Za-z0-9]{8}',ticket):sys.exit(2)
+socket=state.parent/(ticket+'.sock')
+if action=="path":
+    if not socket.is_socket():sys.exit(2)
+    print(socket)
+    sys.exit(0)
+if action=="open":
+    if not value.isdecimal() or not 1024<int(value)<65536:sys.exit(2)
+    runtime=v['RUNTIME']
+    os.environ.update(XDG_RUNTIME_DIR=str(runtime),DBUS_SESSION_BUS_ADDRESS="unix:path="+str(runtime/"bus"))
+    ask_before_replacing()
+    address = peer(os.environ.get("SSH_CONNECTION", ""))
+    # 用户服务继承当前图形会话。与无损入口互斥，退出时由原恢复逻辑还原方向。
+    cmd=['/usr/bin/systemd-run','--user','--quiet','--pipe','--collect','--wait',
+         '--unit='+UNIT,'--property=RuntimeDirectory='+UNIT,'--setenv=DESKLINK_PEER='+address,
+         '--property=RuntimeDirectoryMode=0700','--property=UMask=0077',
+         '--property=WorkingDirectory='+str(BASE),
+         '--property=ExecStopPost='+str(BASE/'desklink-live')+' --restore',
+         '--property=TimeoutStopSec=20s',str(BASE/'desklink-media'),str(socket),ticket,value]
+    os.execv(cmd[0],cmd)
+if value not in v['MODES'] or not socket.is_socket():sys.exit(2)
+if action=='init':
+    if v['connected']():sys.exit('请先断开旧的远程连接')
+    v['apply'](ticket,value)
+elif action=='rotate' and value!='keep':
+    with v['lock']():
+        owner,original,expected=json.loads(state.read_text())
+        current=v['query']()
+        if ticket!=owner or (expected and current!=tuple(expected)):sys.exit('显示布局已变化')
+        original=tuple(original) if original else current
+        after=v['target'](original,value)
+        v['write_state'](ticket,original,after)
+        if current!=after:
+            try:v['rotate'](after)
+            except Exception:
+                if v['query']()==current:v['write_state'](ticket,original,current)
+                raise
+else:sys.exit(2)
