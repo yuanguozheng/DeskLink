@@ -6,6 +6,9 @@ mod linux;
 #[cfg(target_os = "macos")]
 #[path = "../client/mac/mod.rs"]
 pub mod mac;
+#[cfg(any(target_os = "macos", test))]
+#[path = "../client/mac/menu.rs"]
+mod mac_menu;
 #[cfg(any(windows, target_os = "macos", test))]
 #[cfg_attr(all(test, target_os = "linux"), allow(dead_code))]
 #[path = "../host/portable/mod.rs"]

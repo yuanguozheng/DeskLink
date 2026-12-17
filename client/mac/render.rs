@@ -108,7 +108,7 @@ pub fn render(rx: Frames, tx: Sender<Action>, stats: Arc<Mutex<Stats>>, layer: I
             let (image, vt) = match result {
                 Ok(img) => img,
                 Err(e) => {
-                    eprintln!("decode frame={} {e}", f.m.id);
+                    ui_log!("decode frame={} {e}", f.m.id);
                     counters.lock().unwrap().failures += 1;
                     wait_key = true;
                     bad += 1;
@@ -127,7 +127,7 @@ pub fn render(rx: Frames, tx: Sender<Action>, stats: Arc<Mutex<Stats>>, layer: I
             let ready = Instant::now();
             bad = 0;
             if f.m.id <= 3 {
-                eprintln!(
+                ui_log!(
                     "render_start hevc={} frame={} queued_ms={:.2} decode_ms={:.2}",
                     f.m.hevc,
                     f.m.id,
@@ -218,7 +218,7 @@ pub fn render(rx: Frames, tx: Sender<Action>, stats: Arc<Mutex<Stats>>, layer: I
                     recent.clear();
                 }
                 if required || (reset && generation > 0) {
-                    eprintln!(
+                    ui_log!(
                         "video_flush generation={generation} frame={} required={required}",
                         meta.id
                     );
@@ -238,7 +238,7 @@ pub fn render(rx: Frames, tx: Sender<Action>, stats: Arc<Mutex<Stats>>, layer: I
                 let mut s = stats.lock().unwrap();
                 s.skips += 1;
                 if s.skips <= 5 || s.skips % 120 == 0 {
-                    eprintln!(
+                    ui_log!(
                         "render_skip frame={} age_ms={:.2} decode_ms={:.2} busy={busy}",
                         meta.id,
                         arrived.elapsed().as_secs_f64() * 1000.,
@@ -280,9 +280,11 @@ pub fn render(rx: Frames, tx: Sender<Action>, stats: Arc<Mutex<Stats>>, layer: I
                 if recent.len() == 300 {
                     drop(s);
                     recent.sort_unstable();
-                    eprintln!(
+                    ui_log!(
                         "presentation frames=300 p50_us={} p99_us={} max_us={}",
-                        recent[149], recent[296], recent[299]
+                        recent[149],
+                        recent[296],
+                        recent[299]
                     );
                     recent.clear();
                 }
@@ -323,7 +325,7 @@ fn presentation_policy() {
         let thread = pthread_mach_thread_np(libc::pthread_self());
         let status = thread_policy_set(thread, 2, policy.as_ptr(), 4);
         if status != 0 {
-            eprintln!("presentation_policy status={status} fallback=interactive");
+            ui_log!("presentation_policy status={status} fallback=interactive");
         }
     }
 }

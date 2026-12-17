@@ -91,3 +91,7 @@ media_tx_mbps 和 media_rx_mbps 每约五秒报告最近各窗口的峰值。按
 make test-takeover 使用 Xvfb :187 和独立的临时 systemd 用户单元检查拒绝探测、取消、确认接管和过期确认。make test-quality 用相同合成图样比较两种布局的解码亮度、色度和新露出区域的 PSNR。make test 运行 Rust 单元测试并检查 Apple Silicon 代码。make test-session 使用 Xvfb :186、临时 HOME、模拟 SSH 启动器和模拟文件选择，验证两端程序、实际采集、UDP 与 TCP 切换、输入、中文剪贴板和双向文件。make test-cpu 和 make test-x11 检查 C++ 采集、时钟、滚动、编码与 XDamage。上述测试不接管真实桌面。
 
 在已获授权的测试主机上可运行 ./DeskLink.command --host HOST --probe 120 keep 检查媒体会话。该命令会占用目标的桌面锁。DESKLINK_UI_PROBE=180 ./DeskLink.command --host HOST keep 使用隐藏窗口和独立剪贴板，输出帧提交间隔统计。测试不测物理屏幕刷新。
+
+### Mac 菜单诊断
+
+主线程通过有界队列输出界面日志，终端阻塞时允许丢弃日志。mac_menu 记录菜单安装、焦点、打开、关闭和动作执行。mac_ui 记录定时器长间隔与慢剪贴板读取。隐藏窗口测试中另外设置 DESKLINK_MENU_PROBE=1，会在一半帧数时从定时器内触发一次“刷新关键帧”，检查嵌套回调是否进入 handled。再设置 DESKLINK_MENU_POPUP_PROBE=1 会短暂弹出“连接”菜单并自动收起。它测试 AppKit 菜单跟踪，不模拟系统菜单栏鼠标点击。

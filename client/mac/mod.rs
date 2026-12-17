@@ -1,6 +1,10 @@
 #![allow(unused_unsafe)]
 #[macro_use]
 mod objc;
+mod log;
+macro_rules! ui_log {
+    ($($arg:tt)*) => { $crate::mac::log::post(format!($($arg)*)) }
+}
 mod decode;
 mod keys;
 #[path = "../../host/portable/mac.rs"]
@@ -19,7 +23,6 @@ use crate::{
 use anyhow::{ensure, Result};
 pub use decode::{probe_frame, Decoder};
 use std::{
-    cell::RefCell,
     ffi::CStr,
     sync::{
         mpsc::{Receiver, Sender},
@@ -38,7 +41,7 @@ extern "C" {}
 extern "C" {}
 #[link(name = "QuartzCore", kind = "framework")]
 extern "C" {}
-thread_local! {static VIEW:RefCell<Option<App>>=const{RefCell::new(None)};}
+thread_local! {static VIEW:crate::mac_menu::Dispatcher<App>=const{crate::mac_menu::Dispatcher::new()};}
 struct App {
     app: Id,
     win: Id,
@@ -67,6 +70,10 @@ struct App {
     until: Instant,
     probe: u64,
     started: Instant,
+    menu_probe: bool,
+    items: Vec<(usize, Id)>,
+    closing: bool,
+    tick_at: Instant,
 }
 fn group(bar: Id, title: &str) -> Id {
     let it = new("NSMenuItem");
@@ -128,9 +135,10 @@ fn chooser(app: Id, o: &mut Options) -> bool {
     }
     false
 }
-fn menu(app: Id, view: Id, sync: bool) {
+fn menu(app: Id, view: Id, o: &Options, auto: bool) -> Vec<(usize, Id)> {
+    let mut items = Vec::new();
     let bar = new("NSMenu");
-    let add = |menu: Id, title: &str, tag: usize, key: &str| {
+    let mut add = |menu: Id, title: &str, tag: usize, key: &str| {
         let it = get!(
             alloc("NSMenuItem"),
             "initWithTitle:action:keyEquivalent:",
@@ -141,9 +149,8 @@ fn menu(app: Id, view: Id, sync: bool) {
         say!(it, "setTag:", tag);
         say!(it, "setTarget:", view);
         say!(menu, "addItem:", it);
-        if tag == 23 {
-            say!(it, "setState:", sync as isize)
-        }
+        items.push((tag, it));
+        say!(it, "release");
     };
     add(group(bar, "DeskLink"), "退出 DeskLink", 1, "q");
     let desk = group(bar, "桌面");
@@ -194,7 +201,42 @@ fn menu(app: Id, view: Id, sync: bool) {
     add(link, "自动 · 优先 UDP", 14, "");
     add(link, "固定 SSH / TCP", 15, "");
     add(link, "刷新关键帧", 16, "");
+    let direction = match o.mode.as_str() {
+        _ if auto => 3,
+        "landscape" => 4,
+        "portrait" => 5,
+        _ => 6,
+    };
+    let codec = match o.codec.as_str() {
+        "fast" => 10,
+        "cpu" => 11,
+        "va" => 12,
+        _ => 13,
+    };
+    for (tag, item) in &items {
+        if [
+            direction,
+            codec,
+            if o.tcp { 15 } else { 14 },
+            1000 + o.limit as usize,
+        ]
+        .contains(tag)
+            || (*tag == 23 && o.sync)
+        {
+            say!(*item, "setState:", 1isize);
+        }
+    }
+    for i in 0..get!(bar, "numberOfItems") {
+        let root = get!(bar, "itemAtIndex:", i);
+        say!(get!(root, "submenu"), "setDelegate:", view);
+    }
     say!(app, "setMainMenu:", bar);
+    ui_log!(
+        "mac_menu phase=installed groups={} active={}",
+        get!(bar, "numberOfItems"),
+        yes!(app, "isActive")
+    );
+    items
 }
 fn direction(s: Size, prev: &str) -> String {
     if s.w > 1.12 * s.h {
@@ -221,9 +263,26 @@ impl App {
         self.flags = 0;
         self.cmd(Cmd::Release)
     }
-    fn action(&mut self, item: Id) {
+    fn action(&mut self, tag: usize) {
+        if self.closing {
+            return;
+        }
+        let start = Instant::now();
+        self.perform(tag);
+        ui_log!(
+            "mac_menu phase=handled tag={tag} elapsed_ms={}",
+            start.elapsed().as_millis()
+        );
+    }
+    fn perform(&mut self, tag: usize) {
         self.release();
-        let tag = get!(item, "tag");
+        if let Some(group) = crate::mac_menu::selection(tag) {
+            for &(id, item) in &self.items {
+                if group.contains(&id) {
+                    say!(item, "setState:", (tag == id) as isize);
+                }
+            }
+        }
         if self.recovering && matches!(tag, 8 | 9 | 17..=20) {
             self.notice("正在重连，恢复后请重新操作");
             return;
@@ -237,7 +296,10 @@ impl App {
                     3 => direction(self.size, &self.rotation),
                     4 => "landscape".into(),
                     5 => "portrait".into(),
-                    _ => return,
+                    _ => {
+                        self.notice("已锁定当前方向");
+                        return;
+                    }
                 };
                 self.rotation = d.clone();
                 self.cmd(Cmd::Rotate(d))
@@ -255,7 +317,10 @@ impl App {
             }
             10..=13 => self.cmd(Cmd::Codec(["fast", "cpu", "va", "hevc"][tag - 10].into())),
             14 | 15 => self.cmd(Cmd::Auto(tag == 14)),
-            16 => self.reset_video("manual"),
+            16 => {
+                self.reset_video("manual");
+                self.notice("已请求刷新关键帧");
+            }
             19 => {
                 if let Some(paths) = share::choose() {
                     let _ = self.tx.send(Action::Files(Some(paths)));
@@ -284,7 +349,9 @@ impl App {
             }
             23 => {
                 self.board.toggle();
-                say!(item, "setState:", self.board.enabled as isize);
+                if let Some(&(_, item)) = self.items.iter().find(|(n, _)| *n == tag) {
+                    say!(item, "setState:", self.board.enabled as isize);
+                }
                 self.cmd(Cmd::Sync(self.board.enabled))
             }
             1008..=1160 => self.cmd(Cmd::Rate((tag - 1000) as u8)),
@@ -292,6 +359,7 @@ impl App {
         }
     }
     fn quit(&mut self) {
+        self.closing = true;
         self.release();
         self.cmd(Cmd::Quit);
         say!(self.app, "stop:", 0usize);
@@ -303,7 +371,7 @@ impl App {
     fn reset_video(&self, reason: &str) {
         let mut stats = self.stats.lock().unwrap();
         stats.generation += 1;
-        eprintln!("video_resume reason={reason} generation={} received={} decoded={} submitted={} skips={} errors={}",stats.generation,stats.received,stats.decoded,stats.count,stats.skips,stats.failures);
+        ui_log!("video_resume reason={reason} generation={} received={} decoded={} submitted={} skips={} errors={}",stats.generation,stats.received,stats.decoded,stats.count,stats.skips,stats.failures);
         drop(stats);
         self.cmd(Cmd::Refresh);
     }
@@ -332,7 +400,7 @@ impl App {
                     say!(self.layer, "removeFromSuperlayer");
                     self.layer = replacement;
                     say!(tx, "commit");
-                    eprintln!("video_rebuild last_rx={}", self.activity.unwrap().0);
+                    ui_log!("video_rebuild last_rx={}", self.activity.unwrap().0);
                     render::render(
                         self.frames.clone(),
                         self.tx.clone(),
@@ -344,8 +412,64 @@ impl App {
             self.reset_video(reason);
         }
     }
+    fn probe_menu(&self) {
+        // Exercise a real target/action from a nested AppKit callback in
+        // the hidden viewer only. Do not synthesize mouse or keyboard input.
+        let bar = get!(self.app, "mainMenu");
+        for i in 0..get!(bar, "numberOfItems") {
+            let item = get!(bar, "itemAtIndex:", i);
+            let menu = get!(item, "submenu");
+            say!(menu, "update");
+            let idx = invoke!(isize, menu, "indexOfItemWithTag:", 16isize);
+            ui_log!(
+                "mac_menu phase=probe group={} count={} enabled={} refresh={idx}",
+                text(get!(menu, "title")),
+                get!(menu, "numberOfItems"),
+                yes!(item, "isEnabled")
+            );
+            if idx >= 0 {
+                if setting("MENU_POPUP_PROBE") == "1" {
+                    let timer = get!(
+                        class("NSTimer"),
+                        "timerWithTimeInterval:target:selector:userInfo:repeats:",
+                        0.080f64,
+                        self.view,
+                        sel("closeProbeMenu:"),
+                        menu,
+                        false
+                    );
+                    say!(
+                        get!(class("NSRunLoop"), "currentRunLoop"),
+                        "addTimer:forMode:",
+                        timer,
+                        NSRunLoopCommonModes
+                    );
+                    yes!(
+                        menu,
+                        "popUpMenuPositioningItem:atLocation:inView:",
+                        0usize,
+                        Point { x: 1., y: 1. },
+                        0usize
+                    );
+                    say!(timer, "invalidate");
+                }
+                say!(menu, "performActionForItemAtIndex:", idx);
+            }
+        }
+    }
     fn tick(&mut self) {
         let now = Instant::now();
+        let gap = now.saturating_duration_since(self.tick_at);
+        self.tick_at = now;
+        if gap >= Duration::from_millis(500) {
+            ui_log!(
+                "mac_ui phase=tick_gap ms={} active={} key={} modal={}",
+                gap.as_millis(),
+                yes!(self.app, "isActive"),
+                yes!(self.win, "isKeyWindow"),
+                get!(self.app, "modalWindow") != 0
+            );
+        }
         if self.watch.due(now) {
             self.check_video(now);
         }
@@ -371,10 +495,22 @@ impl App {
             (s.size, s.count, s.bytes, s.skips, s.failures)
         };
         self.video = shown;
-        if total > 0 && !self.recovering {
-            self.board.poll(&self.tx)
+        if self.menu_probe && total >= (self.probe / 2).max(1) {
+            self.menu_probe = false;
+            self.probe_menu();
         }
-        while let Ok(u) = self.updates.try_recv() {
+        if total > 0 && !self.recovering {
+            let before = Instant::now();
+            self.board.poll(&self.tx);
+            if before.elapsed() >= Duration::from_millis(150) {
+                ui_log!("mac_ui phase=clipboard ms={}", before.elapsed().as_millis());
+            }
+        }
+        // Always return to AppKit between batches, even under a flood of updates.
+        for _ in 0..32 {
+            let Ok(u) = self.updates.try_recv() else {
+                break;
+            };
             match u {
                 Update::Busy(host, peer, reply) => {
                     let a = new("NSAlert");
@@ -435,7 +571,7 @@ impl App {
                         if udp { "UDP" } else { "TCP" },
                         b
                     );
-                    eprintln!("mode {}", self.mode)
+                    ui_log!("mode {}", self.mode)
                 }
                 Update::Info(t) | Update::FilesDone(t) => self.notice(&t),
                 Update::Sound(data) => self.audio.play(&data),
@@ -477,7 +613,7 @@ impl App {
                     shown.w, shown.h, self.mode, fps, mbps
                 ))
             }
-            eprintln!("render fps={fps:.2} Mbps={mbps:.2} submitted={total} skip={skips} errors={failures}");
+            ui_log!("render fps={fps:.2} Mbps={mbps:.2} submitted={total} skip={skips} errors={failures}");
             self.report = now;
             self.total = total;
             self.bytes = bytes;
@@ -563,27 +699,54 @@ extern "C" fn dispatch(_: Id, s: Id, e: Id) {
     let name = unsafe { CStr::from_ptr(sel_getName(s)) }
         .to_str()
         .unwrap_or("");
+    if matches!(name, "menuWillOpen:" | "menuDidClose:") {
+        ui_log!(
+            "mac_menu phase={} group={}",
+            if name == "menuWillOpen:" {
+                "open"
+            } else {
+                "close"
+            },
+            text(get!(e, "title"))
+        );
+        return;
+    }
+    let click = (name == "deskAction:").then(|| get!(e, "tag"));
     VIEW.with(|v| {
-        if let Ok(mut v) = v.try_borrow_mut() {
-            if let Some(a) = v.as_mut() {
-                match name {
-                    "deskTick:" => a.tick(),
-                    "deskAction:" => a.action(e),
-                    "windowWillClose:" | "applicationWillTerminate:" => a.quit(),
-                    "windowDidResignKey:" => {
-                        a.release();
-                        a.check_video(Instant::now());
-                    }
-                    "windowDidBecomeKey:"
-                    | "windowDidChangeOcclusionState:"
-                    | "windowDidDeminiaturize:"
-                    | "windowDidMiniaturize:"
-                    | "applicationDidBecomeActive:" => a.check_video(Instant::now()),
-                    "keyUp:" | "keyDown:" | "flagsChanged:" => a.key(name, e),
-                    _ => a.mouse(name, e),
-                }
-            }
+        if let Some(tag) = click {
+            ui_log!(
+                "mac_menu phase=click tag={tag} deferred={}",
+                v.view.try_borrow().is_err()
+            );
         }
+        v.route(
+            click,
+            |a| match name {
+                "deskTick:" => a.tick(),
+                "windowWillClose:" | "applicationWillTerminate:" => a.quit(),
+                "windowDidResignKey:" => {
+                    a.release();
+                    a.check_video(Instant::now());
+                }
+                "applicationDidBecomeActive:" | "windowDidBecomeKey:" => {
+                    let bar = get!(a.app, "mainMenu");
+                    ui_log!(
+                        "mac_menu phase=focus groups={} active={} key={} modal={}",
+                        get!(bar, "numberOfItems"),
+                        yes!(a.app, "isActive"),
+                        yes!(a.win, "isKeyWindow"),
+                        get!(a.app, "modalWindow") != 0
+                    );
+                    a.check_video(Instant::now());
+                }
+                "windowDidChangeOcclusionState:"
+                | "windowDidDeminiaturize:"
+                | "windowDidMiniaturize:" => a.check_video(Instant::now()),
+                "keyUp:" | "keyDown:" | "flagsChanged:" => a.key(name, e),
+                _ => a.mouse(name, e),
+            },
+            App::action,
+        );
     });
 }
 // A modal alert runs a nested event loop while App is mutably borrowed.
@@ -592,6 +755,9 @@ extern "C" fn expire_takeover(_: Id, _: Id, timer: Id) {
     if get!(app, "modalWindow") == get!(timer, "userInfo") {
         say!(app, "abortModal")
     }
+}
+extern "C" fn close_probe_menu(_: Id, _: Id, timer: Id) {
+    say!(get!(timer, "userInfo"), "cancelTrackingWithoutAnimation");
 }
 extern "C" fn accepts(_: Id, _: Id) -> bool {
     true
@@ -602,6 +768,8 @@ fn register() -> Id {
         for name in [
             "deskTick:",
             "deskAction:",
+            "menuWillOpen:",
+            "menuDidClose:",
             "windowWillClose:",
             "applicationWillTerminate:",
             "windowDidResignKey:",
@@ -627,6 +795,12 @@ fn register() -> Id {
         ] {
             class_addMethod(c, sel(name), dispatch as *const (), c"v@:@".as_ptr());
         }
+        class_addMethod(
+            c,
+            sel("closeProbeMenu:"),
+            close_probe_menu as *const (),
+            c"v@:@".as_ptr(),
+        );
         class_addMethod(
             c,
             sel("expireTakeover:"),
@@ -701,7 +875,7 @@ pub fn run(mut o: Options) -> Result<()> {
     ensure!(layer != 0, "display layer unavailable");
     say!(layer, "setFrame:", dims);
     say!(get!(view, "layer"), "addSublayer:", layer);
-    menu(app, view, o.sync);
+    let items = menu(app, view, &o, auto);
     say!(win, "center");
     yes!(win, "makeFirstResponder:", view);
     if probe == 0 {
@@ -746,9 +920,13 @@ pub fn run(mut o: Options) -> Result<()> {
         until: now,
         probe,
         started: now,
+        items,
+        closing: false,
+        tick_at: now,
+        menu_probe: probe > 0 && setting("MENU_PROBE") == "1",
     };
     a.title("正在连接");
-    VIEW.with(|v| v.replace(Some(a)));
+    VIEW.with(|v| v.view.replace(Some(a)));
     let timer = get!(
         class("NSTimer"),
         "timerWithTimeInterval:target:selector:userInfo:repeats:",
@@ -766,7 +944,7 @@ pub fn run(mut o: Options) -> Result<()> {
     );
     say!(app, "run");
     say!(timer, "invalidate");
-    VIEW.with(|v| v.replace(None));
+    VIEW.with(|v| v.view.replace(None));
     if probe > 0 {
         let mut s = stats.lock().unwrap();
         s.gaps.sort_unstable();

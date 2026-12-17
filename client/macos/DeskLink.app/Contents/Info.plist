@@ -6,8 +6,8 @@
 <key>CFBundleName</key><string>DeskLink</string>
 <key>CFBundleDisplayName</key><string>DeskLink</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>2.4.0</string>
-<key>CFBundleVersion</key><string>26</string>
+<key>CFBundleShortVersionString</key><string>2.4.1</string>
+<key>CFBundleVersion</key><string>27</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>
 <key>NSLocalNetworkUsageDescription</key><string>连接你的 DeskLink 主机，接收当前桌面画面并发送键鼠操作。</string>

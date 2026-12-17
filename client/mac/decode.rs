@@ -187,7 +187,7 @@ impl Metal {
         say!(kernel, "release");
         say!(library, "release");
         if pipeline == 0 {
-            eprintln!(
+            ui_log!(
                 "metal_pipeline fallback=blit {}",
                 text(get!(err, "localizedDescription"))
             );
@@ -200,7 +200,7 @@ impl Metal {
         if output.is_err() && self.pipeline != 0 && self.pool.0 != 0 {
             // A decoder texture or a particular device may reject shader writes.
             // Retry the same decoded surface, then keep blits for this session.
-            eprintln!("metal_restore fallback=blit");
+            ui_log!("metal_restore fallback=blit");
             say!(self.pipeline, "release");
             self.pipeline = 0;
             return self.copy(img, shift);
@@ -228,7 +228,7 @@ impl Metal {
             if crate::session::setting("RESTORE") != "blit" {
                 self.pipeline = Self::compile(device);
             }
-            eprintln!(
+            ui_log!(
                 "metal_restore format={:08x} compute={}",
                 CVPixelBufferGetPixelFormatType(img),
                 self.pipeline != 0
@@ -396,7 +396,7 @@ impl Decoder {
                 && Metal::default()
                     .restore(img.0, Rows(0, 0, 100, 100, 0, true))
                     .is_ok();
-            eprintln!(
+            ui_log!(
                 "render_warm vt={vt} metal={metal} elapsed_ms={:.2}",
                 begin.elapsed().as_secs_f64() * 1000.
             );

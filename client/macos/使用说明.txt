@@ -1,4 +1,4 @@
-DeskLink 2.4.0 · Apple Silicon · macOS 13 及以上
+DeskLink 2.4.1 · Apple Silicon · macOS 13 及以上
 
 连接 Linux 桌面
 
@@ -66,3 +66,9 @@ DESKLINK_SCROLL=0 ./DeskLink.command 会同时关闭滚动对齐和分列编码�
 把 DeskLink 文件夹放到 ~/DeskLink，开启系统「远程登录」。准备好 FFmpeg，可通过 brew install ffmpeg 安装。
 在当前桌面运行 DeskLink-Server.command，按系统提示允许录屏、辅助功能并重新启动主机程序。
 用当前登录用户通过 SSH 连接。保持服务器窗口打开，关闭窗口结束共享。
+
+菜单诊断
+
+从 DeskLink.command 启动时，终端中的 mac_menu 记录菜单打开、关闭和动作执行。
+mac_ui phase=tick_gap 表示主线程定时器超过 500 毫秒没有运行，切到后台和系统休眠也可能出现。
+方向、视频、码率上限和连接方式的勾选表示请求的设置，当前实际传输模式以标题栏为准。
