@@ -35,8 +35,8 @@ use std::{
 #[link(name = "AppKit", kind = "framework")]
 extern "C" {
     static NSRunLoopCommonModes: Id;
-    static NSDefaultRunLoopMode: Id;
     static NSModalPanelRunLoopMode: Id;
+    static NSApplicationDidFinishRestoringWindowsNotification: Id;
 }
 #[link(name = "AVFoundation", kind = "framework")]
 extern "C" {}
@@ -109,7 +109,9 @@ fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
             ns(k)
         );
     }
-    let alert = new("NSAlert");
+    let owner = Owned(new("NSAlert"));
+    let alert = owner.0;
+    say!(get!(alert, "window"), "setRestorable:", false);
     say!(alert, "setMessageText:", ns("连接 DeskLink 桌面"));
     say!(
         alert,
@@ -124,6 +126,7 @@ fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
     );
     say!(field, "setPlaceholderString:", ns("alice@desktop.local"));
     say!(alert, "setAccessoryView:", field);
+    say!(field, "release");
     say!(alert, "setShowsSuppressionButton:", true);
     let check = get!(alert, "suppressionButton");
     say!(check, "setTitle:", ns("连接期间双向同步新复制的文本和图片"));
@@ -132,7 +135,8 @@ fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
     let cancel = get!(alert, "addButtonWithTitle:", ns("取消"));
     say!(cancel, "setKeyEquivalent:", ns("\x1b"));
     say!(get!(alert, "window"), "setInitialFirstResponder:", field);
-    say!(app, "activateIgnoringOtherApps:", true);
+    activate(app);
+    ui_log!("mac_menu phase=chooser running={}", yes!(app, "isRunning"));
     while get!(alert, "runModal") == 1000 {
         o.addr = text(get!(field, "stringValue"));
         o.sync = get!(check, "state") == 1;
@@ -282,7 +286,6 @@ impl App {
             return;
         }
         let start = Instant::now();
-        tracking::clear();
         self.controls.close();
         self.perform(tag);
         ui_log!(
@@ -378,11 +381,7 @@ impl App {
         self.closing = true;
         self.release();
         self.cmd(Cmd::Quit);
-        say!(self.app, "stop:", 0usize);
-        let wake=get!(class("NSEvent"),"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",15usize,Point::default(),0usize,0f64,0isize,0usize,0i16,0isize,0isize);
-        if wake != 0 {
-            say!(self.app, "postEvent:atStart:", wake, true)
-        }
+        stop(self.app);
     }
     fn reset_video(&self, reason: &str) {
         let mut stats = self.stats.lock().unwrap();
@@ -486,24 +485,6 @@ impl App {
                 yes!(self.win, "isKeyWindow"),
                 get!(self.app, "modalWindow") != 0
             );
-        }
-        if tracking::pending()
-            && yes!(
-                get!(get!(class("NSRunLoop"), "currentRunLoop"), "currentMode"),
-                "isEqual:",
-                NSDefaultRunLoopMode
-            )
-        {
-            if let Some((menu, point)) = tracking::take() {
-                if self.probe == 0
-                    && yes!(self.app, "isActive")
-                    && yes!(self.win, "isVisible")
-                    && get!(self.app, "modalWindow") == 0
-                {
-                    self.release();
-                    self.controls.show_group(self.view, menu, point);
-                }
-            }
         }
         if self.watch.due(now) {
             self.check_video(now);
@@ -734,6 +715,37 @@ extern "C" fn dispatch(target: Id, s: Id, e: Id) {
     let name = unsafe { CStr::from_ptr(sel_getName(s)) }
         .to_str()
         .unwrap_or("");
+    match name {
+        "deskRestored:" => {
+            ui_log!("mac_menu phase=restored");
+            return;
+        }
+        "applicationDidFinishLaunching:" => {
+            ui_log!("mac_menu phase=launched");
+            // 先退出启动通知栈，等默认事件循环开始后再进入连接对话框。
+            say!(
+                target,
+                "performSelector:withObject:afterDelay:",
+                sel("startDesktop:"),
+                0usize,
+                0.0f64
+            );
+            return;
+        }
+        "startDesktop:" => {
+            if let Some((options, probe)) = OPTIONS.take() {
+                let app = get!(class("NSApplication"), "sharedApplication");
+                let result = start(app, target, options, probe);
+                let done = !matches!(result, Ok(Some(_)));
+                STARTED.set(Some(result));
+                if done {
+                    stop(app)
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
     if matches!(name, "menuWillOpen:" | "menuDidClose:") {
         tracking::event(target, e, name == "menuWillOpen:");
         return;
@@ -751,7 +763,6 @@ extern "C" fn dispatch(target: Id, s: Id, e: Id) {
             |a| match name {
                 "deskTick:" => a.tick(),
                 "showControls:" => {
-                    tracking::clear();
                     a.release();
                     a.controls.toggle();
                 }
@@ -763,11 +774,12 @@ extern "C" fn dispatch(target: Id, s: Id, e: Id) {
                 "applicationDidBecomeActive:" | "windowDidBecomeKey:" => {
                     let bar = get!(a.app, "mainMenu");
                     ui_log!(
-                        "mac_menu phase=focus groups={} active={} key={} modal={}",
+                        "mac_menu phase=focus groups={} active={} key={} modal={} source={name} space={}",
                         get!(bar, "numberOfItems"),
                         yes!(a.app, "isActive"),
                         yes!(a.win, "isKeyWindow"),
-                        get!(a.app, "modalWindow") != 0
+                        get!(a.app, "modalWindow") != 0,
+                        yes!(a.win, "isOnActiveSpace")
                     );
                     a.check_video(Instant::now());
                 }
@@ -798,6 +810,9 @@ fn register() -> Id {
     unsafe {
         let c = objc_allocateClassPair(class("NSView"), c"DeskLinkRustView".as_ptr(), 0);
         for name in [
+            "deskRestored:",
+            "applicationDidFinishLaunching:",
+            "startDesktop:",
             "deskTick:",
             "deskAction:",
             "showControls:",
@@ -851,6 +866,25 @@ fn register() -> Id {
         c
     }
 }
+thread_local! {
+    // 仅在 AppKit 主线程交接一次，进入模态循环时不持有可变借用。
+    static OPTIONS: std::cell::Cell<Option<(Options,u64)>> = const {std::cell::Cell::new(None)};
+    static STARTED: std::cell::Cell<Option<Result<Option<Id>>>> = const {std::cell::Cell::new(None)};
+}
+
+fn activate(app: Id) {
+    // 从命令行直接启动时可能尚未取得前台焦点。
+    if !yes!(app, "isActive") {
+        say!(app, "activateIgnoringOtherApps:", true);
+    }
+}
+fn stop(app: Id) {
+    say!(app, "stop:", 0usize);
+    let wake=get!(class("NSEvent"),"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",15usize,Point::default(),0usize,0f64,0isize,0usize,0i16,0isize,0isize);
+    if wake != 0 {
+        say!(app, "postEvent:atStart:", wake, true)
+    }
+}
 pub fn run(mut o: Options) -> Result<()> {
     let _pool = Pool::new();
     let app = get!(class("NSApplication"), "sharedApplication");
@@ -869,11 +903,69 @@ pub fn run(mut o: Options) -> Result<()> {
     group(bar, "DeskLink");
     say!(app, "setMainMenu:", bar);
     say!(bar, "release");
+    let view = Owned(get!(
+        get!(register(), "alloc"),
+        "initWithFrame:",
+        rect(1., 1.)
+    ));
+    say!(app, "setDelegate:", view.0);
+    let center = get!(class("NSNotificationCenter"), "defaultCenter");
+    say!(
+        center,
+        "addObserver:selector:name:object:",
+        view.0,
+        sel("deskRestored:"),
+        NSApplicationDidFinishRestoringWindowsNotification,
+        0usize
+    );
+    OPTIONS.set(Some((o, probe)));
+    say!(app, "run");
+    say!(
+        center,
+        "removeObserver:name:object:",
+        view.0,
+        NSApplicationDidFinishRestoringWindowsNotification,
+        0usize
+    );
+    say!(app, "setDelegate:", 0usize);
+    OPTIONS.take();
+    let Some(timer) = STARTED.take().unwrap_or(Ok(None))? else {
+        return Ok(());
+    };
+    say!(timer, "invalidate");
+    let Some(a) = VIEW.with(|v| v.view.take()) else {
+        anyhow::bail!("DeskLink 窗口未初始化")
+    };
+    let stats = a.stats;
+    if probe > 0 {
+        let mut s = stats.lock().unwrap();
+        s.gaps.sort_unstable();
+        let pct = |p: usize| s.gaps.get(s.gaps.len() * p / 100).copied().unwrap_or(0);
+        println!(
+            "ui submitted={} errors={} skipped={} restored={} p50_us={} p99_us={} max_us={}",
+            s.count,
+            s.failures,
+            s.skips,
+            s.shifted,
+            pct(50),
+            pct(99),
+            s.gaps.last().unwrap_or(&0)
+        );
+        ensure!(
+            s.count >= probe && s.failures == 0,
+            "UI verification failed"
+        )
+    }
+    Ok(())
+}
+
+fn start(app: Id, view: Id, mut o: Options, probe: u64) -> Result<Option<Id>> {
+    let bar = get!(app, "mainMenu");
     let menu_probe = probe > 0 && setting("MENU_PROBE") == "1";
     if !o.direct || menu_probe {
         let edit = group(bar, "编辑");
         if !o.direct && !chooser(app, edit, &mut o) {
-            return Ok(());
+            return Ok(None);
         }
         let idx = invoke!(isize, bar, "indexOfItemWithSubmenu:", edit);
         if idx >= 0 {
@@ -905,6 +997,8 @@ pub fn run(mut o: Options) -> Result<()> {
         2usize,
         false
     );
+    // 会话窗口只由本次连接创建，不能从上次的桌面或 Space 恢复。
+    say!(win, "setRestorable:", false);
     say!(win, "setReleasedWhenClosed:", false);
     say!(win, "setAcceptsMouseMovedEvents:", true);
     say!(win, "setContentMinSize:", Size { w: 320., h: 240. });
@@ -913,10 +1007,9 @@ pub fn run(mut o: Options) -> Result<()> {
         "setBackgroundColor:",
         get!(class("NSColor"), "blackColor")
     );
-    let view = get!(get!(register(), "alloc"), "initWithFrame:", dims);
+    say!(view, "setFrame:", dims);
     say!(win, "setContentView:", view);
     say!(win, "setDelegate:", view);
-    say!(app, "setDelegate:", view);
     say!(view, "setWantsLayer:", true);
     let layer = new("AVSampleBufferDisplayLayer");
     ensure!(layer != 0, "display layer unavailable");
@@ -926,10 +1019,6 @@ pub fn run(mut o: Options) -> Result<()> {
     let controls = controls::Controls::install(win, view, &items);
     say!(win, "center");
     yes!(win, "makeFirstResponder:", view);
-    if probe == 0 {
-        say!(win, "makeKeyAndOrderFront:", 0usize);
-        say!(app, "activateIgnoringOtherApps:", true)
-    }
     let board = Clipboard::new(o.sync, probe > 0);
     let Client {
         tx,
@@ -976,6 +1065,17 @@ pub fn run(mut o: Options) -> Result<()> {
     };
     a.title("正在连接");
     VIEW.with(|v| v.view.replace(Some(a)));
+    if probe == 0 {
+        say!(win, "makeKeyAndOrderFront:", 0usize);
+        activate(app);
+        ui_log!(
+            "mac_menu phase=desktop active={} key={} space={} running={}",
+            yes!(app, "isActive"),
+            yes!(win, "isKeyWindow"),
+            yes!(win, "isOnActiveSpace"),
+            yes!(app, "isRunning")
+        );
+    }
     let timer = get!(
         class("NSTimer"),
         "timerWithTimeInterval:target:selector:userInfo:repeats:",
@@ -991,27 +1091,5 @@ pub fn run(mut o: Options) -> Result<()> {
         timer,
         NSRunLoopCommonModes
     );
-    say!(app, "run");
-    say!(timer, "invalidate");
-    VIEW.with(|v| v.view.replace(None));
-    if probe > 0 {
-        let mut s = stats.lock().unwrap();
-        s.gaps.sort_unstable();
-        let pct = |p: usize| s.gaps.get(s.gaps.len() * p / 100).copied().unwrap_or(0);
-        println!(
-            "ui submitted={} errors={} skipped={} restored={} p50_us={} p99_us={} max_us={}",
-            s.count,
-            s.failures,
-            s.skips,
-            s.shifted,
-            pct(50),
-            pct(99),
-            s.gaps.last().unwrap_or(&0)
-        );
-        ensure!(
-            s.count >= probe && s.failures == 0,
-            "UI verification failed"
-        )
-    }
-    Ok(())
+    Ok(Some(timer))
 }

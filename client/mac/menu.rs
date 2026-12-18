@@ -49,7 +49,7 @@ pub fn selection(tag: usize) -> Option<std::ops::RangeInclusive<usize>> {
         _ => None,
     }
 }
-// 连续两次都只能看见主窗口、看不见 AppKit 正在跟踪的菜单时才切换。
+// 两次采样只记录上屏结果，不干预原生菜单跟踪。
 // 每次打开都换定时器，即使快速重开同一组也不会误用旧采样。
 #[derive(Default)]
 pub struct Tracking {
@@ -61,7 +61,7 @@ pub struct Tracking {
 pub enum Decision {
     Keep,
     Retry,
-    Fallback,
+    Missing,
 }
 impl Tracking {
     pub fn start(&mut self, menu: usize, timer: usize) {
@@ -86,7 +86,7 @@ impl Tracking {
                 return Decision::Retry;
             }
             *self = Self::default();
-            return Decision::Fallback;
+            return Decision::Missing;
         }
         *self = Self::default();
         Decision::Keep
@@ -100,7 +100,7 @@ mod tests {
         let mut w = Tracking::default();
         w.start(3, 1);
         assert_eq!(w.observe(1, true, Some(false)), Retry);
-        assert_eq!(w.observe(1, true, Some(false)), Fallback);
+        assert_eq!(w.observe(1, true, Some(false)), Missing);
         assert_eq!(w.observe(1, true, Some(false)), Keep);
     }
     #[test]

@@ -94,8 +94,10 @@ make test-takeover 使用 Xvfb :187 和独立的临时 systemd 用户单元检�
 
 ### Mac 菜单诊断
 
-连接对话框和桌面共用一个主菜单。窗口标题栏“控制”使用单独的 NSPopover 和 NSButton，从菜单读取选项与勾选状态，复用相同的 deskAction:。
+连接对话框和桌面共用一个主菜单。客户端先注册应用代理并进入 NSApplication.run，在 applicationDidFinishLaunching: 返回后的默认事件循环中创建连接框或直连窗口。远程会话由本次连接创建，对话框和桌面窗口都关闭了系统窗口恢复。窗口标题栏“控制”仍可手动打开，与原生菜单共用 deskAction:。菜单跟踪期间只记录诊断，不取消菜单或自动弹出面板。
 
-主线程通过有界队列输出界面日志，终端阻塞时允许丢弃日志。mac_menu 记录菜单安装、焦点、打开、关闭和动作执行。mac_ui 记录定时器长间隔与慢剪贴板读取。这两类消息还经独立的有界队列写入 ~/Library/Logs/DeskLink/menu.log，达到约 256 KiB 后清空重写。phase=windows 对照 AppKit 的可见高层窗口与 WindowServer 的屏上窗口编号，不读取画面或其他应用的窗口标题。每次菜单打开后约 60 ms 核对一次，只有第一次发现缺失才会再核对一次。主窗口在屏上且当前应用处于前台、无模态窗口，连续两次发现 AppKit 有菜单窗口但屏上列表中缺失时，结束原生菜单跟踪，在普通事件循环中用 NSPopover 显示同组按钮。phase=fallback 记录弹出结果。若菜单已关闭、切到其他组或无法核对主窗口，不触发此次替代显示。
+主线程通过有界队列输出界面日志，终端阻塞时允许丢弃日志。mac_menu 记录菜单和窗口生命周期，mac_ui 记录定时器长间隔与慢剪贴板读取。这两类消息还经独立的有界队列写入 ~/Library/Logs/DeskLink/menu.log，达到约 256 KiB 后清空重写。
 
-隐藏窗口测试中另外设置 DESKLINK_MENU_PROBE=1，会检查控制面板和全部分组按钮的绑定，在一半帧数时从定时器内通过按钮派发一次“锁定当前方向”，再通过菜单触发一次“刷新关键帧”，检查嵌套回调是否进入 handled。再设置 DESKLINK_MENU_POPUP_PROBE=1 会短暂弹出“连接”菜单并自动收起。它测试 AppKit 菜单跟踪，不模拟系统菜单栏鼠标点击。
+检查首次启动时，按 pid 筛选同一次运行。phase=restored 表示收到系统窗口恢复完成通知。phase=launched 必须早于 phase=chooser 和 phase=desktop，直连时没有 chooser。分别点击“桌面”“连接”等顶栏菜单并保持展开。phase=windows 对照 AppKit 的可见高层窗口与 WindowServer 的屏上窗口编号，不读取画面或其他应用的窗口标题。系统可能用多个窗口组合一个菜单，正常时可看到至少一个 space=true 且 listed=true 的窗口。若主窗口在前台、没有模态框，且连续两次间隔约 60 ms 的检查都找不到 AppKit 报告可见的菜单窗口，记录 decision=Missing。仅有 decision=Keep 不足以证明上屏。
+
+隐藏窗口测试中另外设置 DESKLINK_MENU_PROBE=1，会检查标题栏控制面板的按钮绑定，在一半帧数时从定时器内通过按钮派发一次“锁定当前方向”，再通过菜单触发一次“刷新关键帧”，检查嵌套回调是否进入 handled。再设置 DESKLINK_MENU_POPUP_PROBE=1 会短暂弹出“连接”菜单并自动收起。它测试 AppKit 菜单跟踪，不模拟系统菜单栏鼠标点击。

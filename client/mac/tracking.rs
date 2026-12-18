@@ -1,7 +1,7 @@
 //! AppKit 的 isVisible 表示窗口已排序；通过 WindowServer 核对是否真的在屏上。
 use super::{objc::*, NSRunLoopCommonModes};
 use crate::mac_menu::{Decision, Tracking};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -12,17 +12,6 @@ extern "C" {
 
 thread_local! {
     static WATCH: RefCell<Tracking> = RefCell::new(Tracking::default());
-    static PENDING: Cell<Option<(Id, Point)>> = const { Cell::new(None) };
-}
-
-pub fn clear() {
-    PENDING.set(None);
-}
-pub fn pending() -> bool {
-    PENDING.get().is_some()
-}
-pub fn take() -> Option<(Id, Point)> {
-    PENDING.take()
 }
 
 pub fn event(view: Id, menu: Id, opening: bool) {
@@ -35,7 +24,6 @@ pub fn event(view: Id, menu: Id, opening: bool) {
         WATCH.with_borrow_mut(|w| w.close(menu));
         return;
     }
-    clear();
     let timer = get!(
         class("NSTimer"),
         "timerWithTimeInterval:target:selector:userInfo:repeats:",
@@ -76,7 +64,7 @@ extern "C" fn inspect(view: Id, _: Id, timer: Id) {
     let desktop =
         yes!(app, "isActive") && get!(app, "modalWindow") == 0 && main != 0 && listed(main);
     let windows = get!(app, "windows");
-    let mut anchor = None;
+    let mut has_menu = false;
     let mut visible = false;
     let mut details = Vec::new();
     for i in 0..get!(windows, "count") {
@@ -90,17 +78,15 @@ extern "C" fn inspect(view: Id, _: Id, timer: Id) {
         let on_screen = listed(win);
         if alpha > 0.1 && get!(win, "screen") != 0 {
             visible |= on_screen;
-            anchor.get_or_insert(Point {
-                x: r.origin.x + r.size.w * 0.5,
-                y: r.origin.y + r.size.h,
-            });
+            has_menu = true;
         }
         details.push(format!(
-            "level={level} rect={:.0},{:.0},{:.0},{:.0} alpha={alpha:.2} listed={on_screen}",
-            r.origin.x, r.origin.y, r.size.w, r.size.h
+            "level={level} id={} space={} rect={:.0},{:.0},{:.0},{:.0} alpha={alpha:.2} listed={on_screen}",
+            get!(win,"windowNumber"),yes!(win,"isOnActiveSpace"),r.origin.x, r.origin.y, r.size.w, r.size.h
         ));
     }
-    let decision = WATCH.with_borrow_mut(|w| w.observe(timer, desktop, anchor.map(|_| visible)));
+    let decision =
+        WATCH.with_borrow_mut(|w| w.observe(timer, desktop, has_menu.then_some(visible)));
     ui_log!(
         "mac_menu phase=windows group={} desktop={desktop} decision={decision:?} {}",
         text(get!(menu, "title")),
@@ -110,11 +96,6 @@ extern "C" fn inspect(view: Id, _: Id, timer: Id) {
         return;
     }
     say!(timer, "invalidate");
-    if let (Decision::Fallback, Some(point)) = (decision, anchor) {
-        // 等 AppKit 退出菜单跟踪循环，再从普通窗口弹出同组按钮。
-        PENDING.set(Some((menu, point)));
-        say!(menu, "cancelTrackingWithoutAnimation");
-    }
 }
 
 pub fn register(c: Id) {
