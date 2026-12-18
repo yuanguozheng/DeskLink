@@ -12,6 +12,7 @@ mod keys;
 pub(crate) mod platform;
 mod render;
 mod share;
+mod tracking;
 use self::{
     objc::*,
     render::Stats,
@@ -34,6 +35,7 @@ use std::{
 #[link(name = "AppKit", kind = "framework")]
 extern "C" {
     static NSRunLoopCommonModes: Id;
+    static NSDefaultRunLoopMode: Id;
     static NSModalPanelRunLoopMode: Id;
 }
 #[link(name = "AVFoundation", kind = "framework")]
@@ -280,6 +282,7 @@ impl App {
             return;
         }
         let start = Instant::now();
+        tracking::clear();
         self.controls.close();
         self.perform(tag);
         ui_log!(
@@ -483,6 +486,24 @@ impl App {
                 yes!(self.win, "isKeyWindow"),
                 get!(self.app, "modalWindow") != 0
             );
+        }
+        if tracking::pending()
+            && yes!(
+                get!(get!(class("NSRunLoop"), "currentRunLoop"), "currentMode"),
+                "isEqual:",
+                NSDefaultRunLoopMode
+            )
+        {
+            if let Some((menu, point)) = tracking::take() {
+                if self.probe == 0
+                    && yes!(self.app, "isActive")
+                    && yes!(self.win, "isVisible")
+                    && get!(self.app, "modalWindow") == 0
+                {
+                    self.release();
+                    self.controls.show_group(self.view, menu, point);
+                }
+            }
         }
         if self.watch.due(now) {
             self.check_video(now);
@@ -709,66 +730,12 @@ impl App {
         }
     }
 }
-// 菜单回调先于窗口显示。等一次布局后再看本应用的可见高层窗口。
-extern "C" fn inspect_menu(_: Id, _: Id, timer: Id) {
-    let app = get!(class("NSApplication"), "sharedApplication");
-    let windows = get!(app, "windows");
-    let mut visible = Vec::new();
-    for i in 0..get!(windows, "count") {
-        let win = get!(windows, "objectAtIndex:", i);
-        let level = invoke!(isize, win, "level");
-        if level > 0 && yes!(win, "isVisible") {
-            let r = invoke!(Rect, win, "frame");
-            visible.push(format!(
-                "level={level} rect={:.0},{:.0},{:.0},{:.0} alpha={:.2} screen={}",
-                r.origin.x,
-                r.origin.y,
-                r.size.w,
-                r.size.h,
-                invoke!(f64, win, "alphaValue"),
-                get!(win, "screen") != 0
-            ));
-        }
-    }
-    ui_log!(
-        "mac_menu phase=windows group={} active={} count={} {}",
-        text(get!(timer, "userInfo")),
-        yes!(app, "isActive"),
-        visible.len(),
-        visible.join(" ")
-    );
-}
 extern "C" fn dispatch(target: Id, s: Id, e: Id) {
     let name = unsafe { CStr::from_ptr(sel_getName(s)) }
         .to_str()
         .unwrap_or("");
     if matches!(name, "menuWillOpen:" | "menuDidClose:") {
-        ui_log!(
-            "mac_menu phase={} group={}",
-            if name == "menuWillOpen:" {
-                "open"
-            } else {
-                "close"
-            },
-            text(get!(e, "title"))
-        );
-        if name == "menuWillOpen:" {
-            let timer = get!(
-                class("NSTimer"),
-                "timerWithTimeInterval:target:selector:userInfo:repeats:",
-                0.035f64,
-                target,
-                sel("inspectMenu:"),
-                get!(e, "title"),
-                false
-            );
-            say!(
-                get!(class("NSRunLoop"), "currentRunLoop"),
-                "addTimer:forMode:",
-                timer,
-                NSRunLoopCommonModes
-            );
-        }
+        tracking::event(target, e, name == "menuWillOpen:");
         return;
     }
     let click = (name == "deskAction:").then(|| get!(e, "tag"));
@@ -784,6 +751,7 @@ extern "C" fn dispatch(target: Id, s: Id, e: Id) {
             |a| match name {
                 "deskTick:" => a.tick(),
                 "showControls:" => {
+                    tracking::clear();
                     a.release();
                     a.controls.toggle();
                 }
@@ -860,12 +828,7 @@ fn register() -> Id {
         ] {
             class_addMethod(c, sel(name), dispatch as *const (), c"v@:@".as_ptr());
         }
-        class_addMethod(
-            c,
-            sel("inspectMenu:"),
-            inspect_menu as *const (),
-            c"v@:@".as_ptr(),
-        );
+        tracking::register(c);
         class_addMethod(
             c,
             sel("closeProbeMenu:"),

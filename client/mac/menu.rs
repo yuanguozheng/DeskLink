@@ -49,8 +49,83 @@ pub fn selection(tag: usize) -> Option<std::ops::RangeInclusive<usize>> {
         _ => None,
     }
 }
+// 连续两次都只能看见主窗口、看不见 AppKit 正在跟踪的菜单时才切换。
+// 每次打开都换定时器，即使快速重开同一组也不会误用旧采样。
+#[derive(Default)]
+pub struct Tracking {
+    pub menu: usize,
+    pub timer: usize,
+    missing: bool,
+}
+#[derive(Debug, PartialEq)]
+pub enum Decision {
+    Keep,
+    Retry,
+    Fallback,
+}
+impl Tracking {
+    pub fn start(&mut self, menu: usize, timer: usize) {
+        *self = Self {
+            menu,
+            timer,
+            missing: false,
+        };
+    }
+    pub fn close(&mut self, menu: usize) {
+        if self.menu == menu {
+            *self = Self::default();
+        }
+    }
+    pub fn observe(&mut self, timer: usize, desktop: bool, popup: Option<bool>) -> Decision {
+        if timer == 0 || timer != self.timer {
+            return Decision::Keep;
+        }
+        if desktop && popup == Some(false) {
+            if !self.missing {
+                self.missing = true;
+                return Decision::Retry;
+            }
+            *self = Self::default();
+            return Decision::Fallback;
+        }
+        *self = Self::default();
+        Decision::Keep
+    }
+}
 #[cfg(test)]
 mod tests {
+    use super::{Decision::*, Tracking};
+    #[test]
+    fn invisible_popup_requires_two_confirmed_misses() {
+        let mut w = Tracking::default();
+        w.start(3, 1);
+        assert_eq!(w.observe(1, true, Some(false)), Retry);
+        assert_eq!(w.observe(1, true, Some(false)), Fallback);
+        assert_eq!(w.observe(1, true, Some(false)), Keep);
+    }
+    #[test]
+    fn normal_or_unknown_popup_does_not_cancel_tracking() {
+        for (desktop, popup) in [(false, Some(false)), (true, None), (true, Some(true))] {
+            let mut w = Tracking::default();
+            w.start(3, 1);
+            assert_eq!(w.observe(1, true, Some(false)), Retry);
+            assert_eq!(w.observe(1, desktop, popup), Keep);
+            assert_eq!(w.observe(1, true, Some(false)), Keep);
+        }
+    }
+    #[test]
+    fn old_timers_and_other_menu_closes_are_ignored() {
+        let mut w = Tracking::default();
+        w.start(3, 1);
+        assert_eq!(w.observe(1, true, Some(false)), Retry);
+        w.close(3);
+        assert_eq!(w.observe(1, true, Some(false)), Keep);
+        w.start(3, 2);
+        w.close(4);
+        assert_eq!(w.observe(1, true, Some(false)), Keep);
+        assert_eq!(w.observe(2, true, Some(false)), Retry);
+        assert_eq!(w.observe(2, true, Some(true)), Keep);
+    }
     use super::*;
     #[test]
     fn only_exclusive_settings_are_grouped() {
