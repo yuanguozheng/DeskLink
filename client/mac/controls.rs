@@ -11,7 +11,7 @@ fn frame(x: f64, top: f64, w: f64) -> Rect {
     Rect {
         origin: Point {
             x,
-            y: 504. - top - 28.,
+            y: 570. - top - 28.,
         },
         size: Size { w, h: 28. },
     }
@@ -35,7 +35,7 @@ impl Controls {
 
         let popover = Owned(new("NSPopover"));
         let controller = new("NSViewController");
-        let content = get!(alloc("NSView"), "initWithFrame:", rect(592., 504.));
+        let content = get!(alloc("NSView"), "initWithFrame:", rect(592., 570.));
         say!(controller, "setView:", content);
         say!(popover.0, "setContentViewController:", controller);
         say!(popover.0, "setBehavior:", 1isize); // NSPopoverBehaviorTransient

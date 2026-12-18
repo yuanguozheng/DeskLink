@@ -95,8 +95,12 @@ impl Clipboard {
         self.enabled = !self.enabled;
         self.reset()
     }
-    pub fn reset(&mut self) {
+    // 切换窗口只跳过既有剪贴板，不重置与主机匹配的序号。
+    pub fn discard_changes(&mut self) {
         self.count = get!(self.p, "changeCount");
+    }
+    pub fn reset(&mut self) {
+        self.discard_changes();
         self.seq = 0
     }
     pub fn poll(&mut self, tx: &Sender<Action>) {
@@ -227,5 +231,16 @@ impl Audio {
             );
         }
         say!(buf, "release")
+    }
+}
+
+impl Drop for Audio {
+    fn drop(&mut self) {
+        if self.active {
+            self.toggle();
+        }
+        say!(self.engine, "release");
+        say!(self.player, "release");
+        say!(self.format, "release");
     }
 }

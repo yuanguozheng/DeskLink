@@ -1,4 +1,4 @@
-# DeskLink 2.4 技术说明
+# DeskLink 2.5 技术说明
 
 下面主要说明 Linux 主机及 Mac 客户端。[Windows 双端与 Mac 主机](windows.md) 使用独立的桌面进程。
 
@@ -91,6 +91,12 @@ media_tx_mbps 和 media_rx_mbps 每约五秒报告最近各窗口的峰值。按
 make test-takeover 使用 Xvfb :187 和独立的临时 systemd 用户单元检查拒绝探测、取消、确认接管和过期确认。make test-quality 用相同合成图样比较两种布局的解码亮度、色度和新露出区域的 PSNR。make test 运行 Rust 单元测试并检查 Apple Silicon 代码。make test-session 使用 Xvfb :186、临时 HOME、模拟 SSH 启动器和模拟文件选择，验证两端程序、实际采集、UDP 与 TCP 切换、输入、中文剪贴板和双向文件。make test-cpu 和 make test-x11 检查 C++ 采集、时钟、滚动、编码与 XDamage。上述测试不接管真实桌面。
 
 在已获授权的测试主机上可运行 ./DeskLink.command --host HOST --probe 120 keep 检查媒体会话。该命令会占用目标的桌面锁。DESKLINK_UI_PROBE=180 ./DeskLink.command --host HOST keep 使用隐藏窗口和独立剪贴板，输出帧提交间隔统计。测试不测物理屏幕刷新。
+
+### Mac 多窗口
+
+连接后使用 ⌘N 或“连接 → 新建连接…”打开下一台主机。每个窗口各自持有 Client、解码器、显示层、音频、文件传输和重连状态。⌘W 或关闭按钮结束一个会话，⌘Q 结束整个应用。同一主机的多个地址仍表示顺序尝试，已有桌面的接管确认不变。
+
+主线程按视图查找事件接收者，原生主菜单按当前窗口分发。最后获得焦点的远程窗口负责自动剪贴板，切换到普通 Mac 应用时保留该目标。换到另一台主机时更新剪贴板变更计数，忽略原有内容。新建连接对话框内的复制粘贴仅用于本地文本编辑。
 
 ### Mac 菜单诊断
 

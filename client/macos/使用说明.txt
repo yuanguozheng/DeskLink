@@ -1,4 +1,14 @@
-DeskLink 2.4.4 · Apple Silicon · macOS 13 及以上
+DeskLink 2.5.0 · Apple Silicon · macOS 13 及以上
+
+同时连接多台电脑
+
+先连接 Linux，例如 alice@linux-host。按 ⌘N 或点“连接 → 新建连接…”，输入 win://bob@windows-host 连接 Windows。
+每台主机都要安装对应的 DeskLink 服务端并可通过 SSH 登录。也可用 mac://alice@mac-host 连接 Mac。
+不同窗口独立收流、重连和传输文件，标题标明系统和主机。点击窗口即可切换操作目标。
+⌘W 或红色关闭按钮只断开当前连接。⌘Q 退出整个应用。连接同一桌面时仍需确认是否接管。
+
+自动剪贴板只与最后选中的远程窗口同步。切换窗口不会把已有内容自动发到另一台电脑。
+从本地应用复制后，可在目标窗口按 ⌘V 明确粘贴到该主机。Windows 主机仅支持文本剪贴板。
 
 连接 Linux 桌面
 
@@ -7,7 +17,7 @@ DeskLink 2.4.4 · Apple Silicon · macOS 13 及以上
 直接打开 DeskLink.app 时，建议使用 SSH 密钥或 SSH agent。应用使用本地签名，未经 Apple 公证。
 
 打开 DeskLink.command 或 DeskLink.app，输入用户名@主机、IP、域名或 SSH 别名。
-省略用户名时使用系统 SSH 设置。多个地址用逗号分隔，按顺序尝试。
+省略用户名时使用系统 SSH 设置。同一主机的多个备用地址用逗号分隔，按顺序尝试。
 常用地址可写在 DeskLink.command 旁边的 desklink-hosts.txt 里，每行一个。
 如果 macOS 询问是否允许访问本地网络，请允许连接。
 

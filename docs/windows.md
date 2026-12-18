@@ -1,6 +1,6 @@
 # Windows 与 macOS 双端使用说明
 
-DeskLink 2.4 的 Windows x64 和 Apple Silicon 包都可以当主机或客户端。远程控制的是已登录用户的主屏。请先将包里的 DeskLink 目录放到主机登录账号的个人目录，路径为 Windows 的 `%USERPROFILE%\DeskLink` 或 macOS 的 `~/DeskLink`。只用客户端时可以放在其他目录。
+DeskLink 2.5 的 Windows x64 和 Apple Silicon 包都可以当主机或客户端。远程控制的是已登录用户的主屏。请先将包里的 DeskLink 目录放到主机登录账号的个人目录，路径为 Windows 的 `%USERPROFILE%\DeskLink` 或 macOS 的 `~/DeskLink`。只用客户端时可以放在其他目录。
 
 ## 启动主机
 
@@ -20,6 +20,8 @@ DeskLink 2.4 的 Windows x64 和 Apple Silicon 包都可以当主机或客户端
 | macOS | `mac://alice@desktop.local` | 用户目录下的 DeskLink.app 中继 |
 
 支持 SSH 别名、IP 和逗号分隔的候选主机。前缀只在 DeskLink 中使用，直接调用 ssh 时省略前缀。远程 shell 需使用默认的用户目录。Windows 客户端可用 `DeskLink.exe --host win://alice@desktop.local` 跳过输入提示。
+
+Mac 客户端同时连接 Linux 和 Windows 时，在第一个远程窗口中按 `⌘N`，在新连接框输入第二台主机的地址。用逗号分隔的地址是一个连接中的候选地址，按顺序尝试。
 
 ## 功能范围
 

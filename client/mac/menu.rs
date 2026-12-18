@@ -40,6 +40,63 @@ impl<T> Dispatcher<T> {
         }
     }
 }
+// 末项为最后获得焦点的窗口。Rc 仅在主线程使用，允许嵌套消息独立操作其他窗口。
+pub struct Windows<T>(Vec<(usize, std::rc::Rc<Dispatcher<T>>)>);
+impl<T> Default for Windows<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl<T> Windows<T> {
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn current(&self) -> usize {
+        self.0.last().map_or(0, |p| p.0)
+    }
+    pub fn insert(&mut self, id: usize, value: T) {
+        let d = std::rc::Rc::new(Dispatcher::new());
+        d.view.replace(Some(value));
+        self.0.push((id, d));
+    }
+    pub fn get(&self, id: usize) -> Option<std::rc::Rc<Dispatcher<T>>> {
+        self.0.iter().find(|p| p.0 == id).map(|p| p.1.clone())
+    }
+    pub fn focus(&mut self, id: usize) -> Option<(std::rc::Rc<Dispatcher<T>>, bool)> {
+        let changed = self.current() != id;
+        if changed {
+            let i = self.0.iter().position(|p| p.0 == id)?;
+            let pair = self.0.remove(i);
+            self.0.push(pair);
+        }
+        Some((self.0.last()?.1.clone(), changed))
+    }
+    pub fn remove(&mut self, id: usize) {
+        self.0.retain(|p| p.0 != id);
+    }
+    pub fn into_dispatchers(self) -> impl Iterator<Item = std::rc::Rc<Dispatcher<T>>> {
+        self.0.into_iter().map(|p| p.1)
+    }
+}
+
+pub fn host_label(host: &str) -> String {
+    let (platform, target) = if let Some(h) = host.strip_prefix("win://") {
+        ("Windows", h)
+    } else if let Some(h) = host.strip_prefix("mac://") {
+        ("macOS", h)
+    } else {
+        ("Linux", host)
+    };
+    format!(
+        "{} · {}",
+        platform,
+        target.rsplit('@').next().unwrap_or(target)
+    )
+}
+
 pub fn selection(tag: usize) -> Option<std::ops::RangeInclusive<usize>> {
     match tag {
         3..=6 => Some(3..=6),
@@ -96,6 +153,44 @@ impl Tracking {
 mod tests {
     use super::{Decision::*, Tracking};
     #[test]
+    fn sessions_follow_focus_and_close_independently() {
+        let mut windows = Windows::new();
+        windows.insert(1, vec![]);
+        windows.insert(2, vec![]);
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows.current(), 2);
+        let a = windows.get(1).unwrap();
+        let b = windows.get(2).unwrap();
+        a.route(
+            None,
+            |_| {
+                a.route(Some(1035), |_| unreachable!(), click);
+                b.route(Some(1055), |_| unreachable!(), click);
+            },
+            click,
+        );
+        assert_eq!(*a.view.borrow(), Some(vec![1035]));
+        assert_eq!(*b.view.borrow(), Some(vec![1055]));
+        assert!(windows.focus(1).unwrap().1);
+        assert!(!windows.focus(1).unwrap().1);
+        assert!(windows.focus(3).is_none());
+        assert_eq!(windows.current(), 1);
+        windows.remove(1);
+        assert_eq!(windows.current(), 2);
+        assert!(windows.get(1).is_none());
+        windows.insert(3, vec![]);
+        windows.remove(2);
+        assert_eq!(windows.current(), 3);
+        assert_eq!(windows.into_dispatchers().count(), 1);
+    }
+
+    #[test]
+    fn titles_distinguish_systems_and_hide_usernames() {
+        assert_eq!(host_label("user@desktop"), "Linux · desktop");
+        assert_eq!(host_label("win://alice@pc"), "Windows · pc");
+        assert_eq!(host_label("mac://fd11::7"), "macOS · fd11::7");
+    }
+    #[test]
     fn invisible_popup_requires_two_confirmed_misses() {
         let mut w = Tracking::default();
         w.start(3, 1);
@@ -129,7 +224,7 @@ mod tests {
     use super::*;
     #[test]
     fn only_exclusive_settings_are_grouped() {
-        for tag in [1, 2, 7, 8, 9, 16, 17, 18, 19, 20, 21, 22, 23] {
+        for tag in [1, 2, 7, 8, 9, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25] {
             assert!(selection(tag).is_none());
         }
         for tag in [4, 12, 14, 1075] {

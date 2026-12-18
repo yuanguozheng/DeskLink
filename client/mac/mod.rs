@@ -13,6 +13,7 @@ pub(crate) mod platform;
 mod render;
 mod share;
 mod tracking;
+mod windows;
 use self::{
     objc::*,
     render::Stats,
@@ -44,12 +45,14 @@ extern "C" {}
 extern "C" {}
 #[link(name = "QuartzCore", kind = "framework")]
 extern "C" {}
-thread_local! {static VIEW:crate::mac_menu::Dispatcher<App>=const{crate::mac_menu::Dispatcher::new()};}
 struct App {
     app: Id,
     win: Id,
     view: Id,
     layer: Id,
+    timer: Id,
+    host: String,
+    selected: [usize; 4],
     tx: Sender<Action>,
     updates: Receiver<Update>,
     stats: Arc<Mutex<Stats>>,
@@ -116,7 +119,7 @@ fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
     say!(
         alert,
         "setInformativeText:",
-        ns("Linux 直接输入用户名@主机。Windows 加 win:// 前缀，Mac 加 mac:// 前缀。多个地址用逗号分隔。")
+        ns("Linux 直接输入用户名@主机。Windows 加 win:// 前缀，Mac 加 mac:// 前缀。同一台主机的备用地址用逗号分隔。连上后按 ⌘N 可再开一个窗口。")
     );
     let field = get!(alloc("NSTextField"), "initWithFrame:", rect(400., 26.));
     say!(
@@ -147,7 +150,7 @@ fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
     }
     false
 }
-fn menu(app: Id, view: Id, o: &Options, auto: bool) -> Vec<(usize, Id)> {
+fn menu(app: Id, view: Id) -> Vec<(usize, Id)> {
     let mut items = Vec::new();
     let bar = get!(app, "mainMenu");
     let mut add = |menu: Id, title: &str, tag: usize, key: &str| {
@@ -215,34 +218,11 @@ fn menu(app: Id, view: Id, o: &Options, auto: bool) -> Vec<(usize, Id)> {
         add(rates, &format!("{rate} Mbps"), 1000 + rate, "")
     }
     let link = group(bar, "连接");
+    add(link, "新建连接…", 24, "n");
+    add(link, "关闭当前连接", 25, "w");
     add(link, "自动 · 优先 UDP", 14, "");
     add(link, "固定 SSH / TCP", 15, "");
     add(link, "刷新关键帧", 16, "");
-    let direction = match o.mode.as_str() {
-        _ if auto => 3,
-        "landscape" => 4,
-        "portrait" => 5,
-        _ => 6,
-    };
-    let codec = match o.codec.as_str() {
-        "fast" => 10,
-        "cpu" => 11,
-        "va" => 12,
-        _ => 13,
-    };
-    for (tag, item) in &items {
-        if [
-            direction,
-            codec,
-            if o.tcp { 15 } else { 14 },
-            1000 + o.limit as usize,
-        ]
-        .contains(tag)
-            || (*tag == 23 && o.sync)
-        {
-            say!(*item, "setState:", 1isize);
-        }
-    }
     for i in 0..get!(bar, "numberOfItems") {
         let root = get!(bar, "itemAtIndex:", i);
         say!(get!(root, "submenu"), "setDelegate:", view);
@@ -266,12 +246,43 @@ fn direction(s: Size, prev: &str) -> String {
     }
     .into()
 }
+fn selections(o: &Options, auto: bool) -> [usize; 4] {
+    let direction = match o.mode.as_str() {
+        _ if auto => 3,
+        "landscape" => 4,
+        "portrait" => 5,
+        _ => 6,
+    };
+    let codec = match o.codec.as_str() {
+        "fast" => 10,
+        "cpu" => 11,
+        "va" => 12,
+        _ => 13,
+    };
+    [
+        direction,
+        codec,
+        if o.tcp { 15 } else { 14 },
+        1000 + o.limit as usize,
+    ]
+}
+
 impl App {
+    fn refresh_menu(&self) {
+        for &(tag, item) in &self.items {
+            let checked = self.selected.contains(&tag) || (tag == 23 && self.board.enabled);
+            say!(item, "setState:", checked as isize);
+        }
+    }
     fn cmd(&self, c: Cmd) {
         let _ = self.tx.send(Action::Cmd(c));
     }
     fn title(&self, t: &str) {
-        say!(self.win, "setTitle:", ns(&format!("DeskLink  ·  {t}")))
+        say!(
+            self.win,
+            "setTitle:",
+            ns(&format!("DeskLink  ·  {}  ·  {t}", self.host))
+        )
     }
     fn notice(&mut self, t: &str) {
         self.until = Instant::now() + Duration::from_millis(1500);
@@ -296,10 +307,11 @@ impl App {
     fn perform(&mut self, tag: usize) {
         self.release();
         if let Some(group) = crate::mac_menu::selection(tag) {
-            for &(id, item) in &self.items {
-                if group.contains(&id) {
-                    say!(item, "setState:", (tag == id) as isize);
-                }
+            if let Some(value) = self.selected.iter_mut().find(|v| group.contains(v)) {
+                *value = tag;
+            }
+            if self.view == windows::current() {
+                self.refresh_menu()
             }
         }
         if self.recovering && matches!(tag, 8 | 9 | 17..=20) {
@@ -307,7 +319,15 @@ impl App {
             return;
         }
         match tag {
-            1 => self.quit(),
+            1 => stop(self.app),
+            24 => say!(
+                get!(self.app, "delegate"),
+                "performSelector:withObject:afterDelay:",
+                sel("newDesktop:"),
+                0usize,
+                0.0f64
+            ),
+            25 => self.quit(),
             2 => say!(self.win, "toggleFullScreen:", 0usize),
             3..=6 => {
                 self.auto = tag == 3;
@@ -378,10 +398,13 @@ impl App {
         }
     }
     fn quit(&mut self) {
+        if self.closing {
+            return;
+        }
         self.closing = true;
         self.release();
         self.cmd(Cmd::Quit);
-        stop(self.app);
+        self.stats.lock().unwrap().pipeline += 1;
     }
     fn reset_video(&self, reason: &str) {
         let mut stats = self.stats.lock().unwrap();
@@ -515,7 +538,8 @@ impl App {
             self.menu_probe = false;
             self.probe_menu();
         }
-        if total > 0 && !self.recovering {
+        if total > 0 && !self.recovering && self.view == windows::current() && !windows::choosing()
+        {
             let before = Instant::now();
             self.board.poll(&self.tx);
             if before.elapsed() >= Duration::from_millis(150) {
@@ -528,6 +552,10 @@ impl App {
                 break;
             };
             match u {
+                Update::Target(host) => {
+                    self.host = crate::mac_menu::host_label(&host);
+                    self.title("正在连接");
+                }
                 Update::Busy(host, peer, reply) => {
                     let a = new("NSAlert");
                     say!(a, "setMessageText:", ns("要断开已有连接并接管桌面吗？"));
@@ -591,7 +619,11 @@ impl App {
                 }
                 Update::Info(t) | Update::FilesDone(t) => self.notice(&t),
                 Update::Sound(data) => self.audio.play(&data),
-                Update::Clipboard(a, b) => self.board.update(a, &b),
+                Update::Clipboard(a, b) => {
+                    if self.view == windows::current() && !windows::choosing() && !self.recovering {
+                        self.board.update(a, &b)
+                    }
+                }
                 Update::Closed(reason) => {
                     if self.probe == 0 && !reason.is_empty() {
                         let a = new("NSAlert");
@@ -629,7 +661,7 @@ impl App {
                     shown.w, shown.h, self.mode, fps, mbps
                 ))
             }
-            ui_log!("render fps={fps:.2} Mbps={mbps:.2} submitted={total} skip={skips} errors={failures}");
+            ui_log!("render fps={fps:.2} Mbps={mbps:.2} submitted={total} skip={skips} errors={failures} window={}",get!(self.win,"windowNumber"));
             self.report = now;
             self.total = total;
             self.bytes = bytes;
@@ -732,10 +764,23 @@ extern "C" fn dispatch(target: Id, s: Id, e: Id) {
             );
             return;
         }
+        "newDesktop:" => {
+            let app = get!(class("NSApplication"), "sharedApplication");
+            if let Err(err) = windows::open_next(app) {
+                let alert = Owned(new("NSAlert"));
+                say!(alert.0, "setMessageText:", ns("无法打开新连接"));
+                say!(alert.0, "setInformativeText:", ns(&err.to_string()));
+                get!(alert.0, "runModal");
+            }
+            if windows::current() == 0 && !windows::choosing() {
+                stop(app)
+            }
+            return;
+        }
         "startDesktop:" => {
             if let Some((options, probe)) = OPTIONS.take() {
                 let app = get!(class("NSApplication"), "sharedApplication");
-                let result = start(app, target, options, probe);
+                let result = start(app, options, probe);
                 let done = !matches!(result, Ok(Some(_)));
                 STARTED.set(Some(result));
                 if done {
@@ -747,11 +792,32 @@ extern "C" fn dispatch(target: Id, s: Id, e: Id) {
         _ => {}
     }
     if matches!(name, "menuWillOpen:" | "menuDidClose:") {
-        tracking::event(target, e, name == "menuWillOpen:");
+        let view = windows::current();
+        if view != 0 {
+            tracking::event(view, e, name == "menuWillOpen:");
+        }
         return;
     }
     let click = (name == "deskAction:").then(|| get!(e, "tag"));
-    VIEW.with(|v| {
+    if name == "applicationWillTerminate:" {
+        windows::shutdown();
+        return;
+    }
+    if click.is_some() && windows::choosing() {
+        return;
+    }
+    // 菜单和应用通知由同一个代理接收，其他事件永远属于发送它的视图。
+    let view = if matches!(name, "applicationDidBecomeActive:")
+        || (click.is_some() && yes!(e, "isKindOfClass:", class("NSMenuItem")))
+    {
+        windows::current()
+    } else {
+        target
+    };
+    if name == "windowDidBecomeKey:" {
+        windows::focus(view);
+    }
+    if let Some(v) = windows::lookup(view) {
         if let Some(tag) = click {
             ui_log!(
                 "mac_menu phase=click tag={tag} deferred={}",
@@ -766,7 +832,7 @@ extern "C" fn dispatch(target: Id, s: Id, e: Id) {
                     a.release();
                     a.controls.toggle();
                 }
-                "windowWillClose:" | "applicationWillTerminate:" => a.quit(),
+                "windowWillClose:" => a.quit(),
                 "windowDidResignKey:" => {
                     a.release();
                     a.check_video(Instant::now());
@@ -791,7 +857,8 @@ extern "C" fn dispatch(target: Id, s: Id, e: Id) {
             },
             App::action,
         );
-    });
+        windows::retire(view, &v, name == "windowWillClose:");
+    }
 }
 // A modal alert runs a nested event loop while App is mutably borrowed.
 extern "C" fn expire_takeover(_: Id, _: Id, timer: Id) {
@@ -813,6 +880,7 @@ fn register() -> Id {
             "deskRestored:",
             "applicationDidFinishLaunching:",
             "startDesktop:",
+            "newDesktop:",
             "deskTick:",
             "deskAction:",
             "showControls:",
@@ -869,7 +937,7 @@ fn register() -> Id {
 thread_local! {
     // 仅在 AppKit 主线程交接一次，进入模态循环时不持有可变借用。
     static OPTIONS: std::cell::Cell<Option<(Options,u64)>> = const {std::cell::Cell::new(None)};
-    static STARTED: std::cell::Cell<Option<Result<Option<Id>>>> = const {std::cell::Cell::new(None)};
+    static STARTED: std::cell::Cell<Option<Result<Option<SessionStats>>>> = const {std::cell::Cell::new(None)};
 }
 
 fn activate(app: Id) {
@@ -929,14 +997,10 @@ pub fn run(mut o: Options) -> Result<()> {
     );
     say!(app, "setDelegate:", 0usize);
     OPTIONS.take();
-    let Some(timer) = STARTED.take().unwrap_or(Ok(None))? else {
+    windows::shutdown();
+    let Some(stats) = STARTED.take().unwrap_or(Ok(None))? else {
         return Ok(());
     };
-    say!(timer, "invalidate");
-    let Some(a) = VIEW.with(|v| v.view.take()) else {
-        anyhow::bail!("DeskLink 窗口未初始化")
-    };
-    let stats = a.stats;
     if probe > 0 {
         let mut s = stats.lock().unwrap();
         s.gaps.sort_unstable();
@@ -959,19 +1023,15 @@ pub fn run(mut o: Options) -> Result<()> {
     Ok(())
 }
 
-fn start(app: Id, view: Id, mut o: Options, probe: u64) -> Result<Option<Id>> {
-    let bar = get!(app, "mainMenu");
+type SessionStats = Arc<Mutex<Stats>>;
+
+fn start(app: Id, mut o: Options, probe: u64) -> Result<Option<SessionStats>> {
     let menu_probe = probe > 0 && setting("MENU_PROBE") == "1";
-    if !o.direct || menu_probe {
-        let edit = group(bar, "编辑");
-        if !o.direct && !chooser(app, edit, &mut o) {
-            return Ok(None);
-        }
-        let idx = invoke!(isize, bar, "indexOfItemWithSubmenu:", edit);
-        if idx >= 0 {
-            say!(bar, "removeItemAtIndex:", idx);
-        }
+    if !o.direct && !windows::choose(app, get!(app, "mainMenu"), &mut o) {
+        return Ok(None);
     }
+    let selected = selections(&o, o.mode == "auto");
+    let host = crate::mac_menu::host_label(&hosts(&o.addr)?[0]);
     let screen = get!(class("NSScreen"), "mainScreen");
     let area = invoke!(Rect, screen, "visibleFrame").size;
     let auto = o.mode == "auto";
@@ -1007,7 +1067,8 @@ fn start(app: Id, view: Id, mut o: Options, probe: u64) -> Result<Option<Id>> {
         "setBackgroundColor:",
         get!(class("NSColor"), "blackColor")
     );
-    say!(view, "setFrame:", dims);
+    let content = Owned(get!(alloc("DeskLinkRustView"), "initWithFrame:", dims));
+    let view = content.0;
     say!(win, "setContentView:", view);
     say!(win, "setDelegate:", view);
     say!(view, "setWantsLayer:", true);
@@ -1015,9 +1076,23 @@ fn start(app: Id, view: Id, mut o: Options, probe: u64) -> Result<Option<Id>> {
     ensure!(layer != 0, "display layer unavailable");
     say!(layer, "setFrame:", dims);
     say!(get!(view, "layer"), "addSublayer:", layer);
-    let items = menu(app, view, &o, auto);
+    let items = windows::items(app);
     let controls = controls::Controls::install(win, view, &items);
     say!(win, "center");
+    if let Some(previous) = windows::lookup(windows::current()) {
+        if let Some(prev) = previous.view.borrow().as_ref() {
+            let r = invoke!(Rect, prev.win, "frame");
+            let _ = invoke!(
+                Point,
+                win,
+                "cascadeTopLeftFromPoint:",
+                Point {
+                    x: r.origin.x + 24.,
+                    y: r.origin.y + r.size.h - 24.
+                }
+            );
+        }
+    }
     yes!(win, "makeFirstResponder:", view);
     let board = Clipboard::new(o.sync, probe > 0);
     let Client {
@@ -1029,7 +1104,25 @@ fn start(app: Id, view: Id, mut o: Options, probe: u64) -> Result<Option<Id>> {
     let frames = Arc::new(Mutex::new(frames));
     render::render(frames.clone(), tx.clone(), stats.clone(), layer);
     let now = Instant::now();
+    let timer = get!(
+        class("NSTimer"),
+        "timerWithTimeInterval:target:selector:userInfo:repeats:",
+        0.004f64,
+        view,
+        sel("deskTick:"),
+        0usize,
+        true
+    );
+    say!(
+        get!(class("NSRunLoop"), "currentRunLoop"),
+        "addTimer:forMode:",
+        timer,
+        NSRunLoopCommonModes
+    );
     let a = App {
+        timer,
+        host,
+        selected,
         app,
         win,
         view,
@@ -1064,7 +1157,7 @@ fn start(app: Id, view: Id, mut o: Options, probe: u64) -> Result<Option<Id>> {
         menu_probe,
     };
     a.title("正在连接");
-    VIEW.with(|v| v.view.replace(Some(a)));
+    windows::register(a);
     if probe == 0 {
         say!(win, "makeKeyAndOrderFront:", 0usize);
         activate(app);
@@ -1076,20 +1169,5 @@ fn start(app: Id, view: Id, mut o: Options, probe: u64) -> Result<Option<Id>> {
             yes!(app, "isRunning")
         );
     }
-    let timer = get!(
-        class("NSTimer"),
-        "timerWithTimeInterval:target:selector:userInfo:repeats:",
-        0.004f64,
-        view,
-        sel("deskTick:"),
-        0usize,
-        true
-    );
-    say!(
-        get!(class("NSRunLoop"), "currentRunLoop"),
-        "addTimer:forMode:",
-        timer,
-        NSRunLoopCommonModes
-    );
-    Ok(Some(timer))
+    Ok(Some(stats))
 }

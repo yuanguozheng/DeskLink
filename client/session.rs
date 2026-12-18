@@ -162,6 +162,8 @@ impl Options {
     }
 }
 pub enum Update {
+    #[cfg(target_os = "macos")]
+    Target(String),
     Busy(String, String, Sender<bool>),
     Mode(String, u8, bool),
     Info(String),
@@ -504,6 +506,9 @@ fn connect(
             host = targets
                 .next()
                 .context("无法连接，请检查 SSH、DeskLink 安装路径和主机桌面是否就绪")?;
+            #[cfg(target_os = "macos")]
+            let _ = ui.send(Update::Target(host.clone()));
+            #[cfg(not(target_os = "macos"))]
             let _ = ui.send(Update::Info(format!("正在连接 {host}")));
         }
         let ticket = format!("x870.{:08x}", u32::from_be_bytes(random()?));
