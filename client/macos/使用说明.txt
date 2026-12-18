@@ -1,4 +1,4 @@
-DeskLink 2.4.1 · Apple Silicon · macOS 13 及以上
+DeskLink 2.4.2 · Apple Silicon · macOS 13 及以上
 
 连接 Linux 桌面
 
@@ -33,6 +33,7 @@ DeskLink 2.4.1 · Apple Silicon · macOS 13 及以上
 
 画面和声音
 
+窗口标题栏右侧的“控制”可直接打开操作面板。顶栏菜单无法展开时，也可从这里操作。
 “桌面”菜单可以切换全屏、横竖屏、跟随窗口比例和声音。声音默认关闭。
 “视频”菜单可以切换 H.265 和 H.264。标题栏的码率是目标上限，实际流量会随画面变化。
 自动模式先通过 SSH 传输视频，再尝试 UDP。UDP 不稳定时会暂时改用 SSH，恢复后自动切回。
@@ -69,6 +70,7 @@ DESKLINK_SCROLL=0 ./DeskLink.command 会同时关闭滚动对齐和分列编码�
 
 菜单诊断
 
-从 DeskLink.command 启动时，终端中的 mac_menu 记录菜单打开、关闭和动作执行。
+双击启动时也会将菜单和界面响应诊断写入 ~/Library/Logs/DeskLink/menu.log。约 256 KiB 后重新记录。
+mac_menu 记录菜单打开、窗口位置、菜单关闭、控制面板显示和动作执行，不包含主机地址或剪贴板内容。
 mac_ui phase=tick_gap 表示主线程定时器超过 500 毫秒没有运行，切到后台和系统休眠也可能出现。
 方向、视频、码率上限和连接方式的勾选表示请求的设置，当前实际传输模式以标题栏为准。

@@ -5,6 +5,7 @@ mod log;
 macro_rules! ui_log {
     ($($arg:tt)*) => { $crate::mac::log::post(format!($($arg)*)) }
 }
+mod controls;
 mod decode;
 mod keys;
 #[path = "../../host/portable/mac.rs"]
@@ -71,21 +72,27 @@ struct App {
     probe: u64,
     started: Instant,
     menu_probe: bool,
+    controls: controls::Controls,
     items: Vec<(usize, Id)>,
     closing: bool,
     tick_at: Instant,
 }
 fn group(bar: Id, title: &str) -> Id {
-    let it = new("NSMenuItem");
-    say!(bar, "addItem:", it);
+    let it = get!(
+        alloc("NSMenuItem"),
+        "initWithTitle:action:keyEquivalent:",
+        ns(title),
+        0usize,
+        ns("")
+    );
     let menu = get!(alloc("NSMenu"), "initWithTitle:", ns(title));
     say!(it, "setSubmenu:", menu);
+    say!(bar, "addItem:", it);
+    say!(it, "release");
+    say!(menu, "release");
     menu
 }
-fn chooser(app: Id, o: &mut Options) -> bool {
-    let bar = new("NSMenu");
-    group(bar, "DeskLink");
-    let edit = group(bar, "编辑");
+fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
     for (t, a, k) in [
         ("剪切", "cut:", "x"),
         ("复制", "copy:", "c"),
@@ -100,7 +107,6 @@ fn chooser(app: Id, o: &mut Options) -> bool {
             ns(k)
         );
     }
-    say!(app, "setMainMenu:", bar);
     let alert = new("NSAlert");
     say!(alert, "setMessageText:", ns("连接 DeskLink 桌面"));
     say!(
@@ -137,7 +143,7 @@ fn chooser(app: Id, o: &mut Options) -> bool {
 }
 fn menu(app: Id, view: Id, o: &Options, auto: bool) -> Vec<(usize, Id)> {
     let mut items = Vec::new();
-    let bar = new("NSMenu");
+    let bar = get!(app, "mainMenu");
     let mut add = |menu: Id, title: &str, tag: usize, key: &str| {
         let it = get!(
             alloc("NSMenuItem"),
@@ -152,7 +158,12 @@ fn menu(app: Id, view: Id, o: &Options, auto: bool) -> Vec<(usize, Id)> {
         items.push((tag, it));
         say!(it, "release");
     };
-    add(group(bar, "DeskLink"), "退出 DeskLink", 1, "q");
+    add(
+        get!(get!(bar, "itemAtIndex:", 0isize), "submenu"),
+        "退出 DeskLink",
+        1,
+        "q",
+    );
     let desk = group(bar, "桌面");
     for (i, t) in [
         "进入或退出全屏",
@@ -230,11 +241,12 @@ fn menu(app: Id, view: Id, o: &Options, auto: bool) -> Vec<(usize, Id)> {
         let root = get!(bar, "itemAtIndex:", i);
         say!(get!(root, "submenu"), "setDelegate:", view);
     }
-    say!(app, "setMainMenu:", bar);
+    say!(bar, "update");
     ui_log!(
-        "mac_menu phase=installed groups={} active={}",
+        "mac_menu phase=installed groups={} active={} version={env_version}",
         get!(bar, "numberOfItems"),
-        yes!(app, "isActive")
+        yes!(app, "isActive"),
+        env_version = env!("CARGO_PKG_VERSION")
     );
     items
 }
@@ -268,6 +280,7 @@ impl App {
             return;
         }
         let start = Instant::now();
+        self.controls.close();
         self.perform(tag);
         ui_log!(
             "mac_menu phase=handled tag={tag} elapsed_ms={}",
@@ -415,6 +428,7 @@ impl App {
     fn probe_menu(&self) {
         // Exercise a real target/action from a nested AppKit callback in
         // the hidden viewer only. Do not synthesize mouse or keyboard input.
+        self.controls.probe(&self.items, self.view);
         let bar = get!(self.app, "mainMenu");
         for i in 0..get!(bar, "numberOfItems") {
             let item = get!(bar, "itemAtIndex:", i);
@@ -432,7 +446,7 @@ impl App {
                     let timer = get!(
                         class("NSTimer"),
                         "timerWithTimeInterval:target:selector:userInfo:repeats:",
-                        0.080f64,
+                        0.180f64,
                         self.view,
                         sel("closeProbeMenu:"),
                         menu,
@@ -695,7 +709,36 @@ impl App {
         }
     }
 }
-extern "C" fn dispatch(_: Id, s: Id, e: Id) {
+// 菜单回调先于窗口显示。等一次布局后再看本应用的可见高层窗口。
+extern "C" fn inspect_menu(_: Id, _: Id, timer: Id) {
+    let app = get!(class("NSApplication"), "sharedApplication");
+    let windows = get!(app, "windows");
+    let mut visible = Vec::new();
+    for i in 0..get!(windows, "count") {
+        let win = get!(windows, "objectAtIndex:", i);
+        let level = invoke!(isize, win, "level");
+        if level > 0 && yes!(win, "isVisible") {
+            let r = invoke!(Rect, win, "frame");
+            visible.push(format!(
+                "level={level} rect={:.0},{:.0},{:.0},{:.0} alpha={:.2} screen={}",
+                r.origin.x,
+                r.origin.y,
+                r.size.w,
+                r.size.h,
+                invoke!(f64, win, "alphaValue"),
+                get!(win, "screen") != 0
+            ));
+        }
+    }
+    ui_log!(
+        "mac_menu phase=windows group={} active={} count={} {}",
+        text(get!(timer, "userInfo")),
+        yes!(app, "isActive"),
+        visible.len(),
+        visible.join(" ")
+    );
+}
+extern "C" fn dispatch(target: Id, s: Id, e: Id) {
     let name = unsafe { CStr::from_ptr(sel_getName(s)) }
         .to_str()
         .unwrap_or("");
@@ -709,6 +752,23 @@ extern "C" fn dispatch(_: Id, s: Id, e: Id) {
             },
             text(get!(e, "title"))
         );
+        if name == "menuWillOpen:" {
+            let timer = get!(
+                class("NSTimer"),
+                "timerWithTimeInterval:target:selector:userInfo:repeats:",
+                0.035f64,
+                target,
+                sel("inspectMenu:"),
+                get!(e, "title"),
+                false
+            );
+            say!(
+                get!(class("NSRunLoop"), "currentRunLoop"),
+                "addTimer:forMode:",
+                timer,
+                NSRunLoopCommonModes
+            );
+        }
         return;
     }
     let click = (name == "deskAction:").then(|| get!(e, "tag"));
@@ -723,6 +783,10 @@ extern "C" fn dispatch(_: Id, s: Id, e: Id) {
             click,
             |a| match name {
                 "deskTick:" => a.tick(),
+                "showControls:" => {
+                    a.release();
+                    a.controls.toggle();
+                }
                 "windowWillClose:" | "applicationWillTerminate:" => a.quit(),
                 "windowDidResignKey:" => {
                     a.release();
@@ -768,6 +832,7 @@ fn register() -> Id {
         for name in [
             "deskTick:",
             "deskAction:",
+            "showControls:",
             "menuWillOpen:",
             "menuDidClose:",
             "windowWillClose:",
@@ -795,6 +860,12 @@ fn register() -> Id {
         ] {
             class_addMethod(c, sel(name), dispatch as *const (), c"v@:@".as_ptr());
         }
+        class_addMethod(
+            c,
+            sel("inspectMenu:"),
+            inspect_menu as *const (),
+            c"v@:@".as_ptr(),
+        );
         class_addMethod(
             c,
             sel("closeProbeMenu:"),
@@ -830,8 +901,21 @@ pub fn run(mut o: Options) -> Result<()> {
         o.sync = false;
         o.direct = true
     }
-    if !o.direct && !chooser(app, &mut o) {
-        return Ok(());
+    // 连接对话框和桌面共用同一个主菜单，保留系统已注册的应用菜单。
+    let bar = new("NSMenu");
+    group(bar, "DeskLink");
+    say!(app, "setMainMenu:", bar);
+    say!(bar, "release");
+    let menu_probe = probe > 0 && setting("MENU_PROBE") == "1";
+    if !o.direct || menu_probe {
+        let edit = group(bar, "编辑");
+        if !o.direct && !chooser(app, edit, &mut o) {
+            return Ok(());
+        }
+        let idx = invoke!(isize, bar, "indexOfItemWithSubmenu:", edit);
+        if idx >= 0 {
+            say!(bar, "removeItemAtIndex:", idx);
+        }
     }
     let screen = get!(class("NSScreen"), "mainScreen");
     let area = invoke!(Rect, screen, "visibleFrame").size;
@@ -876,6 +960,7 @@ pub fn run(mut o: Options) -> Result<()> {
     say!(layer, "setFrame:", dims);
     say!(get!(view, "layer"), "addSublayer:", layer);
     let items = menu(app, view, &o, auto);
+    let controls = controls::Controls::install(win, view, &items);
     say!(win, "center");
     yes!(win, "makeFirstResponder:", view);
     if probe == 0 {
@@ -921,9 +1006,10 @@ pub fn run(mut o: Options) -> Result<()> {
         probe,
         started: now,
         items,
+        controls,
         closing: false,
         tick_at: now,
-        menu_probe: probe > 0 && setting("MENU_PROBE") == "1",
+        menu_probe,
     };
     a.title("正在连接");
     VIEW.with(|v| v.view.replace(Some(a)));
