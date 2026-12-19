@@ -8,6 +8,35 @@ final class DecodePolicy {
     private int slow, baselineFps;
     private long baselineUs;
 
+    // 每代 MediaCodec 独立计数。以输出时间戳推进，个别丢失的回调不会永久耗尽配额。
+    static final class Window {
+        private long older, newest, decoded;
+        private int bypasses;
+
+        void submitted(long pts) {
+            older = newest;
+            newest = pts;
+        }
+
+        void output(long pts) {
+            decoded = Math.max(decoded, pts);
+        }
+
+        // 首帧前允许厂商组件预填。连续两次需要超过两帧才能推进时，恢复组件原生深度。
+        boolean waitForOutput(long waitedMs) {
+            if (decoded == 0) return false;
+            if (older <= decoded) {
+                bypasses = 0;
+                return false;
+            }
+            // 短时阻塞过后，队列自然排空即重新限流。
+            if (bypasses >= 2) return false;
+            if (waitedMs < 50) return true;
+            bypasses++;
+            return false;
+        }
+    }
+
     DecodePolicy(int preference) {
         this.preference = preference;
         software = preference == SOFTWARE;
@@ -46,7 +75,8 @@ final class DecodePolicy {
             return true;
         }
         if (tried) return false;
-        if (fps <= 0 || fps >= 57 || waitUs < 16000 || decodeUs < 33000 || latency < 65000) {
+        // 两帧限制把部分等待移到解码器外。合计积压三帧且解码占至少一帧半时才试用备选。
+        if (fps <= 0 || fps >= 57 || waitUs < 16000 || decodeUs < 25000 || latency < 50000) {
             slow = 0;
             return false;
         }

@@ -46,6 +46,15 @@ impl FrameSender {
 }
 
 impl Frames {
+    // JNI 只在独占消费线程查询，生产者也只能用更新的关键帧替换队首的关键帧。
+    pub fn key_pending(&self) -> bool {
+        self.pending
+            .lock()
+            .unwrap()
+            .front()
+            .is_some_and(|f| f.m.key)
+    }
+
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Frame, RecvTimeoutError> {
         // 会话关闭事件另走更新通道，JNI 每次至多等待 4 ms。
         let queue = self.pending.lock().unwrap();
@@ -82,6 +91,7 @@ mod tests {
     #[test]
     fn key_replaces_full_backlog_but_prediction_never_evicts() {
         let (tx, rx) = frame_channel();
+        assert!(!rx.key_pending());
         for id in 1..=5 {
             assert!(tx.try_send(frame(id, id == 1)).is_ok());
         }
@@ -89,13 +99,16 @@ mod tests {
             tx.try_send(frame(6, false)),
             Err(TrySendError::Full(_))
         ));
+        assert!(rx.key_pending());
         assert_eq!(rx.recv_timeout(Duration::ZERO).unwrap().m.id, 1);
+        assert!(!rx.key_pending());
         assert!(tx.try_send(frame(7, true)).is_ok());
         for id in 8..=11 {
             assert!(tx.try_send(frame(id, false)).is_ok());
         }
         assert!(tx.try_send(frame(12, true)).is_ok());
         assert!(tx.try_send(frame(13, false)).is_ok());
+        assert!(rx.key_pending());
         for id in 12..=13 {
             assert_eq!(rx.recv_timeout(Duration::ZERO).unwrap().m.id, id);
         }

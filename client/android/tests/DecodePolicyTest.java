@@ -11,7 +11,38 @@ public final class DecodePolicyTest {
         return policy;
     }
 
+    private static void window() {
+        DecodePolicy.Window window = new DecodePolicy.Window();
+        window.submitted(10);
+        window.submitted(20);
+        assert !window.waitForOutput(0); // 首帧前不妨碍组件预填。
+        window.output(10);
+        assert !window.waitForOutput(0);
+        window.submitted(30);
+        assert window.waitForOutput(0);
+        assert window.waitForOutput(49);
+        assert !window.waitForOutput(50);
+        window.submitted(40);
+        window.output(30); // 即使缺少 20 的回调，也能继续推进。
+        window.output(10);
+        assert !window.waitForOutput(0);
+        window.submitted(50);
+        assert window.waitForOutput(0);
+        assert !window.waitForOutput(51);
+        window.submitted(60);
+        window.output(40);
+        assert window.waitForOutput(0);
+        assert !window.waitForOutput(50);
+        window.submitted(70);
+        assert !window.waitForOutput(0); // 持续需要更深缓冲，交回组件调度。
+        window.output(60);
+        assert !window.waitForOutput(0);
+        window.submitted(80);
+        assert window.waitForOutput(0); // 积压消退后自动恢复。
+    }
+
     public static void main(String[] args) {
+        window();
         DecodePolicy stable = new DecodePolicy(DecodePolicy.AUTO);
         for (int i = 0; i < 5; i++) {
             // 低帧率但客户端队列为空，或仅有一个拥塞窗口，都不切换。
@@ -21,6 +52,14 @@ public final class DecodePolicyTest {
             assert !stable.sample(41, 60000, 65000, true);
         }
         assert !stable.software();
+
+        DecodePolicy limited = new DecodePolicy(DecodePolicy.AUTO);
+        assert !limited.sample(46, 38216, 59909, false);
+        assert limited.sample(54, 23306, 31257, false);
+        assert limited.software();
+        assert !limited.sample(57, 7000, 12000, false);
+        assert !limited.sample(60, 500, 9000, false);
+        assert limited.software();
 
         DecodePolicy faster = overloaded();
         assert !faster.sample(40, 55000, 80000, false);

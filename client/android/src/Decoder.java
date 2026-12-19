@@ -42,15 +42,20 @@ final class Decoder {
         long start = lastOutput;
         boolean hardware, software, alternative;
         Preview preview;
-        int queued, timeouts, total, keys;
-        long waitUs;
-        private long decodeUs, heldUs, releaseUs, pendingUs;
+        final DecodePolicy.Window window = new DecodePolicy.Window();
+        int queued, timeouts, total, keys, superseded;
+        long waitUs, maxWaitUs;
+        private long decodeUs, maxDecodeUs, heldUs, releaseUs, pendingUs;
         private int outputCount, releaseCount;
 
         // 同一单调时钟，区分等输入、硬解队列、应用等待送显和 release 调用耗时。
         private synchronized void decoded(long pts) {
+            window.output(pts);
+            notifyAll();
             outputCount++;
-            decodeUs += System.nanoTime() / 1000 - pts;
+            long duration = System.nanoTime() / 1000 - pts;
+            decodeUs += duration;
+            maxDecodeUs = Math.max(maxDecodeUs, duration);
         }
 
         private synchronized void released(long before) {
@@ -62,18 +67,25 @@ final class Decoder {
         private synchronized String timings(int fps, boolean restricted) {
             long wait = waitUs / Math.max(1, queued), decode = decodeUs / Math.max(1, outputCount);
             String msg =
-                    " keys="
+                    " superseded="
+                            + superseded
+                            + " keys="
                             + keys
                             + " waitUs="
                             + wait
                             + " decodeUs="
                             + decode
+                            + " maxWaitUs="
+                            + maxWaitUs
+                            + " maxDecodeUs="
+                            + maxDecodeUs
                             + " holdUs="
                             + heldUs / Math.max(1, releaseCount)
                             + " releaseUs="
                             + releaseUs / Math.max(1, releaseCount);
             waitUs = decodeUs = heldUs = releaseUs = 0;
-            outputCount = releaseCount = keys = 0;
+            maxWaitUs = maxDecodeUs = 0;
+            outputCount = releaseCount = keys = superseded = 0;
             if (!switching && (hardware && alternative || software && policy.software())) {
                 if (policy.sample(fps, wait, decode, restricted)) requestSwitch();
             }
@@ -397,7 +409,16 @@ final class Decoder {
             if (active == null) start(data, s);
             Pipeline p = active;
             // 等候空闲输入时仍然及时发出触控命令。瞬间超载由 Rust 的有界帧队列处理。
-            long deadline = SystemClock.elapsedRealtime() + 120;
+            long start = SystemClock.elapsedRealtime();
+            while (true) {
+                synchronized (p) {
+                    if (!p.window.waitForOutput(SystemClock.elapsedRealtime() - start)) break;
+                    p.wait(4);
+                }
+                owner.pump(handle);
+                if (p.error != null) throw p.error;
+            }
+            long deadline = start + 120;
             Integer id;
             while ((id = p.inputs.poll(4, TimeUnit.MILLISECONDS)) == null) {
                 owner.pump(handle);
@@ -409,13 +430,23 @@ final class Decoder {
                     return;
                 }
             }
+            // Rust 出队之后仍可能阻塞。仅当队首已是完整关键帧时才可越过手里的帧。
+            if (Session.keyPending(handle)) {
+                p.inputs.offer(id);
+                p.superseded++;
+                return;
+            }
             waitingForKey = false;
             ByteBuffer input = p.codec.getInputBuffer(id);
             int size = data.remaining();
             if (input == null || input.capacity() < size) throw new IOException("视频帧过大");
             input.clear().put(data);
             long pts = System.nanoTime() / 1000;
+            synchronized (p) {
+                p.window.submitted(pts);
+            }
             p.waitUs += pts - readyUs;
+            p.maxWaitUs = Math.max(p.maxWaitUs, pts - readyUs);
             if (key) p.keys++;
             p.codec.queueInputBuffer(id, 0, size, pts, key ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
             p.queued++;

@@ -61,6 +61,8 @@ final class Session extends Thread {
         inputEvent(-2, 0, 0, false);
     }
 
+    static native boolean keyPending(long ptr);
+
     private static native Object poll(long ptr, int[] meta);
 
     private final Main ui;

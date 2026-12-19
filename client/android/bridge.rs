@@ -161,3 +161,8 @@ unsafe extern "C" fn dl_poll(s: &mut Session, meta: *mut i32) -> *const u8 {
     m[1] = s.event.len() as i32;
     s.event.as_ptr()
 }
+
+#[no_mangle]
+unsafe extern "C" fn dl_key_pending(s: &Session) -> i32 {
+    s.client.frames.key_pending() as i32
+}

@@ -56,7 +56,11 @@ def main():
     end = time.monotonic() + args.seconds
     while time.monotonic() < end:
         time.sleep(0.75)
+        count = len(samples)
         samples.update((at, target) for at, target in read().items() if at not in past)
+        # 硬解切到软件预览再回退时，首尾图层可能相同。
+        if len(samples) == count and layer() != name:
+            raise SystemExit("测量期间图层变化，请在解码器稳定后重新采样")
     if layer() != name:
         raise SystemExit("测量期间图层变化，请在解码器稳定后重新采样")
     stamps = sorted(samples)
@@ -64,13 +68,15 @@ def main():
         raise SystemExit("没有足够的帧，设备可能不提供呈现时间戳或图层已切换")
     delta = sorted((b - a) / 1e6 for a, b in zip(stamps, stamps[1:]))
     # 部分设备不会上报期望时间。不可用时不要将它误报成低延迟。
-    delays = [(at - target) / 1e6 for at, target in samples.items() if 0 < target <= at]
+    delays = sorted((at - target) / 1e6 for at, target in samples.items() if 0 < target <= at)
     delay = f"{median(delays):.2f}ms" if delays else "n/a"
+    tail = f"{delays[int(len(delays)*.99)]:.2f}ms" if delays else "n/a"
     print(f"layer={name} frames={len(stamps)} duration={sum(delta)/1000:.2f}s "
           f"fps={len(delta)*1000/sum(delta):.2f} "
           f"p50={delta[len(delta)//2]:.2f}ms p95={delta[int(len(delta)*.95)]:.2f}ms "
-          f"p99={delta[int(len(delta)*.99)]:.2f}ms gaps_over_33.5ms={sum(x>33.5 for x in delta)} "
-          f"desired_to_present_p50={delay}")
+          f"p99={delta[int(len(delta)*.99)]:.2f}ms max={delta[-1]:.2f}ms "
+          f"gaps_over_25ms={sum(x>25 for x in delta)} gaps_over_33.5ms={sum(x>33.5 for x in delta)} "
+          f"desired_to_present_p50={delay} desired_to_present_p99={tail}")
 
 
 if __name__ == "__main__":
