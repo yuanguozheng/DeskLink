@@ -129,9 +129,9 @@ final class Decoder {
                     return;
                 }
                 pending = index;
-                // 60 Hz 每帧约 16.7 ms，留出回调调度余量，避免额外等待一次垂直同步。
+                // 预览图层由合成器归还缓冲区控制节奏，避免再等一次定时器。系统直出仍合并突发帧。
                 long due = lastRelease + 14;
-                if (lastOutput >= due) present();
+                if (preview != null || lastOutput >= due) present();
                 else handler.postAtTime(present, SystemClock.uptimeMillis() + due - lastOutput);
             } catch (RuntimeException e) {
                 if (!closed) error = e;
@@ -156,6 +156,7 @@ final class Decoder {
                         try (Image image = codec.getOutputImage(index)) {
                             if (preview.present(owner.previewTarget, image))
                                 shown.incrementAndGet();
+                            else coalesced.incrementAndGet();
                         } finally {
                             codec.releaseOutputBuffer(index, false);
                         }

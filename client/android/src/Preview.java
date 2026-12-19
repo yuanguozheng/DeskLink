@@ -2,12 +2,16 @@ package org.desklink;
 
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
+import android.hardware.HardwareBuffer;
+import android.hardware.SyncFence;
 import android.media.Image;
 import android.media.MediaFormat;
 import android.view.Surface;
 import android.view.SurfaceControl;
 
 import java.nio.ByteBuffer;
+import java.time.Duration;
+import java.util.function.Consumer;
 
 // 仅处理软件解码的 YUV 帧。硬解继续直接输出到原 SurfaceView。
 final class Preview {
@@ -15,19 +19,79 @@ final class Preview {
 
     private static final int[] RATIOS = {2, 3, 4, 6};
     private SurfaceControl layer;
-    private Surface surface;
+    private final Slot[] slots = new Slot[3];
+    private int misses;
+
+    // 合成器异步归还缓冲区，只有栅栏已经发出信号才可以覆盖。切换尺寸后迟到的回调只关闭自己的栅栏。
+    private static final class Slot implements Consumer<SyncFence> {
+        final HardwareBuffer buffer;
+        private boolean busy;
+        final Thread render = Thread.currentThread();
+        private SyncFence fence;
+
+        Slot(int width, int height) {
+            buffer =
+                    HardwareBuffer.create(
+                            width,
+                            height,
+                            HardwareBuffer.RGBA_8888,
+                            1,
+                            HardwareBuffer.USAGE_COMPOSER_OVERLAY
+                                    | HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
+                                    | HardwareBuffer.USAGE_CPU_WRITE_OFTEN);
+        }
+
+        synchronized boolean acquire() {
+            if (busy) return false;
+            if (fence != null) {
+                if (fence.isValid() && !fence.await(Duration.ZERO)) return false;
+                fence.close();
+                fence = null;
+            }
+            busy = true;
+            return true;
+        }
+
+        public synchronized void accept(SyncFence release) {
+            if (buffer.isClosed()) {
+                if (release != null) release.close();
+                return;
+            }
+            fence = release;
+            busy = false;
+            java.util.concurrent.locks.LockSupport.unpark(render);
+        }
+
+        synchronized void close() {
+            if (fence != null) fence.close();
+            buffer.close();
+        }
+    }
+
     private Target target;
     private int width, height;
-    private ByteBuffer scratch;
+    private ByteBuffer scratch, chromaU, chromaV;
     private boolean hd, full;
 
-    private static native boolean draw(
-            Surface surface,
+    private static native boolean enableBackPressure(SurfaceControl layer);
+
+    private static native boolean scale(
             ByteBuffer scratch,
             int w,
             int h,
             int sw,
             int sh,
+            ByteBuffer y,
+            int sy,
+            ByteBuffer u,
+            int su,
+            ByteBuffer v,
+            int sv);
+
+    private static native boolean draw(
+            HardwareBuffer surface,
+            int w,
+            int h,
             ByteBuffer y,
             int sy,
             ByteBuffer u,
@@ -76,14 +140,20 @@ final class Preview {
                             .setOpaque(true)
                             .setBufferSize(w, h)
                             .build();
-            surface = new Surface(layer);
-            surface.setFrameRate(60, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
-            int bytes = w == sw && h == sh ? 1 : w * h * 3 / 2;
-            if (scratch == null || scratch.capacity() < bytes)
-                scratch = ByteBuffer.allocateDirect(bytes);
+            if (!enableBackPressure(layer)) throw new IllegalStateException("图层不支持");
+            for (int i = 0; i < slots.length; i++) slots[i] = new Slot(w, h);
+            int pixels = w * h;
+            int bytes = pixels * 3 / 2;
+            if (w != sw || h != sh) {
+                if (scratch == null || scratch.capacity() < bytes)
+                    scratch = ByteBuffer.allocateDirect(bytes);
+                chromaU = scratch.slice(pixels, pixels / 4);
+                chromaV = scratch.slice(pixels + pixels / 4, pixels / 4);
+            }
         }
         try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) {
             t.setScale(layer, (float) next.width() / width, (float) next.height() / height)
+                    .setFrameRate(layer, 60, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
                     .setLayer(layer, 1)
                     .setVisibility(layer, true)
                     .apply();
@@ -107,37 +177,63 @@ final class Preview {
                 || p[1].getPixelStride() != 1
                 || p[2].getPixelStride() != 1) throw new IllegalStateException("非平面 YUV");
         if (target != next) prepare(next, crop.width(), crop.height());
-        if (!draw(
-                surface,
-                scratch,
-                width,
-                height,
-                crop.width(),
-                crop.height(),
-                p[0].getBuffer().slice(),
-                p[0].getRowStride(),
-                p[1].getBuffer().slice(),
-                p[1].getRowStride(),
-                p[2].getBuffer().slice(),
-                p[2].getRowStride(),
-                hd,
-                full)) throw new IllegalStateException("窗口提交失败");
+        // 缩放只写入私有内存，与上一帧合成并行。原尺寸直接使用解码器平面。
+        ByteBuffer y = p[0].getBuffer().slice(),
+                u = p[1].getBuffer().slice(),
+                v = p[2].getBuffer().slice();
+        int sy = p[0].getRowStride(), su = p[1].getRowStride(), sv = p[2].getRowStride();
+        if (width != crop.width() || height != crop.height()) {
+            if (!scale(scratch, width, height, crop.width(), crop.height(), y, sy, u, su, v, sv))
+                throw new IllegalStateException("缩放失败");
+            y = scratch;
+            u = chromaU;
+            v = chromaV;
+            sy = width;
+            su = sv = width / 2;
+        }
+        // 优先使用已归还的缓冲区。释放回调唤醒线程，栅栏稍晚完成时按短间隔复查。
+        Slot chosen = null;
+        long deadline = System.nanoTime() + 2_500_000;
+        while (true) {
+            for (Slot slot : slots)
+                if (slot.acquire()) {
+                    chosen = slot;
+                    break;
+                }
+            if (chosen != null || System.nanoTime() >= deadline) break;
+            java.util.concurrent.locks.LockSupport.parkNanos(500_000);
+        }
+        if (chosen == null) {
+            // 回调或栅栏长期不推进时，触发既有的系统直出回退，避免持续黑屏。
+            if (++misses >= 10) throw new IllegalStateException("合成器未归还缓冲区");
+            return false;
+        }
+        misses = 0;
+        if (!draw(chosen.buffer, width, height, y, sy, u, su, v, sv, hd, full))
+            throw new IllegalStateException("窗口提交失败");
+        try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) {
+            t.setBuffer(layer, chosen.buffer, null, chosen).apply();
+        }
         return true;
     }
 
     void close() {
-        if (surface != null) surface.release();
+        for (int i = 0; i < slots.length; i++)
+            if (slots[i] != null) {
+                slots[i].close();
+                slots[i] = null;
+            }
         if (layer != null) {
             try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) {
                 t.reparent(layer, null).apply();
             } catch (IllegalStateException | IllegalArgumentException ignored) {
-                // 父 Surface 已销毁时无需再移除子图层，仍然要释放本地引用。
+                // 父图层在旋转或退后台时可能已销毁。
             } finally {
                 layer.release();
             }
         }
         layer = null;
-        surface = null;
         target = null;
+        misses = 0;
     }
 }

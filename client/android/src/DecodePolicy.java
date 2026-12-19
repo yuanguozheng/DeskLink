@@ -75,8 +75,8 @@ final class DecodePolicy {
             return true;
         }
         if (tried) return false;
-        // 两帧限制把部分等待移到解码器外。合计积压三帧且解码占至少一帧半时才试用备选。
-        if (fps <= 0 || fps >= 57 || waitUs < 16000 || decodeUs < 25000 || latency < 50000) {
+        // 两帧限制把部分等待移到解码器外。合计积压接近三帧且解码占至少一帧半时才试用备选。
+        if (fps <= 0 || fps >= 58 || waitUs < 16000 || decodeUs < 25000 || latency < 45000) {
             slow = 0;
             return false;
         }

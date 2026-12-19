@@ -61,6 +61,12 @@ public final class DecodePolicyTest {
         assert !limited.sample(60, 500, 9000, false);
         assert limited.software();
 
+        // 渲染回调仍有 57 fps，但实际呈现已落后，持续积压时也要允许对照。
+        DecodePolicy stalled = new DecodePolicy(DecodePolicy.AUTO);
+        assert !stalled.sample(46, 56658, 52028, false);
+        assert stalled.sample(57, 18813, 29369, false);
+        assert stalled.software();
+
         DecodePolicy faster = overloaded();
         assert !faster.sample(40, 55000, 80000, false);
         assert !faster.sample(56, 5000, 31000, false);
