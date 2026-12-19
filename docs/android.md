@@ -26,7 +26,11 @@
 
 ## 视频与性能
 
-客户端优先选择支持当前分辨率、60 fps 和低延迟模式的硬件解码器。通过 JNI 直接缓冲区将压缩帧复制到 MediaCodec 输入，解码输出直达 SurfaceView。输出线程异步提交画面，短时间到达多帧时只保留最新待显示画面。收到完整关键帧时会清空过期的压缩帧队列，普通预测帧仍按序解码。应用向系统请求 60 Hz，实际显示速度还受解码器、屏幕和系统调度限制。
+客户端优先选择支持当前分辨率、60 fps 和低延迟模式的硬件解码器。通过 JNI 直接缓冲区将压缩帧复制到 MediaCodec 输入，硬解输出直达 SurfaceView。输出线程异步提交画面，短时间到达多帧时只保留最新待显示画面。收到完整关键帧时会清空过期的压缩帧队列，普通预测帧仍按序解码。应用向系统请求 60 Hz，实际显示速度还受解码器、屏幕和系统调度限制。
+
+软件解码支持平面 8 位 YUV 时，使用 libyuv 的 SIMD 路径，按当前显示区域先缩放再转换为 RGBA，写入 SurfaceView 下的 SurfaceControl 子图层。远端分辨率及 4K 解码保持不变。合成尺寸随窗口和放大倍率上调，最高达到源分辨率。像素布局不匹配或子图层创建失败会重试系统直出。此路径的优劣取决于 CPU、系统合成开销和实际显示尺寸。
+
+鼠标、触摸、滚轮及键盘通过独立的 Rust 发送端传给原会话控制线程，无需等待视频轮询。仍使用同一条已验证的 SSH 通道。拖动和滚动请求 Android 直接派发当前触摸流。
 
 “控制 → 解码器”可随时选择本次连接的策略。切换会请求关键帧，短时停顿属于可能的代价，主机不用升级。
 
@@ -34,11 +38,11 @@
 - **硬件优先**关闭自动对照，适合希望降低耗电和发热的设备。没有可用的硬解时仍可使用系统解码器。
 - **软件优先**可用于手工对比。4K 软件解码的功耗和性能取决于 CPU，设备不支持当前格式或解码出错时恢复首选解码器。
 
-底栏显示的是 MediaCodec 渲染回调帧率。它可能高于屏幕实际呈现帧率，测量方法见下文。
+底栏显示 MediaCodec 渲染回调帧率，使用子图层时显示窗口提交帧率。它可能高于屏幕实际呈现帧率，测量方法见下文。
 
 ## 构建
 
-已验证 Linux x86_64、OpenJDK 24、Android SDK Platform 35、Build Tools 36.0.0、NDK 25.1.8937393 和 Rust 1.86。设置 ANDROID_HOME，确保 JAVA_HOME 与 PATH 中的 JDK 一致。需要 curl、sha256sum、zip 和 unzip。在仓库根目录运行
+已验证 Linux x86_64、OpenJDK 24、Android SDK Platform 35、Build Tools 36.0.0、NDK 25.1.8937393 和 Rust 1.86。设置 ANDROID_HOME，确保 JAVA_HOME 与 PATH 中的 JDK 一致。需要 curl、sha256sum、zip、unzip、tar、xz、CMake 和 Ninja。在仓库根目录运行
 
 ```sh
 rustup target add aarch64-linux-android x86_64-linux-android
@@ -48,7 +52,7 @@ adb install -r dist/android/DeskLink.apk
 
 脚本用 SDK 的 aapt2、D8、zipalign 和 apksigner 直接打包，支持通过 ANDROID_NDK_HOME 和 BUILD_TOOLS 覆盖工具版本。默认本地调试签名。独立签名时通过 DESKLINK_KEYSTORE 指定只有一项的密钥库，通过 DESKLINK_STOREPASS 环境变量提供口令。保留原签名密钥以便覆盖升级。
 
-首次构建会下载 [JSch 2.27.7](https://github.com/mwiede/jsch) 和 [Bouncy Castle 1.84](https://github.com/bcgit/bc-java)，SHA256 固定在 [构建脚本](../client/android/build.sh)。依赖缓存、APK 和中间文件均位于 dist/android。许可证随 APK 放在 assets 下。
+首次构建会下载 [JSch 2.27.7](https://github.com/mwiede/jsch) 和 [Bouncy Castle 1.84](https://github.com/bcgit/bc-java)，SHA256 固定在 [构建脚本](../client/android/build.sh)。[libyuv 构建脚本](../client/android/libyuv.sh) 校验 [Debian 源码包 0.0.1904.20250204](https://deb.debian.org/debian/pool/main/liby/libyuv/libyuv_0.0.1904.20250204.orig.tar.xz) 后使用 NDK 静态构建。依赖缓存、APK 和中间文件均位于 dist/android。许可证随 APK 放在 assets 下。
 
 ## 验证
 
@@ -57,6 +61,6 @@ adb install -r dist/android/DeskLink.apk
 1. 首次连接取消指纹确认，再次连接核对通过。验证密码、Ed25519 私钥和占用确认的取消分支。
 2. 在桌面四角摆放可点击的测试窗口，核对屏幕边缘、放大平移后的点击和拖动，再切换手机方向。进入后台并返回，确认新的 Surface 获得连续画面。
 3. 在“控制”里切换两种编码和传输方式。中断测试主机的 SSH 连接后恢复，核对重连后仍保持原有编码和传输偏好。
-4. 用 `adb logcat -s DeskLink:I` 核对解码器和分辨率。`hw`、`supports60` 表示设备报告的能力，`lowLatency` 表示是否请求低延迟模式。每约 3 秒记录送入帧数 `queued`、渲染回调数 `rendered`、输入等待超时 `inputTimeout` 和合并丢弃的输出数 `coalesced`。分段平均耗时以微秒计，`waitUs` 从收齐压缩帧到解码器入队，`decodeUs` 到解码输出回调，`holdUs` 为输出回调后等待提交的时间，`releaseUs` 为提交调用耗时。
-5. 保持视频可见，播放相同的 4K 滚动或视频样本，运行 `python3 client/android/measure.py -s 设备序列号 --seconds 20`，连续比较多轮帧率及帧间隔分位数。脚本读取 SurfaceFlinger 呈现时间戳，要求设备支持该查询，期间请勿旋转屏幕或更换图层。`desired_to_present_p50` 为期望呈现与实际呈现时间差的中位数，不能代表从用户输入到画面的端到端延迟。
+4. 用 `adb logcat -s DeskLink:I` 核对解码器和分辨率。`hw`、`supports60` 表示设备报告的能力，`lowLatency` 表示是否请求低延迟模式。`preview=true` 表示软件解码的子图层路径。每约 3 秒记录送入帧数 `queued`、渲染回调数或窗口提交数 `rendered`、输入等待超时 `inputTimeout` 和合并丢弃的输出数 `coalesced`。分段平均耗时以微秒计，`waitUs` 从收齐压缩帧到解码器入队，`decodeUs` 到解码输出回调，`holdUs` 为输出回调后等待提交的时间，`releaseUs` 为提交调用耗时。
+5. 保持视频可见，播放相同的 4K 滚动或视频样本，运行 `python3 client/android/measure.py -s 设备序列号 --seconds 20`，连续比较多轮帧率及帧间隔分位数。脚本读取 SurfaceFlinger 呈现时间戳，要求设备支持该查询，期间请勿旋转屏幕或更换图层。`desired_to_present_p50` 为期望呈现与实际呈现时间差的中位数，各路径的期望时间起点可能不同，不可用它跨路径比较输入延迟。切换解码器后请重新开始采样。
 6. 双向复制中文和 PNG，核对没有回传循环，关闭同步后再复制验证隔离。双向发送空文件、同名文件和大文件，比较 SHA-256，在传输中取消并检查没有发布半成品。

@@ -28,6 +28,7 @@ final class Viewport extends FrameLayout {
         moving = false;
         screen.setScaleX(1);
         screen.setScaleY(1);
+        screen.updateTarget();
         screen.setTranslationX(0);
         screen.setTranslationY(0);
     }
@@ -44,6 +45,7 @@ final class Viewport extends FrameLayout {
         float ty = cy + (screen.getTranslationY() - y) * ratio;
         screen.setScaleX(scale);
         screen.setScaleY(scale);
+        screen.updateTarget();
         screen.setTranslationX(bound(tx, screen.getWidth() * scale - getWidth()));
         screen.setTranslationY(bound(ty, screen.getHeight() * scale - getHeight()));
     }

@@ -24,7 +24,7 @@ final class Decoder {
     private boolean hevc, fallback, waitingForKey;
     private long refreshed;
     private DecodePolicy policy = new DecodePolicy(DecodePolicy.AUTO);
-    private boolean switching;
+    private boolean switching, previewFailed;
 
     Decoder(Session session) {
         owner = session;
@@ -41,6 +41,7 @@ final class Decoder {
         volatile long lastOutput = SystemClock.elapsedRealtime();
         long start = lastOutput;
         boolean hardware, software, alternative;
+        Preview preview;
         int queued, timeouts, total, keys;
         long waitUs;
         private long decodeUs, heldUs, releaseUs, pendingUs;
@@ -94,7 +95,9 @@ final class Decoder {
             if (!closed) inputs.offer(index);
         }
 
-        public void onOutputFormatChanged(MediaCodec c, MediaFormat f) {}
+        public void onOutputFormatChanged(MediaCodec c, MediaFormat f) {
+            if (preview != null) preview.format(f);
+        }
 
         public void onError(MediaCodec c, MediaCodec.CodecException e) {
             error = e;
@@ -130,10 +133,22 @@ final class Decoder {
             int index = pending;
             pending = -1;
             try {
-                long before = System.nanoTime() / 1000;
-                codec.releaseOutputBuffer(index, true);
-                released(before);
+                // 起点到起点限速，缩放和入队本身的耗时已经包含在帧预算里。
                 lastRelease = SystemClock.elapsedRealtime();
+                long before = System.nanoTime() / 1000;
+                if (preview == null) codec.releaseOutputBuffer(index, true);
+                else
+                    synchronized (preview) {
+                        if (closed) return;
+                        // getOutputImage 的直接内存归 MediaCodec 所有，提交完成前禁止会话线程释放它。
+                        try (Image image = codec.getOutputImage(index)) {
+                            if (preview.present(owner.previewTarget, image))
+                                shown.incrementAndGet();
+                        } finally {
+                            codec.releaseOutputBuffer(index, false);
+                        }
+                    }
+                released(before);
             } catch (RuntimeException e) {
                 if (!closed) error = e;
             }
@@ -257,8 +272,15 @@ final class Decoder {
         p.software = software;
         p.alternative = hasSoftware;
         c.setCallback(p, handler);
-        c.configure(f, surface, null, 0);
-        c.setOnFrameRenderedListener((codec, pts, nanos) -> p.shown.incrementAndGet(), handler);
+        if (software && !previewFailed) {
+            p.preview = new Preview();
+            f.setInteger(
+                    MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
+        }
+        c.configure(f, p.preview == null ? surface : null, null, 0);
+        if (p.preview == null)
+            c.setOnFrameRenderedListener((codec, pts, nanos) -> p.shown.incrementAndGet(), handler);
         c.start();
         Log.i(
                 "DeskLink",
@@ -270,6 +292,8 @@ final class Decoder {
                         + height
                         + " hw="
                         + hardware
+                        + " preview="
+                        + (p.preview != null)
                         + " supports60="
                         + sixty
                         + " lowLatency="
@@ -282,6 +306,10 @@ final class Decoder {
         active = null;
         if (p != null) {
             p.closed = true;
+            if (p.preview != null)
+                synchronized (p.preview) {
+                    p.preview.close();
+                }
             try {
                 p.codec.release();
             } catch (RuntimeException ignored) {
@@ -311,7 +339,16 @@ final class Decoder {
     }
 
     private void failed(Exception e, Surface s) throws IOException {
+        boolean retryDirect = active != null && active.preview != null;
         release();
+        if (retryDirect && s != null && s == owner.surface && s.isValid()) {
+            previewFailed = true;
+            Log.w(
+                    "DeskLink",
+                    "preview fallback " + e.getClass().getSimpleName() + " " + e.getMessage());
+            refresh();
+            return;
+        }
         if (s != owner.surface || s == null || !s.isValid()) return;
         Log.w("DeskLink", "decoder failed " + e.getClass().getSimpleName());
         if (policy.software()) {

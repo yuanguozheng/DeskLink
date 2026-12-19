@@ -17,13 +17,29 @@ def main():
     def shell(command):
         return subprocess.check_output(adb + ["shell", command], text=True, timeout=8)
 
-    layers = re.findall(r"(SurfaceView\[org\.desklink/org\.desklink\.Main\]\(BLAST\)#\d+)",
-                        shell("dumpsys SurfaceFlinger --list"))
-    if len(layers) != 1:
-        raise SystemExit("找不到唯一的 DeskLink 视频图层，请先连接并保持窗口可见")
+    def layer():
+        listing = shell("dumpsys SurfaceFlinger --list")
+        roots = re.findall(
+            r"(?<!Background for )SurfaceView\[org\.desklink/org\.desklink\.Main\]#(\d+) ",
+            listing,
+        )
+        if len(roots) == 1:
+            # Android 15 Surface(SurfaceControl) 可能另建一个实际持有缓冲区的子图层。
+            child = re.search(r"(DeskLinkPreview#(\d+)) parentId=" + roots[0] + r"\b", listing)
+            if child:
+                leaf = re.search(r"(bbq-wrapper#\d+) parentId=" + child[2] + r"\b", listing)
+                return leaf[1] if leaf else child[1]
+        layers = re.findall(
+            r"(SurfaceView\[org\.desklink/org\.desklink\.Main\]\(BLAST\)#\d+)", listing
+        )
+        if len(layers) != 1:
+            raise SystemExit("找不到唯一的 DeskLink 视频图层，请先连接并保持窗口可见")
+        return layers[0]
+
+    name = layer()
 
     def read():
-        output = shell(f"dumpsys SurfaceFlinger --latency '{layers[0]}'")
+        output = shell(f"dumpsys SurfaceFlinger --latency '{name}'")
         stamps = {}
         for line in output.splitlines()[1:]:
             fields = line.split()
@@ -41,6 +57,8 @@ def main():
     while time.monotonic() < end:
         time.sleep(0.75)
         samples.update((at, target) for at, target in read().items() if at not in past)
+    if layer() != name:
+        raise SystemExit("测量期间图层变化，请在解码器稳定后重新采样")
     stamps = sorted(samples)
     if len(stamps) < 2:
         raise SystemExit("没有足够的帧，设备可能不提供呈现时间戳或图层已切换")
@@ -48,7 +66,7 @@ def main():
     # 部分设备不会上报期望时间。不可用时不要将它误报成低延迟。
     delays = [(at - target) / 1e6 for at, target in samples.items() if 0 < target <= at]
     delay = f"{median(delays):.2f}ms" if delays else "n/a"
-    print(f"frames={len(stamps)} duration={sum(delta)/1000:.2f}s "
+    print(f"layer={name} frames={len(stamps)} duration={sum(delta)/1000:.2f}s "
           f"fps={len(delta)*1000/sum(delta):.2f} "
           f"p50={delta[len(delta)//2]:.2f}ms p95={delta[int(len(delta)*.95)]:.2f}ms "
           f"p99={delta[int(len(delta)*.99)]:.2f}ms gaps_over_33.5ms={sum(x>33.5 for x in delta)} "

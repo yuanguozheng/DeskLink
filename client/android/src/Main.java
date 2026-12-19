@@ -443,7 +443,7 @@ public final class Main extends Activity {
     }
 
     private void key(int k, boolean down) {
-        session.command("{\"Key\":[" + k + "," + down + "]}");
+        session.key(k, down);
     }
 
     private void controls() {

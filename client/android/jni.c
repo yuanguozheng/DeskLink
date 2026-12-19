@@ -4,6 +4,9 @@
 
 extern void *dl_open(const uint8_t *, size_t, int, uint8_t);
 extern void dl_send(void *, const uint8_t *, size_t);
+extern void *dl_input_open(const void *);
+extern void dl_input(const void *, jint, jint, jint, jint);
+extern void dl_input_close(void *);
 extern void dl_close(void *);
 extern const uint8_t *dl_poll(void *, jint *);
 #define API(name) JNIEXPORT JNICALL Java_org_desklink_Session_##name
@@ -48,4 +51,15 @@ jobject API(poll)(JNIEnv *env, jclass cls, jlong s, jintArray meta) {
 }
 void API(close)(JNIEnv *env, jclass cls, jlong s) {
   dl_close((void *)(intptr_t)s);
+}
+
+jlong API(openInput)(JNIEnv *env, jclass cls, jlong s) {
+  return (jlong)(intptr_t)dl_input_open((const void *)(intptr_t)s);
+}
+void API(dispatchInput)(JNIEnv *env, jclass cls, jlong tx, jint kind, jint x,
+                        jint y, jboolean down) {
+  dl_input((const void *)(intptr_t)tx, kind, x, y, down);
+}
+void API(closeInput)(JNIEnv *env, jclass cls, jlong tx) {
+  dl_input_close((void *)(intptr_t)tx);
 }

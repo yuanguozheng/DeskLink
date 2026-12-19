@@ -33,6 +33,34 @@ final class Session extends Thread {
 
     private static native void send(long ptr, byte[] data);
 
+    private static native long openInput(long ptr);
+
+    private static native void dispatchInput(long tx, int kind, int x, int y, boolean down);
+
+    private static native void closeInput(long tx);
+
+    // 只保护独立输入指针的生存期。关闭时先撤销，再在会话线程销毁。
+    private final Object inputLock = new Object();
+    private long input;
+
+    private void inputEvent(int button, int x, int y, boolean down) {
+        synchronized (inputLock) {
+            if (input != 0 && !stopped && grant != null) dispatchInput(input, button, x, y, down);
+        }
+    }
+
+    void mouse(int button, int x, int y, boolean down) {
+        inputEvent(button, x, y, down);
+    }
+
+    void key(int code, boolean down) {
+        inputEvent(-1, code, 0, down);
+    }
+
+    void releaseInput() {
+        inputEvent(-2, 0, 0, false);
+    }
+
     private static native Object poll(long ptr, int[] meta);
 
     private final Main ui;
@@ -56,6 +84,7 @@ final class Session extends Thread {
     private String mode = "";
     volatile boolean sound;
     volatile Surface surface;
+    volatile Preview.Target previewTarget;
     volatile int decodePreference;
     final PowerManager power;
 
@@ -84,7 +113,7 @@ final class Session extends Thread {
         clipboard = new ClipboardSync(ui, this, (flags & 4) != 0);
     }
 
-    // JNI 句柄只在本线程持有。界面退出时不在主线程等待网络或解码器。
+    // 视频会话句柄只在本线程持有。界面退出时不在主线程等待网络或解码器。
     void command(String json) {
         if (!stopped) commands.add(json.getBytes(UTF_8));
     }
@@ -364,6 +393,9 @@ final class Session extends Thread {
             handle = open((prefix + user + "@" + host).getBytes(UTF_8), flags, rate);
             if (handle == 0) throw new IOException("无法初始化会话");
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);
+            synchronized (inputLock) {
+                input = openInput(handle);
+            }
             int[] meta = new int[7];
             while (!stopped) {
                 pump(handle);
@@ -441,6 +473,12 @@ final class Session extends Thread {
                             : "连接失败 · " + e.getClass().getSimpleName() + " · " + e.getMessage();
         } finally {
             String result = reason;
+            long tx;
+            synchronized (inputLock) {
+                tx = input;
+                input = 0;
+            }
+            if (tx != 0) closeInput(tx);
             if (handle != 0) close(handle);
             Arrays.fill(secret, (byte) 0);
             decoder.close();

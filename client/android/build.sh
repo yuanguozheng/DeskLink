@@ -23,11 +23,12 @@ dependency bc org/bouncycastle/bcprov-jdk18on/1.84/bcprov-jdk18on-1.84.jar 64d6c
 cp LICENSE NOTICE ThirdPartyNotices.txt "$out/assets/"
 unzip -p "$out/deps/jsch.jar" 'META-INF/LICENSE*.txt' > "$out/assets/JSch.txt"
 java -cp "$out/deps/bc.jar" org.bouncycastle.LICENSE > "$out/assets/BouncyCastle.txt"
+bash "$src/libyuv.sh"
 native() {
     local target=$1 abi=$2
     cargo build --locked --release --lib --target "$target"
     "$llvm/${target}33-clang" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -Wl,--no-undefined \
-        -Wl,--exclude-libs,ALL -Wl,--gc-sections -Wl,-s "$src/jni.c" \
+        -Wl,--exclude-libs,ALL -Wl,--gc-sections -Wl,-s "$src/jni.c" "$src/preview.c" -I"$out/deps/libyuv-1904/include" "$out/deps/yuv-$abi/libyuv.a" -landroid \
         "${CARGO_TARGET_DIR:-target}/$target/release/libdesklink.a" -llog -ldl -lm -o "$out/lib/$abi/libdesklink.so"
 }
 native aarch64-linux-android arm64-v8a

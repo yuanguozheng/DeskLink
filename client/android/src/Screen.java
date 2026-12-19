@@ -70,16 +70,26 @@ final class Screen extends SurfaceView implements SurfaceHolder.Callback {
         resume = true;
     }
 
-    public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {}
+    public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {
+        updateTarget();
+    }
+
+    void updateTarget() {
+        SurfaceControl parent = getSurfaceControl();
+        if (parent != null && parent.isValid() && getWidth() > 0 && getHeight() > 0)
+            session.previewTarget =
+                    new Preview.Target(parent, getWidth(), getHeight(), getScaleX());
+    }
 
     public void surfaceDestroyed(SurfaceHolder holder) {
+        session.previewTarget = null;
         session.surface = null;
         reset();
     }
 
     void reset() {
         dragging = scrolling = right = false;
-        session.command("\"Release\"");
+        session.releaseInput();
     }
 
     private int norm(float v, int pixels) {
@@ -87,16 +97,7 @@ final class Screen extends SurfaceView implements SurfaceHolder.Callback {
     }
 
     private void mouse(MotionEvent e, int button, boolean down) {
-        session.command(
-                "{\"Mouse\":["
-                        + norm(e.getX(), getWidth())
-                        + ","
-                        + norm(e.getY(), getHeight())
-                        + ","
-                        + button
-                        + ","
-                        + down
-                        + "]}");
+        session.mouse(button, norm(e.getX(), getWidth()), norm(e.getY(), getHeight()), down);
     }
 
     private void click(MotionEvent e, int button) {
@@ -107,6 +108,8 @@ final class Screen extends SurfaceView implements SurfaceHolder.Callback {
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         int action = e.getActionMasked();
+        // 拖动与双指滚动直达输入通道，不需要等待本地界面的下一次刷新。
+        if (action == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(e);
         if (e.isFromSource(InputDevice.SOURCE_MOUSE)) {
             if (action == MotionEvent.ACTION_CANCEL) {
                 reset();
@@ -166,7 +169,7 @@ final class Screen extends SurfaceView implements SurfaceHolder.Callback {
             return false;
         int code = e.getScanCode() + 8;
         if (code < 9 || code > 255) return false;
-        session.command("{\"Key\":[" + code + "," + (e.getAction() == KeyEvent.ACTION_DOWN) + "]}");
+        session.key(code, e.getAction() == KeyEvent.ACTION_DOWN);
         return true;
     }
 }

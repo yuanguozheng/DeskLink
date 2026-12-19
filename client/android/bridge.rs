@@ -1,4 +1,4 @@
-//! JNI 只在 Android 的会话线程上调用。所有网络、补包和重连状态由共享客户端维护。
+//! 会话线程独占解码和网络句柄，主线程仅持有独立的输入发送端。
 use crate::{
     session::{Action, Client, Options, Update},
     wire::*,
@@ -52,6 +52,30 @@ unsafe extern "C" fn dl_open(addr: *const u8, n: usize, flags: i32, rate: u8) ->
         busy: None,
         event: Vec::new(),
     }))
+}
+
+// 单独克隆通道发送端，UI 不读取 Session，也不等待取帧、解码或网络写入。
+#[no_mangle]
+unsafe extern "C" fn dl_input_open(s: &Session) -> *mut Sender<Action> {
+    Box::into_raw(Box::new(s.client.tx.clone()))
+}
+
+#[no_mangle]
+unsafe extern "C" fn dl_input(tx: &Sender<Action>, kind: i32, x: i32, y: i32, down: i32) {
+    let cmd = match kind {
+        -2 => Cmd::Release,
+        -1 if (9..=255).contains(&x) => Cmd::Key(x as u8, down != 0),
+        0..=7 if (0..=65535).contains(&x) && (0..=65535).contains(&y) => {
+            Cmd::Mouse(x as u16, y as u16, kind as u8, down != 0)
+        }
+        _ => return,
+    };
+    let _ = tx.send(Action::Cmd(cmd));
+}
+
+#[no_mangle]
+unsafe extern "C" fn dl_input_close(tx: *mut Sender<Action>) {
+    drop(Box::from_raw(tx));
 }
 
 #[no_mangle]
