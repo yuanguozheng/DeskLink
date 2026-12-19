@@ -459,7 +459,8 @@ public final class Main extends Activity {
             "自动 UDP / TCP",
             "仅 TCP",
             "还原本地缩放",
-            session.clipboard.enabled() ? "关闭自动剪贴板同步" : "开启自动剪贴板同步"
+            session.clipboard.enabled() ? "关闭自动剪贴板同步" : "开启自动剪贴板同步",
+            "解码器"
         };
         String[] commands = {
             "{\"Copy\":false}",
@@ -479,7 +480,24 @@ public final class Main extends Activity {
                         .setItems(
                                 names,
                                 (d, i) -> {
-                                    if (i == 11) {
+                                    if (i == 12) {
+                                        Session target = session;
+                                        dialog =
+                                                new AlertDialog.Builder(this)
+                                                        .setTitle("本次会话的解码器")
+                                                        .setSingleChoiceItems(
+                                                                new String[] {
+                                                                    "自动 · 硬解优先，积压时对比",
+                                                                    "硬件优先",
+                                                                    "软件优先 · 更耗电"
+                                                                },
+                                                                target.decodePreference,
+                                                                (a, j) -> {
+                                                                    target.decodePreference = j;
+                                                                    a.dismiss();
+                                                                })
+                                                        .show();
+                                    } else if (i == 11) {
                                         session.clipboard.toggle();
                                     } else if (i == 10) {
                                         viewport.resetZoom();

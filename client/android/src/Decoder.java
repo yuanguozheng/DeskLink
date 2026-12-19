@@ -3,9 +3,9 @@ package org.desklink;
 import android.media.*;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
-import android.view.Choreographer;
 import android.view.Surface;
 
 import java.io.IOException;
@@ -23,13 +23,15 @@ final class Decoder {
     private int width, height, failures;
     private boolean hevc, fallback, waitingForKey;
     private long refreshed;
+    private DecodePolicy policy = new DecodePolicy(DecodePolicy.AUTO);
+    private boolean switching;
 
     Decoder(Session session) {
         owner = session;
     }
 
     // 每代解码器独占索引队列。切换横竖屏或编码后，旧回调不能向新实例提交索引。
-    private static final class Pipeline extends MediaCodec.Callback {
+    private final class Pipeline extends MediaCodec.Callback {
         final MediaCodec codec;
         final Surface output;
         final LinkedBlockingQueue<Integer> inputs = new LinkedBlockingQueue<>();
@@ -38,7 +40,45 @@ final class Decoder {
         volatile boolean closed;
         volatile long lastOutput = SystemClock.elapsedRealtime();
         long start = lastOutput;
-        int queued, timeouts, total;
+        boolean hardware, software, alternative;
+        int queued, timeouts, total, keys;
+        long waitUs;
+        private long decodeUs, heldUs, releaseUs, pendingUs;
+        private int outputCount, releaseCount;
+
+        // 同一单调时钟，区分等输入、硬解队列、应用等待送显和 release 调用耗时。
+        private synchronized void decoded(long pts) {
+            outputCount++;
+            decodeUs += System.nanoTime() / 1000 - pts;
+        }
+
+        private synchronized void released(long before) {
+            releaseCount++;
+            heldUs += before - pendingUs;
+            releaseUs += System.nanoTime() / 1000 - before;
+        }
+
+        private synchronized String timings(int fps, boolean restricted) {
+            long wait = waitUs / Math.max(1, queued), decode = decodeUs / Math.max(1, outputCount);
+            String msg =
+                    " keys="
+                            + keys
+                            + " waitUs="
+                            + wait
+                            + " decodeUs="
+                            + decode
+                            + " holdUs="
+                            + heldUs / Math.max(1, releaseCount)
+                            + " releaseUs="
+                            + releaseUs / Math.max(1, releaseCount);
+            waitUs = decodeUs = heldUs = releaseUs = 0;
+            outputCount = releaseCount = keys = 0;
+            if (!switching && (hardware && alternative || software && policy.software())) {
+                if (policy.sample(fps, wait, decode, restricted)) requestSwitch();
+            }
+            return msg;
+        }
+
         int pending = -1;
         long lastRelease;
         final Handler handler;
@@ -65,6 +105,8 @@ final class Decoder {
             try {
                 // 正常到达的帧立即送显。突发时只保留一次待提交输出，避免排队多帧。
                 lastOutput = SystemClock.elapsedRealtime();
+                decoded(info.presentationTimeUs);
+                pendingUs = System.nanoTime() / 1000;
                 if (pending >= 0) {
                     c.releaseOutputBuffer(pending, false);
                     coalesced.incrementAndGet();
@@ -72,20 +114,15 @@ final class Decoder {
                     return;
                 }
                 pending = index;
-                // 当提交至解码回调耗时已超过两帧时，按刷新信号限制积压，不追赶过期帧。
-                if (System.nanoTime() / 1000 - info.presentationTimeUs > 33000) {
-                    Choreographer.getInstance().postFrameCallback(vsync);
-                } else {
-                    long due = lastRelease + 12;
-                    if (lastOutput >= due) present();
-                    else handler.postAtTime(present, SystemClock.uptimeMillis() + due - lastOutput);
-                }
+                // 60 Hz 每帧约 16.7 ms，留出回调调度余量，避免额外等待一次垂直同步。
+                long due = lastRelease + 14;
+                if (lastOutput >= due) present();
+                else handler.postAtTime(present, SystemClock.uptimeMillis() + due - lastOutput);
             } catch (RuntimeException e) {
                 if (!closed) error = e;
             }
         }
 
-        private final Choreographer.FrameCallback vsync = time -> present();
         private final Runnable present = this::present;
 
         private void present() {
@@ -93,7 +130,9 @@ final class Decoder {
             int index = pending;
             pending = -1;
             try {
+                long before = System.nanoTime() / 1000;
                 codec.releaseOutputBuffer(index, true);
+                released(before);
                 lastRelease = SystemClock.elapsedRealtime();
             } catch (RuntimeException e) {
                 if (!closed) error = e;
@@ -103,6 +142,12 @@ final class Decoder {
         void report() {
             long now = SystemClock.elapsedRealtime();
             if (now - start < 3000) return;
+            // 查询电源和温控会跨进程，不能持有解码回调的统计锁。
+            PowerManager power = owner.power;
+            boolean restricted =
+                    power.isPowerSaveMode()
+                            || power.getCurrentThermalStatus()
+                                    >= PowerManager.THERMAL_STATUS_MODERATE;
             int count = shown.getAndSet(0);
             int fps = (int) Math.round(count * 1000.0 / (now - start));
             Log.i(
@@ -118,7 +163,9 @@ final class Decoder {
                             + " inputTimeout="
                             + timeouts
                             + " coalesced="
-                            + coalesced.getAndSet(0));
+                            + coalesced.getAndSet(0)
+                            + timings(fps, restricted));
+            owner.performance(hardware, fps);
             queued = timeouts = 0;
             start = now;
         }
@@ -163,7 +210,7 @@ final class Decoder {
         String mime = hevc ? "video/hevc" : "video/avc";
         MediaFormat f = MediaFormat.createVideoFormat(mime, width, height);
         String name = null;
-        boolean low = false, hardware = false, sixty = false;
+        boolean low = false, hardware = false, sixty = false, software = false, hasSoftware = false;
         int best = -1;
         for (MediaCodecInfo c : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
             if (c.isEncoder() || c.isAlias()) continue;
@@ -174,17 +221,24 @@ final class Decoder {
                         cap.getVideoCapabilities().areSizeAndRateSupported(width, height, 60);
                 boolean ll =
                         cap.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency);
+                hasSoftware |= c.isSoftwareOnly();
                 int score = (c.isHardwareAccelerated() ? 8 : 0) + (fast ? 4 : 0) + (ll ? 2 : 0);
+                if (policy.software() && c.isSoftwareOnly()) score += 16;
                 if (score <= best) continue;
                 best = score;
                 name = c.getName();
                 hardware = c.isHardwareAccelerated();
+                software = c.isSoftwareOnly();
                 sixty = fast;
                 low = ll;
             } catch (IllegalArgumentException ignored) {
             }
         }
         if (name == null) throw new IOException("设备不支持 " + mime + " " + width + "×" + height);
+        if (policy.software() && !software) {
+            policy.reject();
+            owner.status("当前分辨率无系统软件解码器，使用首选解码器");
+        }
         if (handler == null) {
             render.start();
             handler = new Handler(render.getLooper());
@@ -199,6 +253,9 @@ final class Decoder {
         f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, Math.max(frame.remaining(), 2 << 20));
         MediaCodec c = MediaCodec.createByCodecName(name);
         Pipeline p = active = new Pipeline(c, surface, handler);
+        p.hardware = hardware;
+        p.software = software;
+        p.alternative = hasSoftware;
         c.setCallback(p, handler);
         c.configure(f, surface, null, 0);
         c.setOnFrameRenderedListener((codec, pts, nanos) -> p.shown.incrementAndGet(), handler);
@@ -246,10 +303,24 @@ final class Decoder {
         }
     }
 
+    // 先请求关键帧，等到可以独立解码的画面到达再释放旧实例。
+    private void requestSwitch() {
+        switching = true;
+        Log.i("DeskLink", "decoder switch software=" + policy.software());
+        refresh();
+    }
+
     private void failed(Exception e, Surface s) throws IOException {
         release();
         if (s != owner.surface || s == null || !s.isValid()) return;
         Log.w("DeskLink", "decoder failed " + e.getClass().getSimpleName());
+        if (policy.software()) {
+            policy.reject();
+            switching = false;
+            owner.status("备选解码器不可用，恢复首选解码器");
+            refresh();
+            return;
+        }
         if (++failures < 2) {
             refresh();
             return;
@@ -262,12 +333,19 @@ final class Decoder {
     }
 
     // ByteBuffer 引用 Rust 当前帧，仅在本方法内使用，绝不交给异步回调。
-    void frame(long handle, ByteBuffer data, int w, int h, boolean h265, boolean key)
+    void frame(long handle, ByteBuffer data, int w, int h, boolean h265, boolean key, int ageUs)
             throws IOException, InterruptedException {
+        long readyUs = System.nanoTime() / 1000 - ageUs;
         Surface s = owner.surface;
         if (s == null || !s.isValid() || (fallback && h265)) return;
         if (!h265) fallback = false;
-        if (width != w || height != h || hevc != h265 || (active != null && active.output != s)) {
+        boolean formatChanged = width != w || height != h || hevc != h265;
+        if (formatChanged || owner.decodePreference != policy.preference) {
+            policy = new DecodePolicy(owner.decodePreference);
+            if (!formatChanged && active != null) requestSwitch();
+        }
+        if (formatChanged || (switching && key) || (active != null && active.output != s)) {
+            switching = false;
             release();
             failures = 0;
             width = w;
@@ -299,12 +377,10 @@ final class Decoder {
             int size = data.remaining();
             if (input == null || input.capacity() < size) throw new IOException("视频帧过大");
             input.clear().put(data);
-            p.codec.queueInputBuffer(
-                    id,
-                    0,
-                    size,
-                    System.nanoTime() / 1000,
-                    key ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
+            long pts = System.nanoTime() / 1000;
+            p.waitUs += pts - readyUs;
+            if (key) p.keys++;
+            p.codec.queueInputBuffer(id, 0, size, pts, key ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
             p.queued++;
             if (++p.total >= 30) failures = 0;
         } catch (IOException | RuntimeException e) {
@@ -323,8 +399,10 @@ final class Decoder {
             failed(p.error, p.output);
             return;
         }
+        if (switching) refresh();
         p.report();
         if (SystemClock.elapsedRealtime() - p.lastOutput > 2500) {
+            if (policy.software()) policy.reject();
             release();
             refresh();
         }

@@ -8,6 +8,12 @@ all: client host
 android:
 	bash client/android/build.sh
 
+.PHONY: test-android
+test-android:
+	mkdir -p dist/tests/android
+	javac --release 17 -encoding UTF-8 -d dist/tests/android client/android/src/DecodePolicy.java client/android/tests/DecodePolicyTest.java
+	java -ea -cp dist/tests/android org.desklink.DecodePolicyTest
+
 client:
 	bash scripts/build-macos.sh
 	python3 scripts/verify-macos.py

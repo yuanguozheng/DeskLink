@@ -87,7 +87,7 @@ unsafe extern "C" fn dl_send(s: &mut Session, data: *const u8, n: usize) {
 // JNI 在下一次 poll 或关闭前消费当前视频帧，其他消息立即复制到 Java。
 #[no_mangle]
 unsafe extern "C" fn dl_poll(s: &mut Session, meta: *mut i32) -> *const u8 {
-    let m = slice::from_raw_parts_mut(meta, 6);
+    let m = slice::from_raw_parts_mut(meta, 7);
     let kind = loop {
         if let Ok(u) = s.client.updates.try_recv() {
             let (kind, data) = match u {
@@ -128,6 +128,8 @@ unsafe extern "C" fn dl_poll(s: &mut Session, meta: *mut i32) -> *const u8 {
         m[3] = f.m.h.into();
         m[4] = f.m.hevc as i32;
         m[5] = f.m.key as i32;
+        // 仅统计完整压缩帧在客户端的等待，不能与网络、采集延迟混用。
+        m[6] = f.arrived.elapsed().as_micros().min(i32::MAX as u128) as i32;
         s.event = f.data;
         break 8;
     };

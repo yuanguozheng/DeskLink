@@ -184,15 +184,28 @@ pub enum Action {
     Files(Option<Vec<PathBuf>>),
     Cancel,
 }
+#[cfg(any(target_os = "android", test))]
+#[path = "android/queue.rs"]
+mod android_queue;
+#[cfg(target_os = "android")]
+use android_queue::{FrameReceiver, FrameSender};
+#[cfg(not(target_os = "android"))]
+type FrameSender = SyncSender<Frame>;
+#[cfg(not(target_os = "android"))]
+type FrameReceiver = Receiver<Frame>;
+
 pub struct Client {
     pub tx: Sender<Action>,
     pub updates: Receiver<Update>,
-    pub frames: Receiver<Frame>,
+    pub frames: FrameReceiver,
 }
 impl Client {
     pub fn open(o: Options) -> Self {
         let (tx, actions) = mpsc::channel();
         let (u, updates) = mpsc::channel();
+        #[cfg(target_os = "android")]
+        let (f, frames) = android_queue::frame_channel();
+        #[cfg(not(target_os = "android"))]
         let (f, frames) = mpsc::sync_channel(5);
         thread::spawn(move || {
             let result = connect(o, actions, u.clone(), f);
@@ -478,7 +491,7 @@ fn connect(
     o: Options,
     actions: Receiver<Action>,
     ui: Sender<Update>,
-    frames: SyncSender<Frame>,
+    frames: FrameSender,
 ) -> Result<()> {
     let mut targets = hosts(&o.addr)?.into_iter();
     let mut state = Controls {
@@ -737,7 +750,7 @@ fn retryable(err: &anyhow::Error) -> bool {
 }
 fn receive(
     rx: Receiver<Incoming>,
-    frames: SyncSender<Frame>,
+    frames: FrameSender,
     ui: Sender<Update>,
     out: &Output,
     ready: &AtomicBool,

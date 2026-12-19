@@ -5,6 +5,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import android.media.*;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
+import android.os.PowerManager;
 import android.system.Os;
 import android.system.OsConstants;
 import android.util.Base64;
@@ -55,6 +56,8 @@ final class Session extends Thread {
     private String mode = "";
     volatile boolean sound;
     volatile Surface surface;
+    volatile int decodePreference;
+    final PowerManager power;
 
     Session(
             Main ui,
@@ -68,6 +71,7 @@ final class Session extends Thread {
             int rate) {
         super("DeskLink");
         this.ui = ui;
+        power = ui.getSystemService(PowerManager.class);
         this.prefix = prefix;
         this.host = host;
         this.user = user;
@@ -182,6 +186,10 @@ final class Session extends Thread {
 
     void status(String text) {
         post(() -> ui.status.setText(text));
+    }
+
+    void performance(boolean hardware, int fps) {
+        post(() -> ui.status.setText(mode + (hardware ? " · 硬解 " : " · 系统解码 ") + fps + " fps"));
     }
 
     void videoSize(int w, int h) {
@@ -356,7 +364,7 @@ final class Session extends Thread {
             handle = open((prefix + user + "@" + host).getBytes(UTF_8), flags, rate);
             if (handle == 0) throw new IOException("无法初始化会话");
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);
-            int[] meta = new int[6];
+            int[] meta = new int[7];
             while (!stopped) {
                 pump(handle);
                 decoder.check();
@@ -370,7 +378,8 @@ final class Session extends Thread {
                             meta[2],
                             meta[3],
                             meta[4] != 0,
-                            meta[5] != 0);
+                            meta[5] != 0,
+                            meta[6]);
                     continue;
                 }
                 byte[] data = (byte[]) packet;

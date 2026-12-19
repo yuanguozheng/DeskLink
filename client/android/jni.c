@@ -26,13 +26,13 @@ void API(send)(JNIEnv *env, jclass cls, jlong s, jbyteArray data) {
   (*env)->ReleaseByteArrayElements(env, data, p, JNI_ABORT);
 }
 jobject API(poll)(JNIEnv *env, jclass cls, jlong s, jintArray meta) {
-  jint m[6] = {0};
+  jint m[7] = {0};
   const uint8_t *p = dl_poll((void *)(intptr_t)s, m);
   if (!p)
     return NULL;
   // 视频内存由 Rust 会话持有，仅当前轮 poll 期间有效。
   if (m[0] == 8) {
-    (*env)->SetIntArrayRegion(env, meta, 0, 6, m);
+    (*env)->SetIntArrayRegion(env, meta, 0, 7, m);
     return (*env)->NewDirectByteBuffer(env, (void *)p, m[1]);
   }
   jbyteArray b = (*env)->NewByteArray(env, m[1]);
@@ -41,7 +41,7 @@ jobject API(poll)(JNIEnv *env, jclass cls, jlong s, jintArray meta) {
       close(m[2]);
     return NULL;
   }
-  (*env)->SetIntArrayRegion(env, meta, 0, 6, m);
+  (*env)->SetIntArrayRegion(env, meta, 0, 7, m);
   if (m[1])
     (*env)->SetByteArrayRegion(env, b, 0, m[1], (const jbyte *)p);
   return b;
