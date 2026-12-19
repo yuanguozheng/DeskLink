@@ -164,6 +164,8 @@ impl Options {
 pub enum Update {
     #[cfg(target_os = "android")]
     Channel(String, std::os::unix::net::UnixStream),
+    #[cfg(target_os = "android")]
+    FileAccess(String, [u8; 32]),
     #[cfg(target_os = "macos")]
     Target(String),
     Busy(String, String, Sender<bool>),
@@ -533,7 +535,10 @@ fn connect(
         let (p, r, out) = {
             let command = match destination(&host).1 {
                 Some(bin) => format!("{bin} --bridge"),
-                None => format!("exec {} open {ticket} 49215", remote("desklink-video-session")),
+                None => format!(
+                    "exec {} open {ticket} 49215",
+                    remote("desklink-video-session")
+                ),
             };
             crate::android::channel(&ui, command)?
         };
@@ -595,6 +600,15 @@ fn connect(
                 continue;
             }
             return Err(e);
+        }
+        #[cfg(target_os = "android")]
+        {
+            // 文件授权只属于本次已验证的桌面，每次重连都换新。
+            let cmd = match destination(&host).1 {
+                Some(bin) => format!("{bin} --bridge-files"),
+                None => format!("exec {} files {ticket}", remote("desklink-media")),
+            };
+            let _ = ui.send(Update::FileAccess(cmd, file_key));
         }
         let (tx, rx) = mpsc::sync_channel(1024);
         let (alive, auto) = (
@@ -836,7 +850,13 @@ fn receive(
             if needs_key && !f.m.key {
                 // A dropped or throttled refresh must not leave the client
                 // acknowledging predicted frames forever with an empty display.
-                if retry_key.elapsed() >= Duration::from_millis(750) {
+                // Android 在解码背压期间可能错过被限流的刷新，略晚于主机 180ms 窗口重试。
+                let retry_ms = if cfg!(target_os = "android") {
+                    210
+                } else {
+                    750
+                };
+                if retry_key.elapsed() >= Duration::from_millis(retry_ms) {
                     eprintln!("video_key_retry id={}", f.m.id);
                     control(out, &Cmd::Refresh)?;
                     retry_key = Instant::now();

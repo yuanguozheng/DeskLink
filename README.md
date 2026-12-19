@@ -7,7 +7,7 @@ DeskLink 远程操作已登录的桌面，保留当前打开的窗口。Linux、
 | Linux x86-64 | KDE X11、systemd 用户服务 | Qt 6、VA-API、EGL / DMA-BUF、OpenGL |
 | macOS 13+ Apple Silicon | AVFoundation、FFmpeg、Quartz | AppKit、VideoToolbox、Metal |
 | Windows x64 | Win32、FFmpeg、SendInput | Win32、FFmpeg |
-| [Android 8+](docs/android.md) | — | ARM64、x86_64，MediaCodec、SurfaceView、AudioTrack |
+| [Android 15+](docs/android.md) | — | ARM64、x86_64，MediaCodec、SurfaceView、AudioTrack、双向文件传输和剪贴板同步 |
 
 [Linux 图形客户端](docs/linux.md) 和 [Windows 与 Mac 双端指南](docs/windows.md) 包括依赖、授权、地址和功能边界。Windows 使用 `win://alice@desktop.local`，Mac 使用 `mac://alice@desktop.local`，Linux 直接输入 `alice@desktop.local`。新主机在当前桌面手动启动，Linux 主机仍由 SSH 按需启动。
 

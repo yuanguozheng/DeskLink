@@ -134,7 +134,7 @@ if action == "sync":
     sys.exit(sync_clip())
 elif action == "choose":
     base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.HomeLocation)
-    files, _ = QFileDialog.getOpenFileNames(None, "DeskLink · 选择要发往 Mac 的文件", base,
+    files, _ = QFileDialog.getOpenFileNames(None, "DeskLink · 选择要发往客户端的文件", base,
         options=QFileDialog.Option.DontUseNativeDialog)
     print(json.dumps(files))
 elif action in ("read", "capture"):

@@ -26,7 +26,7 @@ java -cp "$out/deps/bc.jar" org.bouncycastle.LICENSE > "$out/assets/BouncyCastle
 native() {
     local target=$1 abi=$2
     cargo build --locked --release --lib --target "$target"
-    "$llvm/${target}26-clang" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -Wl,--no-undefined \
+    "$llvm/${target}33-clang" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -Wl,--no-undefined \
         -Wl,--exclude-libs,ALL -Wl,--gc-sections -Wl,-s "$src/jni.c" \
         "${CARGO_TARGET_DIR:-target}/$target/release/libdesklink.a" -llog -ldl -lm -o "$out/lib/$abi/libdesklink.so"
 }
@@ -34,9 +34,9 @@ native aarch64-linux-android arm64-v8a
 native x86_64-linux-android x86_64
 rm -rf "$out/classes" "$out/dex"
 mkdir -p "$out/classes" "$out/dex"
-javac --release 8 -encoding UTF-8 -cp "$platform:$out/deps/jsch.jar" -d "$out/classes" "$src"/src/*.java
+javac --release 17 -encoding UTF-8 -cp "$platform:$out/deps/jsch.jar" -d "$out/classes" "$src"/src/*.java
 jar cf "$out/ui.jar" -C "$out/classes" .
-"$bt/d8" --release --lib "$platform" --min-api 26 --output "$out/dex" "$out/ui.jar" "$out/deps/jsch.jar" "$out/deps/bc.jar"
+"$bt/d8" --release --lib "$platform" --min-api 35 --output "$out/dex" "$out/ui.jar" "$out/deps/jsch.jar" "$out/deps/bc.jar"
 "$bt/aapt2" compile --dir "$src/res" -o "$out/res.zip"
 "$bt/aapt2" link -I "$platform" --manifest "$src/AndroidManifest.xml" -A "$out/assets" "$out/res.zip" -o "$out/base.apk"
 (cd "$out" && zip -q base.apk lib/*/*.so && cd dex && zip -q ../base.apk classes*.dex)

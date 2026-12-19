@@ -42,7 +42,7 @@ unsafe extern "C" fn dl_open(addr: *const u8, n: usize, flags: i32, rate: u8) ->
         codec: if flags & 1 == 0 { "hevc" } else { "fast" }.into(),
         tcp: flags & 2 != 0,
         limit: rate,
-        sync: false,
+        sync: flags & 4 != 0,
         direct: false,
         probe: 0,
         scroll: false,
@@ -70,6 +70,9 @@ unsafe extern "C" fn dl_send(s: &mut Session, data: *const u8, n: usize) {
                 let _ = tx.send(bytes == b"yes");
             }
         }
+        [b'C', data @ ..] if data.len() > 4 && valid_clip(&data[4..]) => {
+            let _ = s.client.tx.send(Action::Data(CLIP, data.to_vec()));
+        }
         [b'T', ..] if valid_clip(bytes) => {
             let _ = s.client.tx.send(Action::Data(PASTE, bytes.to_vec()));
         }
@@ -81,7 +84,7 @@ unsafe extern "C" fn dl_send(s: &mut Session, data: *const u8, n: usize) {
     }
 }
 
-// 返回的内存持续有效到下一次 JNI 调用。视频直接复用原帧，避免一次大块拷贝。
+// JNI 在下一次 poll 或关闭前消费当前视频帧，其他消息立即复制到 Java。
 #[no_mangle]
 unsafe extern "C" fn dl_poll(s: &mut Session, meta: *mut i32) -> *const u8 {
     let m = slice::from_raw_parts_mut(meta, 6);
@@ -92,6 +95,7 @@ unsafe extern "C" fn dl_poll(s: &mut Session, meta: *mut i32) -> *const u8 {
                     m[2] = stream.into_raw_fd();
                     (1, cmd.into_bytes())
                 }
+                Update::FileAccess(cmd, key) => (9, [&key[..], cmd.as_bytes()].concat()),
                 Update::Mode(codec, rate, udp) => (
                     2,
                     format!(
@@ -107,13 +111,11 @@ unsafe extern "C" fn dl_poll(s: &mut Session, meta: *mut i32) -> *const u8 {
                     s.busy = Some(reply);
                     (5, peer.into_bytes())
                 }
-                Update::Clipboard(false, mut data) if data.first() == Some(&b'T') => {
-                    data.remove(0);
-                    (6, data)
-                }
-                Update::Clipboard(..) => (3, "仅支持文本剪贴板".as_bytes().to_vec()),
+                Update::Clipboard(false, data) => (6, data),
+                Update::Clipboard(true, data) if data.len() > 4 => (10, data),
+                Update::Clipboard(true, _) => continue,
                 Update::Sound(data) => (7, data),
-                Update::Recovering(true) => (3, "正在恢复连接…".as_bytes().to_vec()),
+                Update::Recovering(true) => (11, "正在恢复连接…".as_bytes().to_vec()),
                 _ => continue,
             };
             s.event = data;

@@ -13,8 +13,10 @@ import android.view.Surface;
 import com.jcraft.jsch.*;
 
 import java.io.*;
+import java.nio.ByteBuffer;
 import java.security.MessageDigest;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.*;
 
 final class Session extends Thread {
@@ -30,7 +32,7 @@ final class Session extends Thread {
 
     private static native void send(long ptr, byte[] data);
 
-    private static native byte[] poll(long ptr, int[] meta);
+    private static native Object poll(long ptr, int[] meta);
 
     private final Main ui;
     private final String prefix, host, user;
@@ -40,12 +42,17 @@ final class Session extends Thread {
     private final JSch ssh = new JSch();
     private volatile com.jcraft.jsch.Session link;
     private ChannelExec exec;
-    private final ConcurrentLinkedQueue<String> commands = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<byte[]> commands = new ConcurrentLinkedQueue<>();
     private final Decoder decoder;
     private AudioTrack speaker;
     private volatile boolean stopped;
     private volatile String trustError;
-    private boolean established;
+    private volatile boolean established;
+    final ClipboardSync clipboard;
+    private byte[] grant;
+    private Transfer transfer;
+    private List<Uri> awaitingSelection;
+    private String mode = "";
     volatile boolean sound;
     volatile Surface surface;
 
@@ -70,14 +77,96 @@ final class Session extends Thread {
         this.identity = identity;
         secret = password.getBytes(UTF_8);
         decoder = new Decoder(this);
+        clipboard = new ClipboardSync(ui, this, (flags & 4) != 0);
     }
 
     // JNI 句柄只在本线程持有。界面退出时不在主线程等待网络或解码器。
     void command(String json) {
-        if (!stopped) commands.add(json);
+        if (!stopped) commands.add(json.getBytes(UTF_8));
+    }
+
+    void pump(long handle) {
+        byte[] action;
+        while ((action = commands.poll()) != null) send(handle, action);
+    }
+
+    void sendClip(byte[] packet) {
+        if (!stopped) commands.add(packet);
+    }
+
+    boolean transferring() {
+        return transfer != null || awaitingSelection != null;
+    }
+
+    boolean ready() {
+        return grant != null && !stopped;
+    }
+
+    void files(List<Uri> selected) {
+        // 从系统文件选择器返回时 SSH 可能还在恢复，仅暂存尚未开始发送的 URI。
+        if (selected != null && !ready() && !stopped) {
+            awaitingSelection = selected;
+            ui.showProgress("已选择文件，等待桌面重连");
+            return;
+        }
+        if (!ready() || transfer != null) {
+            ui.toast("请等待连接或当前传输完成");
+            return;
+        }
+        transfer = new Transfer(this, ui.getContentResolver(), selected, grant);
+        transfer.start();
+    }
+
+    void cancelFiles() {
+        if (transfer != null) transfer.cancelJob();
+        if (awaitingSelection != null) {
+            awaitingSelection = null;
+            ui.showProgress("");
+        }
+    }
+
+    void fileProgress(Transfer task, String msg) {
+        post(
+                () -> {
+                    if (task == transfer) ui.showProgress(msg);
+                });
+    }
+
+    void fileDone(Transfer task, String msg) {
+        post(
+                () -> {
+                    if (task == transfer) {
+                        transfer = null;
+                        ui.showProgress("");
+                        ui.toast(msg);
+                        ui.status.setText(mode);
+                    }
+                });
+    }
+
+    // 授权与会话绑定。断线取消传输，不将旧文件或剪贴板操作重放至新连接。
+    private void access(byte[] token) {
+        if (grant != null) Arrays.fill(grant, (byte) 0);
+        grant = token;
+        if (transfer != null) {
+            cancelFiles();
+            transfer = null;
+            ui.showProgress("");
+            ui.toast("连接中断，文件传输已取消");
+        }
+        clipboard.reset(token != null);
+        if (token != null && awaitingSelection != null) {
+            List<Uri> selected = awaitingSelection;
+            awaitingSelection = null;
+            ui.showProgress("");
+            files(selected);
+        }
     }
 
     void finishSession() {
+        awaitingSelection = null;
+        access(null);
+        clipboard.close();
         stopped = true;
         interrupt();
         com.jcraft.jsch.Session current = link;
@@ -176,16 +265,21 @@ final class Session extends Thread {
         }
     }
 
-    private void login() throws Exception {
+    com.jcraft.jsch.Session newLink() throws Exception {
         com.jcraft.jsch.Session next = ssh.getSession(user, host, port);
-        link = next;
         if (stopped) throw new InterruptedException();
         next.setConfig("StrictHostKeyChecking", "yes");
         next.setConfig("PreferredAuthentications", identity == null ? "password" : "publickey");
         if (identity == null) next.setPassword(secret.clone());
         next.setServerAliveInterval(5000);
         next.setServerAliveCountMax(3);
-        next.connect(10000);
+        return next;
+    }
+
+    private void login() throws Exception {
+        link = newLink();
+        if (stopped) throw new InterruptedException();
+        link.connect(10000);
     }
 
     // Rust 使用 socketpair，让 SSH 的可靠流留在应用内，无需开放本地监听端口。
@@ -261,20 +355,37 @@ final class Session extends Thread {
             if (stopped) return;
             handle = open((prefix + user + "@" + host).getBytes(UTF_8), flags, rate);
             if (handle == 0) throw new IOException("无法初始化会话");
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);
             int[] meta = new int[6];
             while (!stopped) {
-                String action;
-                while ((action = commands.poll()) != null) send(handle, action.getBytes(UTF_8));
-                decoder.drain();
-                byte[] data = poll(handle, meta);
-                if (data == null) continue;
+                pump(handle);
+                decoder.check();
+                Object packet = poll(handle, meta);
+                if (packet == null) continue;
                 if (meta[0] == 8) {
                     established = true;
-                    decoder.frame(data, meta[2], meta[3], meta[4] != 0, meta[5] != 0);
+                    decoder.frame(
+                            handle,
+                            (ByteBuffer) packet,
+                            meta[2],
+                            meta[3],
+                            meta[4] != 0,
+                            meta[5] != 0);
                     continue;
                 }
+                byte[] data = (byte[]) packet;
                 if (meta[0] == 7) {
                     audio(data);
+                    continue;
+                }
+                if (meta[0] == 9) {
+                    android.util.Log.i("DeskLink", "session ready");
+                    post(() -> access(data));
+                    continue;
+                }
+                if (meta[0] == 6 || meta[0] == 10) {
+                    boolean auto = meta[0] == 10;
+                    post(() -> clipboard.receive(data, auto));
                     continue;
                 }
                 String text = new String(data, UTF_8);
@@ -283,6 +394,12 @@ final class Session extends Thread {
                         attach(meta[2], text);
                         break;
                     case 2:
+                        post(
+                                () -> {
+                                    mode = text;
+                                    ui.status.setText(text);
+                                });
+                        break;
                     case 3:
                         status(text);
                         break;
@@ -298,8 +415,13 @@ final class Session extends Thread {
                                                 "接管",
                                                 yes -> command(yes ? "yes" : "no")));
                         break;
-                    case 6:
-                        post(() -> ui.clip(text));
+                    case 11:
+                        android.util.Log.i("DeskLink", "session recovering");
+                        post(
+                                () -> {
+                                    access(null);
+                                    ui.status.setText(text);
+                                });
                         break;
                 }
             }
@@ -312,7 +434,7 @@ final class Session extends Thread {
             String result = reason;
             if (handle != 0) close(handle);
             Arrays.fill(secret, (byte) 0);
-            decoder.release();
+            decoder.close();
             if (speaker != null) speaker.release();
             if (link != null) link.disconnect();
             try {

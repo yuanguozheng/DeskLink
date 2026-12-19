@@ -10,6 +10,7 @@ import android.text.InputType;
 import android.view.*;
 import android.widget.*;
 
+import java.util.ArrayList;
 import java.util.function.Consumer;
 
 public final class Main extends Activity {
@@ -24,7 +25,9 @@ public final class Main extends Activity {
     private ScrollView form;
     private EditText address, port, user, password;
     private RadioGroup os;
-    private CheckBox avc, tcp;
+    private CheckBox avc, tcp, sync;
+    private TextView progress;
+    private Session picking;
     private Button key;
     private TextView error;
     private Uri identity;
@@ -193,6 +196,10 @@ public final class Main extends Activity {
         row(options, tcp, 1, 0);
         add(box, options, 12);
         add(box, label("默认 H.265 · 自动切换 UDP / TCP · 仅本次使用密码", 13, MUTED), 4);
+        sync = new CheckBox(this);
+        sync.setText("自动同步剪贴板 · 文本和 PNG");
+        sync.setChecked(false);
+        add(box, sync, 6);
         error = label("", 14, 0xffffad9e);
         error.setVisibility(View.GONE);
         add(box, error, 10);
@@ -214,6 +221,21 @@ public final class Main extends Activity {
     protected void onActivityResult(int request, int result, Intent intent) {
         super.onActivityResult(request, result, intent);
         if (request == 1 && result == RESULT_OK && intent != null) setKey(intent.getData());
+        if (request == 2) {
+            Session target = picking;
+            picking = null;
+            if (result != RESULT_OK || intent == null || session == null || target != session)
+                return;
+            ArrayList<Uri> list = new ArrayList<>();
+            ClipData data = intent.getClipData();
+            if (data != null) {
+                for (int i = 0; i < data.getItemCount(); i++) {
+                    Uri uri = data.getItemAt(i).getUri();
+                    if (uri != null) list.add(uri);
+                }
+            } else if (intent.getData() != null) list.add(intent.getData());
+            if (!list.isEmpty()) target.files(list);
+        }
     }
 
     private void setKey(Uri uri) {
@@ -271,7 +293,9 @@ public final class Main extends Activity {
                         p,
                         password.getText().toString(),
                         identity,
-                        (avc.isChecked() ? 1 : 0) | (tcp.isChecked() ? 2 : 0),
+                        (avc.isChecked() ? 1 : 0)
+                                | (tcp.isChecked() ? 2 : 0)
+                                | (sync.isChecked() ? 4 : 0),
                         35);
         password.setText("");
         form.setVisibility(View.GONE);
@@ -279,7 +303,17 @@ public final class Main extends Activity {
         desktop.setBackgroundColor(0xff000000);
         screen = new Screen(this, session);
         viewport = new Viewport(this, screen);
-        desktop.addView(viewport, new LinearLayout.LayoutParams(-1, 0, 1));
+        // 进度条浮在视频上，开始和结束传输时不改变 Surface 尺寸或触摸坐标。
+        FrameLayout video = new FrameLayout(this);
+        video.addView(viewport);
+        desktop.addView(video, new LinearLayout.LayoutParams(-1, 0, 1));
+        progress = label("", 14, MINT);
+        progress.setGravity(Gravity.CENTER);
+        progress.setPadding(0, dp(6), 0, dp(6));
+        progress.setVisibility(View.GONE);
+        progress.setOnClickListener(v -> files());
+        progress.setBackgroundColor(0xe60b1421);
+        video.addView(progress, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
         HorizontalScrollView bar = new HorizontalScrollView(this);
         bar.setBackgroundColor(BG);
         bar.setHorizontalScrollBarEnabled(false);
@@ -290,6 +324,7 @@ public final class Main extends Activity {
         row(tools, button("输入", false, this::type), 0, 6);
         row(tools, button("按键", false, this::keys), 0, 6);
         row(tools, button("控制", false, this::controls), 0, 6);
+        row(tools, button("文件", false, this::files), 0, 6);
         status = label("正在登录 " + host, 13, MUTED);
         row(tools, status, 0, 12);
         bar.addView(tools);
@@ -309,17 +344,47 @@ public final class Main extends Activity {
                         .show();
     }
 
-    void clip(String text) {
-        if (!hasWindowFocus() || text.length() > 150000) {
-            toast("请在前台获取短文本");
-            return;
-        }
-        getSystemService(ClipboardManager.class)
-                .setPrimaryClip(ClipData.newPlainText("DeskLink", text));
-        toast("已复制远端文本");
+    void showProgress(String msg) {
+        progress.setText(msg.isEmpty() ? "" : msg + " · 点按取消");
+        progress.setVisibility(msg.isEmpty() ? View.GONE : View.VISIBLE);
     }
 
-    private void toast(String text) {
+    private void files() {
+        if (session == null) return;
+        if (session.transferring()) {
+            confirm(
+                    "取消文件传输？",
+                    "已完成的文件会保留。",
+                    "停止传输",
+                    ok -> {
+                        if (ok && session != null) session.cancelFiles();
+                    });
+            return;
+        }
+        if (!session.ready()) {
+            toast("请等待连接完成");
+            return;
+        }
+        dialog =
+                new AlertDialog.Builder(this)
+                        .setTitle("文件传输")
+                        .setItems(
+                                new String[] {"发送本机文件到远端…", "从远程桌面接收文件…"},
+                                (d, i) -> {
+                                    if (i == 0) {
+                                        picking = session;
+                                        startActivityForResult(
+                                                new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                                                        .addCategory(Intent.CATEGORY_OPENABLE)
+                                                        .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                                                        .setType("*/*"),
+                                                2);
+                                    } else session.files(null);
+                                })
+                        .show();
+    }
+
+    void toast(String text) {
         Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
     }
 
@@ -383,7 +448,7 @@ public final class Main extends Activity {
 
     private void controls() {
         String[] names = {
-            "复制远端剪贴板文本",
+            "复制远端剪贴板",
             session.sound ? "关闭声音" : "开启声音",
             "刷新画面",
             "远端横屏",
@@ -393,7 +458,8 @@ public final class Main extends Activity {
             "码率上限",
             "自动 UDP / TCP",
             "仅 TCP",
-            "还原本地缩放"
+            "还原本地缩放",
+            session.clipboard.enabled() ? "关闭自动剪贴板同步" : "开启自动剪贴板同步"
         };
         String[] commands = {
             "{\"Copy\":false}",
@@ -413,7 +479,9 @@ public final class Main extends Activity {
                         .setItems(
                                 names,
                                 (d, i) -> {
-                                    if (i == 10) {
+                                    if (i == 11) {
+                                        session.clipboard.toggle();
+                                    } else if (i == 10) {
                                         viewport.resetZoom();
                                     } else if (i == 1) {
                                         session.sound = !session.sound;
@@ -440,12 +508,15 @@ public final class Main extends Activity {
         Session old = session;
         if (old == null) return;
         session = null;
+        picking = null;
+        sync.setChecked(false);
         if (dialog != null) dialog.dismiss();
         old.finishSession();
         root.removeViewAt(1);
         viewport = null;
         screen = null;
         status = null;
+        progress = null;
         form.setVisibility(View.VISIBLE);
         error.setText(message);
         error.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
@@ -462,6 +533,7 @@ public final class Main extends Activity {
     public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
         if (!focus && screen != null) screen.reset();
+        if (session != null) session.clipboard.focus(focus);
     }
 
     @Override

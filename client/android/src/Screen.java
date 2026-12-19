@@ -62,6 +62,10 @@ final class Screen extends SurfaceView implements SurfaceHolder.Callback {
 
     public void surfaceCreated(SurfaceHolder holder) {
         session.surface = holder.getSurface();
+        session.surface.setFrameRate(
+                60f,
+                Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
         if (resume) session.command("\"Refresh\"");
         resume = true;
     }
