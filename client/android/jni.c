@@ -1,0 +1,46 @@
+#include <jni.h>
+#include <stdint.h>
+#include <unistd.h>
+
+extern void *dl_open(const uint8_t *, size_t, int, uint8_t);
+extern void dl_send(void *, const uint8_t *, size_t);
+extern void dl_close(void *);
+extern const uint8_t *dl_poll(void *, jint *);
+#define API(name) JNIEXPORT JNICALL Java_org_desklink_Session_##name
+
+jlong API(open)(JNIEnv *env, jclass cls, jbyteArray addr, jint flags,
+                jint rate) {
+  jbyte *p = (*env)->GetByteArrayElements(env, addr, NULL);
+  if (!p)
+    return 0;
+  void *s =
+      dl_open((uint8_t *)p, (*env)->GetArrayLength(env, addr), flags, rate);
+  (*env)->ReleaseByteArrayElements(env, addr, p, JNI_ABORT);
+  return (jlong)(intptr_t)s;
+}
+void API(send)(JNIEnv *env, jclass cls, jlong s, jbyteArray data) {
+  jbyte *p = (*env)->GetByteArrayElements(env, data, NULL);
+  if (!p)
+    return;
+  dl_send((void *)(intptr_t)s, (uint8_t *)p, (*env)->GetArrayLength(env, data));
+  (*env)->ReleaseByteArrayElements(env, data, p, JNI_ABORT);
+}
+jbyteArray API(poll)(JNIEnv *env, jclass cls, jlong s, jintArray meta) {
+  jint m[6] = {0};
+  const uint8_t *p = dl_poll((void *)(intptr_t)s, m);
+  if (!p)
+    return NULL;
+  jbyteArray b = (*env)->NewByteArray(env, m[1]);
+  if (!b) {
+    if (m[0] == 1)
+      close(m[2]);
+    return NULL;
+  }
+  (*env)->SetIntArrayRegion(env, meta, 0, 6, m);
+  if (m[1])
+    (*env)->SetByteArrayRegion(env, b, 0, m[1], (const jbyte *)p);
+  return b;
+}
+void API(close)(JNIEnv *env, jclass cls, jlong s) {
+  dl_close((void *)(intptr_t)s);
+}

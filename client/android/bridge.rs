@@ -1,0 +1,135 @@
+//! JNI 只在 Android 的会话线程上调用。所有网络、补包和重连状态由共享客户端维护。
+use crate::{
+    session::{Action, Client, Options, Update},
+    wire::*,
+};
+use anyhow::Result;
+use std::{
+    net::Shutdown,
+    os::{fd::IntoRawFd, unix::net::UnixStream},
+    slice,
+    sync::mpsc::Sender,
+    time::Duration,
+};
+
+pub struct Guard(UnixStream);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        // 断开所有副本，唤醒阻塞中的收发线程，再允许下一轮重连。
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+}
+
+pub fn channel(ui: &Sender<Update>, cmd: String) -> Result<(Guard, UnixStream, Output)> {
+    let (local, java) = UnixStream::pair()?;
+    ui.send(Update::Channel(cmd, java))
+        .map_err(|_| anyhow::anyhow!("界面已关闭"))?;
+    Ok((Guard(local.try_clone()?), local.try_clone()?, output(local)))
+}
+
+struct Session {
+    client: Client,
+    busy: Option<Sender<bool>>,
+    event: Vec<u8>,
+}
+
+#[no_mangle]
+unsafe extern "C" fn dl_open(addr: *const u8, n: usize, flags: i32, rate: u8) -> *mut Session {
+    let addr = String::from_utf8_lossy(slice::from_raw_parts(addr, n)).into_owned();
+    let client = Client::open(Options {
+        addr,
+        mode: "keep".into(),
+        codec: if flags & 1 == 0 { "hevc" } else { "fast" }.into(),
+        tcp: flags & 2 != 0,
+        limit: rate,
+        sync: false,
+        direct: false,
+        probe: 0,
+        scroll: false,
+    });
+    Box::into_raw(Box::new(Session {
+        client,
+        busy: None,
+        event: Vec::new(),
+    }))
+}
+
+#[no_mangle]
+unsafe extern "C" fn dl_close(s: *mut Session) {
+    let s = Box::from_raw(s);
+    s.client.send(Cmd::Release);
+    s.client.send(Cmd::Quit);
+}
+
+#[no_mangle]
+unsafe extern "C" fn dl_send(s: &mut Session, data: *const u8, n: usize) {
+    let bytes = slice::from_raw_parts(data, n);
+    match bytes {
+        b"yes" | b"no" => {
+            if let Some(tx) = s.busy.take() {
+                let _ = tx.send(bytes == b"yes");
+            }
+        }
+        [b'T', ..] if valid_clip(bytes) => {
+            let _ = s.client.tx.send(Action::Data(PASTE, bytes.to_vec()));
+        }
+        _ => {
+            if let Ok(cmd) = serde_json::from_slice(bytes) {
+                s.client.send(cmd)
+            }
+        }
+    }
+}
+
+// 返回的内存持续有效到下一次 JNI 调用。视频直接复用原帧，避免一次大块拷贝。
+#[no_mangle]
+unsafe extern "C" fn dl_poll(s: &mut Session, meta: *mut i32) -> *const u8 {
+    let m = slice::from_raw_parts_mut(meta, 6);
+    let kind = loop {
+        if let Ok(u) = s.client.updates.try_recv() {
+            let (kind, data) = match u {
+                Update::Channel(cmd, stream) => {
+                    m[2] = stream.into_raw_fd();
+                    (1, cmd.into_bytes())
+                }
+                Update::Mode(codec, rate, udp) => (
+                    2,
+                    format!(
+                        "{} · {} · {rate} Mbps",
+                        if udp { "UDP" } else { "TCP" },
+                        if codec == "hevc" { "H.265" } else { "H.264" }
+                    )
+                    .into_bytes(),
+                ),
+                Update::Info(v) | Update::FilesDone(v) => (3, v.into_bytes()),
+                Update::Closed(v) => (4, v.into_bytes()),
+                Update::Busy(_, peer, reply) => {
+                    s.busy = Some(reply);
+                    (5, peer.into_bytes())
+                }
+                Update::Clipboard(false, mut data) if data.first() == Some(&b'T') => {
+                    data.remove(0);
+                    (6, data)
+                }
+                Update::Clipboard(..) => (3, "仅支持文本剪贴板".as_bytes().to_vec()),
+                Update::Sound(data) => (7, data),
+                Update::Recovering(true) => (3, "正在恢复连接…".as_bytes().to_vec()),
+                _ => continue,
+            };
+            s.event = data;
+            break kind;
+        }
+        let Ok(f) = s.client.frames.recv_timeout(Duration::from_millis(4)) else {
+            return std::ptr::null();
+        };
+        m[2] = f.m.w.into();
+        m[3] = f.m.h.into();
+        m[4] = f.m.hevc as i32;
+        m[5] = f.m.key as i32;
+        s.event = f.data;
+        break 8;
+    };
+    m[0] = kind;
+    m[1] = s.event.len() as i32;
+    s.event.as_ptr()
+}

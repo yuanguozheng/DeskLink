@@ -20,3 +20,8 @@ changes and build instructions are in host/x265/ in the source tree.
 The Linux graphical viewer dynamically links to system libraries including
 Qt 6, FFmpeg (libavcodec and libavutil), EGL and OpenGL. These libraries
 and the GPU drivers are provided separately by the operating system.
+
+The Android client includes JSch (mwiede fork, BSD-style license) and
+Bouncy Castle Java (MIT license). The APK includes JSch.txt and
+BouncyCastle.txt under assets alongside the Rust dependency notices.
+Versions, upstream sources and build steps are in docs/android.md.

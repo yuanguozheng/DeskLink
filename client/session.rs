@@ -162,6 +162,8 @@ impl Options {
     }
 }
 pub enum Update {
+    #[cfg(target_os = "android")]
+    Channel(String, std::os::unix::net::UnixStream),
     #[cfg(target_os = "macos")]
     Target(String),
     Busy(String, String, Sender<bool>),
@@ -379,7 +381,7 @@ fn udp(
     }
     Ok(())
 }
-fn greet(mut r: std::process::ChildStdout) -> Result<(std::process::ChildStdout, Cmd)> {
+fn greet<R: Read + Send + 'static>(mut r: R) -> Result<(R, Cmd)> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut magic = [0; MAGIC.len()];
@@ -512,16 +514,29 @@ fn connect(
             let _ = ui.send(Update::Info(format!("正在连接 {host}")));
         }
         let ticket = format!("x870.{:08x}", u32::from_be_bytes(random()?));
-        let mut cmd = ssh_session(&host, retry.is_some());
-        if destination(&host).1.is_some() {
-            cmd.arg("--bridge");
-        } else {
-            cmd.arg(remote("desklink-video-session"))
-                .args(["open", &ticket, "49215"]);
-        }
-        let mut p = Ssh(cmd.spawn()?);
-        let r = p.0.stdout.take().unwrap();
-        let out = output(p.0.stdin.take().unwrap());
+        #[cfg(not(target_os = "android"))]
+        let (p, r, out) = {
+            let mut cmd = ssh_session(&host, retry.is_some());
+            if destination(&host).1.is_some() {
+                cmd.arg("--bridge");
+            } else {
+                cmd.arg(remote("desklink-video-session"))
+                    .args(["open", &ticket, "49215"]);
+            }
+            let mut p = Ssh(cmd.spawn()?);
+            let r = p.0.stdout.take().unwrap();
+            let out = output(p.0.stdin.take().unwrap());
+            (p, r, out)
+        };
+        // Android 由应用内 SSH 接管远端命令。每次重连都创建独立的双向管道。
+        #[cfg(target_os = "android")]
+        let (p, r, out) = {
+            let command = match destination(&host).1 {
+                Some(bin) => format!("{bin} --bridge"),
+                None => format!("exec {} open {ticket} 49215", remote("desklink-video-session")),
+            };
+            crate::android::channel(&ui, command)?
+        };
         let Ok((mut r, mut greeting)) = greet(r) else {
             continue;
         };

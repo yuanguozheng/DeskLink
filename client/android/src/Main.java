@@ -1,0 +1,485 @@
+package org.desklink;
+
+import android.app.*;
+import android.content.*;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Bundle;
+import android.text.InputType;
+import android.view.*;
+import android.widget.*;
+
+import java.util.function.Consumer;
+
+public final class Main extends Activity {
+    private static final int BG = 0xff0b1421,
+            PANEL = 0xff152335,
+            MINT = 0xff69e3c8,
+            INK = 0xfff2f7ff,
+            MUTED = 0xffa7b9d0;
+    private static final String[] SYSTEM = {"Linux", "Windows", "macOS"},
+            PREFIX = {"", "win://", "mac://"};
+    private FrameLayout root;
+    private ScrollView form;
+    private EditText address, port, user, password;
+    private RadioGroup os;
+    private CheckBox avc, tcp;
+    private Button key;
+    private TextView error;
+    private Uri identity;
+    private AlertDialog dialog;
+    SharedPreferences prefs;
+    Session session;
+    Screen screen;
+    private Viewport viewport;
+    TextView status;
+
+    int dp(int n) {
+        return Math.round(n * getResources().getDisplayMetrics().density);
+    }
+
+    private GradientDrawable shape(int fill) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(fill);
+        g.setCornerRadius(dp(13));
+        return g;
+    }
+
+    private LinearLayout column() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.VERTICAL);
+        return l;
+    }
+
+    private TextView label(String title, int size, int color) {
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextSize(size);
+        t.setTextColor(color);
+        return t;
+    }
+
+    private EditText field(String hint, String value, int type) {
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setHintTextColor(MUTED);
+        e.setTextColor(INK);
+        e.setTextSize(16);
+        e.setSingleLine();
+        e.setInputType(type);
+        e.setBackground(shape(PANEL));
+        e.setPadding(dp(15), 0, dp(15), 0);
+        e.setText(value);
+        e.setMinHeight(dp(51));
+        return e;
+    }
+
+    private Button button(String text, boolean primary, Runnable task) {
+        Button b = new Button(this);
+        b.setAllCaps(false);
+        b.setText(text);
+        b.setTextSize(primary ? 17 : 14);
+        b.setTextColor(primary ? BG : MINT);
+        b.setBackground(shape(primary ? MINT : PANEL));
+        b.setMinHeight(dp(48));
+        b.setMinimumWidth(0);
+        b.setMinWidth(0);
+        b.setPadding(dp(15), 0, dp(15), 0);
+        b.setOnClickListener(v -> task.run());
+        return b;
+    }
+
+    private void add(LinearLayout box, View view, int margin) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+        p.topMargin = dp(margin);
+        box.addView(view, p);
+    }
+
+    private void row(LinearLayout box, View v, float weight, int gap) {
+        LinearLayout.LayoutParams p =
+                new LinearLayout.LayoutParams(weight == 0 ? -2 : 0, -2, weight);
+        p.leftMargin = dp(gap);
+        box.addView(v, p);
+    }
+
+    @Override
+    public void onCreate(Bundle state) {
+        super.onCreate(state);
+        root = new FrameLayout(this);
+        root.setBackgroundColor(BG);
+        root.setOnApplyWindowInsetsListener(
+                (v, i) -> {
+                    v.setPadding(
+                            i.getSystemWindowInsetLeft(),
+                            i.getSystemWindowInsetTop(),
+                            i.getSystemWindowInsetRight(),
+                            i.getSystemWindowInsetBottom());
+                    return i;
+                });
+        setContentView(root);
+        prefs = getSharedPreferences("desklink", MODE_PRIVATE);
+        form = new ScrollView(this);
+        LinearLayout box = column();
+        box.setPadding(dp(24), dp(24), dp(24), dp(32));
+        LinearLayout header = new LinearLayout(this);
+        ImageView icon = new ImageView(this);
+        icon.setImageDrawable(getApplicationInfo().loadIcon(getPackageManager()));
+        header.addView(icon, dp(46), dp(46));
+        TextView name = label("DeskLink", 29, INK);
+        name.setTypeface(Typeface.DEFAULT_BOLD);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        row(header, name, 1, 12);
+        add(box, header, 6);
+        add(box, label("连接远程桌面", 21, INK), 24);
+        os = new RadioGroup(this);
+        os.setOrientation(RadioGroup.HORIZONTAL);
+        for (int i = 0; i < 3; i++) {
+            RadioButton b = new RadioButton(this);
+            b.setId(View.generateViewId());
+            b.setText(SYSTEM[i]);
+            b.setTextColor(INK);
+            b.setTextSize(14);
+            b.setMinHeight(dp(46));
+            os.addView(b, new RadioGroup.LayoutParams(-2, -2, 1));
+            if (i == prefs.getInt("os", 0)) os.check(b.getId());
+        }
+        add(box, os, 4);
+        int plain = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+        add(box, label("主机地址与 SSH 端口", 14, MUTED), 12);
+        LinearLayout server = new LinearLayout(this);
+        address =
+                field(
+                        "IP 或主机名",
+                        prefs.getString("host", ""),
+                        plain | InputType.TYPE_TEXT_VARIATION_URI);
+        port = field("端口", prefs.getString("port", "22"), InputType.TYPE_CLASS_NUMBER);
+        row(server, address, 1, 0);
+        row(server, port, 0, 8);
+        port.setWidth(dp(84));
+        add(box, server, 8);
+        add(box, label("SSH 登录", 14, MUTED), 18);
+        user = field("用户名", prefs.getString("user", ""), plain);
+        password =
+                field("密码", "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        password.setSaveEnabled(false);
+        password.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        add(box, user, 8);
+        add(box, password, 8);
+        key =
+                button(
+                        "选择 SSH 私钥（可选）",
+                        false,
+                        () -> {
+                            if (identity != null) {
+                                setKey(null);
+                                return;
+                            }
+                            startActivityForResult(
+                                    new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                                            .addCategory(Intent.CATEGORY_OPENABLE)
+                                            .setType("*/*"),
+                                    1);
+                        });
+        add(box, key, 8);
+        LinearLayout options = new LinearLayout(this);
+        avc = new CheckBox(this);
+        avc.setText("使用 H.264");
+        avc.setChecked(prefs.getBoolean("avc", false));
+        tcp = new CheckBox(this);
+        tcp.setText("仅 TCP");
+        tcp.setChecked(prefs.getBoolean("tcp", false));
+        row(options, avc, 1, 0);
+        row(options, tcp, 1, 0);
+        add(box, options, 12);
+        add(box, label("默认 H.265 · 自动切换 UDP / TCP · 仅本次使用密码", 13, MUTED), 4);
+        error = label("", 14, 0xffffad9e);
+        error.setVisibility(View.GONE);
+        add(box, error, 10);
+        add(box, button("连接桌面", true, this::connect), 18);
+        add(box, label("点按左键，长按右键，单指拖动。双指滚动或捏合缩放，放大后双指平移。", 13, MUTED), 15);
+        form.addView(box);
+        root.addView(form, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER_HORIZONTAL));
+        root.addOnLayoutChangeListener(
+                (v, l, t, r, b, ol, ot, or, ob) -> {
+                    int width = Math.min(dp(520), r - l);
+                    if (form.getLayoutParams().width != width) {
+                        form.getLayoutParams().width = width;
+                        form.requestLayout();
+                    }
+                });
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent intent) {
+        super.onActivityResult(request, result, intent);
+        if (request == 1 && result == RESULT_OK && intent != null) setKey(intent.getData());
+    }
+
+    private void setKey(Uri uri) {
+        identity = uri;
+        key.setText(uri == null ? "选择 SSH 私钥（可选）" : "已选择私钥 · 点按移除");
+        password.setText("");
+        password.setHint(uri == null ? "密码" : "私钥口令（若有）");
+    }
+
+    private String value(EditText field) {
+        return field.getText().toString().trim();
+    }
+
+    private void connect() {
+        if (session != null) return;
+        String host = value(address), login = value(user);
+        if (host.startsWith("[") && host.endsWith("]")) host = host.substring(1, host.length() - 1);
+        if (!host.matches("[a-zA-Z0-9_:][a-zA-Z0-9._:%-]{0,254}")) {
+            address.setError("请单独填写 IP 或主机名");
+            return;
+        }
+        if (!login.matches("[a-zA-Z0-9_][a-zA-Z0-9._-]{0,254}")) {
+            user.setError("请填写 SSH 用户名");
+            return;
+        }
+        int p;
+        try {
+            p = Integer.parseInt(value(port));
+        } catch (NumberFormatException e) {
+            p = 0;
+        }
+        if (p < 1 || p > 65535) {
+            port.setError("1–65535");
+            return;
+        }
+        if (identity == null && password.length() == 0) {
+            password.setError("请输入密码或选择私钥");
+            return;
+        }
+        int platform = os.indexOfChild(os.findViewById(os.getCheckedRadioButtonId()));
+        prefs.edit()
+                .putInt("os", platform)
+                .putString("host", host)
+                .putString("port", value(port))
+                .putString("user", login)
+                .putBoolean("avc", avc.isChecked())
+                .putBoolean("tcp", tcp.isChecked())
+                .apply();
+        session =
+                new Session(
+                        this,
+                        PREFIX[platform],
+                        host,
+                        login,
+                        p,
+                        password.getText().toString(),
+                        identity,
+                        (avc.isChecked() ? 1 : 0) | (tcp.isChecked() ? 2 : 0),
+                        35);
+        password.setText("");
+        form.setVisibility(View.GONE);
+        LinearLayout desktop = column();
+        desktop.setBackgroundColor(0xff000000);
+        screen = new Screen(this, session);
+        viewport = new Viewport(this, screen);
+        desktop.addView(viewport, new LinearLayout.LayoutParams(-1, 0, 1));
+        HorizontalScrollView bar = new HorizontalScrollView(this);
+        bar.setBackgroundColor(BG);
+        bar.setHorizontalScrollBarEnabled(false);
+        LinearLayout tools = new LinearLayout(this);
+        tools.setGravity(Gravity.CENTER_VERTICAL);
+        tools.setPadding(dp(6), dp(4), dp(6), dp(4));
+        row(tools, button("断开", false, () -> disconnect("")), 0, 0);
+        row(tools, button("输入", false, this::type), 0, 6);
+        row(tools, button("按键", false, this::keys), 0, 6);
+        row(tools, button("控制", false, this::controls), 0, 6);
+        status = label("正在登录 " + host, 13, MUTED);
+        row(tools, status, 0, 12);
+        bar.addView(tools);
+        add(desktop, bar, 0);
+        root.addView(desktop);
+        session.start();
+    }
+
+    void confirm(String title, String message, String accept, Consumer<Boolean> result) {
+        dialog =
+                new AlertDialog.Builder(this)
+                        .setTitle(title)
+                        .setMessage(message)
+                        .setPositiveButton(accept, (d, i) -> result.accept(true))
+                        .setNegativeButton("取消", (d, i) -> result.accept(false))
+                        .setOnCancelListener(d -> result.accept(false))
+                        .show();
+    }
+
+    void clip(String text) {
+        if (!hasWindowFocus() || text.length() > 150000) {
+            toast("请在前台获取短文本");
+            return;
+        }
+        getSystemService(ClipboardManager.class)
+                .setPrimaryClip(ClipData.newPlainText("DeskLink", text));
+        toast("已复制远端文本");
+    }
+
+    private void toast(String text) {
+        Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
+    }
+
+    private void type() {
+        EditText input = field("可输入中文或粘贴本机文本", "", InputType.TYPE_CLASS_TEXT);
+        input.setSingleLine(false);
+        input.setMaxLines(5);
+        dialog =
+                new AlertDialog.Builder(this)
+                        .setTitle("粘贴到远端")
+                        .setView(input)
+                        .setPositiveButton(
+                                "发送",
+                                (d, i) -> {
+                                    if (input.length() > 0 && session != null)
+                                        session.command("T" + input.getText());
+                                })
+                        .setNegativeButton("取消", null)
+                        .show();
+        input.requestFocus();
+        dialog.getWindow()
+                .setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+    }
+
+    private void keys() {
+        String[] names = {
+            "Enter",
+            "Esc",
+            "Tab",
+            "退格",
+            "删除",
+            "↑",
+            "↓",
+            "←",
+            "→",
+            "Ctrl + C",
+            "Ctrl + V",
+            "Ctrl + A",
+            "Ctrl + Z",
+            "Alt + Tab"
+        };
+        int[] codes = {36, 9, 23, 22, 119, 111, 116, 113, 114, 54, 55, 38, 52, 23};
+        dialog =
+                new AlertDialog.Builder(this)
+                        .setTitle("发送按键")
+                        .setItems(
+                                names,
+                                (d, i) -> {
+                                    int mod = i == 13 ? 64 : i >= 9 ? 37 : 0;
+                                    if (mod > 0) key(mod, true);
+                                    key(codes[i], true);
+                                    key(codes[i], false);
+                                    if (mod > 0) key(mod, false);
+                                })
+                        .show();
+    }
+
+    private void key(int k, boolean down) {
+        session.command("{\"Key\":[" + k + "," + down + "]}");
+    }
+
+    private void controls() {
+        String[] names = {
+            "复制远端剪贴板文本",
+            session.sound ? "关闭声音" : "开启声音",
+            "刷新画面",
+            "远端横屏",
+            "远端竖屏",
+            "H.265",
+            "H.264",
+            "码率上限",
+            "自动 UDP / TCP",
+            "仅 TCP",
+            "还原本地缩放"
+        };
+        String[] commands = {
+            "{\"Copy\":false}",
+            "",
+            "\"Refresh\"",
+            "{\"Rotate\":\"landscape\"}",
+            "{\"Rotate\":\"portrait\"}",
+            "{\"Codec\":\"hevc\"}",
+            "{\"Codec\":\"fast\"}",
+            "",
+            "{\"Auto\":true}",
+            "{\"Auto\":false}"
+        };
+        dialog =
+                new AlertDialog.Builder(this)
+                        .setTitle("桌面控制")
+                        .setItems(
+                                names,
+                                (d, i) -> {
+                                    if (i == 10) {
+                                        viewport.resetZoom();
+                                    } else if (i == 1) {
+                                        session.sound = !session.sound;
+                                        session.command("{\"Audio\":" + session.sound + "}");
+                                    } else if (i == 7) {
+                                        String[] rates = {"12", "20", "35", "50", "75", "100"};
+                                        dialog =
+                                                new AlertDialog.Builder(this)
+                                                        .setTitle("码率上限 · Mbps")
+                                                        .setItems(
+                                                                rates,
+                                                                (a, j) ->
+                                                                        session.command(
+                                                                                "{\"Rate\":"
+                                                                                        + rates[j]
+                                                                                        + "}"))
+                                                        .show();
+                                    } else session.command(commands[i]);
+                                })
+                        .show();
+    }
+
+    void disconnect(String message) {
+        Session old = session;
+        if (old == null) return;
+        session = null;
+        if (dialog != null) dialog.dismiss();
+        old.finishSession();
+        root.removeViewAt(1);
+        viewport = null;
+        screen = null;
+        status = null;
+        form.setVisibility(View.VISIBLE);
+        error.setText(message);
+        error.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
+        if (!message.isEmpty()) form.post(() -> form.fullScroll(View.FOCUS_DOWN));
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent e) {
+        if (screen != null && screen.physicalKey(e)) return true;
+        return super.dispatchKeyEvent(e);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean focus) {
+        super.onWindowFocusChanged(focus);
+        if (!focus && screen != null) screen.reset();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (session == null) super.onBackPressed();
+        else
+            confirm(
+                    "断开连接？",
+                    "远端应用将保持运行。",
+                    "断开",
+                    v -> {
+                        if (v) disconnect("");
+                    });
+    }
+
+    @Override
+    protected void onDestroy() {
+        disconnect("");
+        super.onDestroy();
+    }
+}

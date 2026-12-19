@@ -44,5 +44,11 @@ compile_commands.json
 ._*
 Thumbs.db
 
+# Android signing and local builds
+*.keystore
+*.jks
+*.apk
+*.apk.idsig
+
 # Cargo
 /target/

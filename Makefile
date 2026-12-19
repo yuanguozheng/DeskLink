@@ -1,9 +1,12 @@
 .DEFAULT_GOAL := all
 -include local.mk
 export DESKLINK_DEV_ROOT DESKLINK_BUILD_MAC
-.PHONY: windows all client host server grab session test test-session test-takeover test-quality test-cpu test-x11 check-windows package
+.PHONY: android windows all client host server grab session test test-session test-takeover test-quality test-cpu test-x11 check-windows package
 
 all: client host
+
+android:
+	bash client/android/build.sh
 
 client:
 	bash scripts/build-macos.sh
