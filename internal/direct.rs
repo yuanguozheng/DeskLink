@@ -12,6 +12,11 @@ use std::{
     time::Duration,
 };
 
+#[cfg(not(target_os = "android"))]
+#[path = "access.rs"]
+pub(crate) mod access;
+#[path = "vault.rs"]
+pub(crate) mod vault;
 pub const PORT: u16 = 49215;
 const HELLO: &[u8] = b"DeskLink/3";
 type Key = [u8; 32];
@@ -44,9 +49,31 @@ struct Devices {
     hosts: BTreeMap<String, Key>,
     clients: BTreeSet<Key>,
     #[serde(default)]
+    policies: BTreeMap<String, String>,
+    #[serde(default)]
     last: Option<String>,
 }
 static LOCK: Mutex<()> = Mutex::new(());
+// 多窗口和管理命令跨进程串行读改写，避免旧会话覆盖撤销结果。
+fn transaction(path: &Path) -> Result<(std::sync::MutexGuard<'static, ()>, fs::File)> {
+    let lock = LOCK.lock().unwrap();
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(0);
+    }
+    let file = opts.open(path.with_extension("lock"))?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    Ok((lock, file))
+}
 #[cfg(target_os = "android")]
 pub static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -78,18 +105,27 @@ fn path() -> Result<PathBuf> {
             "~/.desklink 必须是本用户的私有目录，权限应为 700"
         );
     }
-    Ok(dir.join("devices.json"))
+    Ok(dir.join("devices.vault"))
 }
 impl Devices {
     fn load(path: &Path) -> Result<Self> {
         match fs::read(path) {
-            Ok(b) => Ok(serde_json::from_slice(&b)?),
+            Ok(b) => vault::decode(&b),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // 仅当新库尚未创建时迁移同一用户的旧身份，不会将密文解密错误当作新安装。
+                let legacy = path.with_file_name("devices.json");
+                if legacy.is_file() {
+                    let d: Self = serde_json::from_slice(&fs::read(&legacy)?)?;
+                    d.save(path, true)?;
+                    fs::remove_file(legacy)?;
+                    return Ok(d);
+                }
                 let d = Self {
                     secret: random()?,
                     hosts: Default::default(),
                     last: None,
                     clients: Default::default(),
+                    policies: Default::default(),
                 };
                 d.save(path, true)?;
                 Ok(d)
@@ -106,8 +142,9 @@ impl Devices {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
+        let encrypted = vault::encode(self)?;
         let mut f = options.open(&tmp)?;
-        f.write_all(&serde_json::to_vec(self)?)?;
+        f.write_all(&encrypted)?;
         f.sync_all()?;
         drop(f);
         // Android 沙箱拒绝 hard link，应用单进程内由 LOCK 串行创建并原子替换。
@@ -124,8 +161,10 @@ impl Devices {
 #[cfg(not(target_os = "android"))]
 pub fn forget() -> Result<()> {
     let p = path()?;
+    let _lock = transaction(&p)?;
     let mut d = Devices::load(&p)?;
     d.clients.clear();
+    d.policies.clear();
     d.hosts.clear();
     d.last = None;
     d.save(&p, false)
@@ -134,7 +173,7 @@ pub fn forget() -> Result<()> {
 // 只从已认证的主机中预填地址，启动不会自动发起连接。
 #[cfg(not(target_os = "android"))]
 pub fn recent() -> Option<String> {
-    let d: Devices = serde_json::from_slice(&fs::read(path().ok()?).ok()?).ok()?;
+    let d = vault::decode(&fs::read(path().ok()?).ok()?).ok()?;
     recent_address(d)
 }
 #[cfg(not(target_os = "android"))]
@@ -287,7 +326,7 @@ fn handshake(mut tcp: TcpStream, initiator: bool, secret: &Key) -> Result<Sessio
 }
 impl Session {
     fn trust(&self, path: &Path, host: Option<&str>, add: bool) -> Result<bool> {
-        let _lock = LOCK.lock().unwrap();
+        let _lock = transaction(path)?;
         let mut d = Devices::load(path)?;
         ensure!(d.secret == self.local, "设备身份已变化");
         if let Some(addr) = host {
@@ -306,6 +345,9 @@ impl Session {
                 return Ok(true);
             }
             if add {
+                #[cfg(not(target_os = "android"))]
+                d.policies
+                    .insert(access::id(&self.peer), access::initial()?);
                 d.clients.insert(self.peer);
             }
         }
@@ -319,7 +361,7 @@ pub type Input = Box<dyn Read + Send>;
 pub type Sink = Box<dyn Write + Send>;
 pub type Pipe = (Guard, Input, Sink, u8);
 fn identity(path: &Path) -> Result<Key> {
-    let _lock = LOCK.lock().unwrap();
+    let _lock = transaction(path)?;
     Ok(Devices::load(path)?.secret)
 }
 pub fn dial(
@@ -328,15 +370,38 @@ pub fn dial(
     files: bool,
     confirm: impl FnOnce(&str) -> bool,
 ) -> Result<Pipe> {
+    // 系统可能要求首次解锁钥匙串，不能让远端在此期间等待握手。
+    let p = path()?;
+    let key = identity(&p)?;
     let (name, port) = target(host)?;
     let id = format!("[{name}]:{port}");
+    let mut why = "没有可用地址";
     let tcp = (name.as_str(), port)
-        .to_socket_addrs()?
+        .to_socket_addrs()
+        .with_context(|| format!("直连失败 · 无法解析 {host}"))?
         .take(6)
-        .find_map(|a| TcpStream::connect_timeout(&a, Duration::from_secs(4)).ok())
-        .context("直连失败，请检查地址、端口及主机共享状态")?;
-    let p = path()?;
-    let s = handshake(tcp, true, &identity(&p)?)?;
+        .find_map(
+            |a| match TcpStream::connect_timeout(&a, Duration::from_secs(4)) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    why = match e.kind() {
+                        io::ErrorKind::ConnectionRefused => {
+                            "连接被拒绝，请在被控机开启「共享本机」并核对端口"
+                        }
+                        io::ErrorKind::TimedOut => "连接超时，请检查网络、VPN 路由和防火墙",
+                        io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable => {
+                            "网络不可达，请检查地址及 VPN 路由"
+                        }
+                        _ => "无法建立 TCP 连接",
+                    };
+                    None
+                }
+            },
+        )
+        .with_context(|| format!("直连失败 · {host} (TCP {port}) · {why}"))?;
+    let s = handshake(tcp, true, &key).with_context(|| {
+        format!("直连失败 · {host} 握手中断，请核对 DeskLink 版本及主机允许的来源网段")
+    })?;
     client(s, &p, &id, ticket, files, confirm)
 }
 fn client(
@@ -351,6 +416,9 @@ fn client(
     s.w.write_all(&[(!known) as u8, files as u8])?;
     let mut hello = [0; 2];
     s.r.read_exact(&mut hello)?;
+    if files && hello[0] == 0 {
+        anyhow::bail!("主机未授权此设备传输文件");
+    }
     ensure!(matches!(hello[0], 1..=3), "主机未授权，请在主机启用配对");
     let pairing = !known || hello[1] != 0;
     if pairing {
@@ -399,6 +467,7 @@ mod tests {
                 secret: [1; 32],
                 hosts: BTreeMap::new(),
                 clients: BTreeSet::new(),
+                policies: Default::default(),
                 last: Some(id.to_owned()),
             };
             d.hosts.insert(id.to_owned(), [2; 32]);
@@ -408,6 +477,7 @@ mod tests {
             secret: [1; 32],
             hosts: BTreeMap::new(),
             clients: BTreeSet::new(),
+            policies: Default::default(),
             last: Some("[old]:49215".into()),
         };
         assert!(recent_address(d).is_none());

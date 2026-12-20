@@ -209,3 +209,8 @@ unsafe extern "C" fn dl_files(spec: *const u8, n: usize) -> i32 {
     }
     start(slice::from_raw_parts(spec, n)).unwrap_or(-1)
 }
+
+#[no_mangle]
+unsafe extern "C" fn dl_vault(key: *const [u8; 32]) -> i32 {
+    crate::direct::vault::MASTER.set(*key).is_ok() as i32
+}

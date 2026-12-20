@@ -81,3 +81,13 @@ jint API(directChannel)(JNIEnv *env, jclass cls, jbyteArray data, jboolean init)
   (*env)->ReleaseByteArrayElements(env, data, p, JNI_ABORT);
   return fd;
 }
+
+extern int dl_vault(const uint8_t *);
+JNIEXPORT jboolean JNICALL Java_org_desklink_DeviceVault_install(JNIEnv *env, jclass cls, jbyteArray key) {
+  if (!key || (*env)->GetArrayLength(env, key) != 32) return JNI_FALSE;
+  jbyte *p = (*env)->GetByteArrayElements(env, key, NULL);
+  if (!p) return JNI_FALSE;
+  int ok = dl_vault((const uint8_t *)p);
+  (*env)->ReleaseByteArrayElements(env, key, p, JNI_ABORT);
+  return ok ? JNI_TRUE : JNI_FALSE;
+}

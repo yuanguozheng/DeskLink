@@ -56,7 +56,7 @@ fn session() {
         std::env::var("DESKLINK_TEST_SERVER").ok().map(|bin| {
             let server = Server(
                 Command::new(bin)
-                    .args(["--server", addr.split_once(':').unwrap().1])
+                    .args(["--server", addr.rsplit_once(':').unwrap().1])
                     .spawn()
                     .unwrap(),
             );
@@ -211,6 +211,40 @@ fn session() {
         fs::read(home.join("Downloads/DeskLink/upload (1).bin")).unwrap(),
         bytes
     );
+    if let Ok(bin) = std::env::var("DESKLINK_TEST_SERVER") {
+        let db = home.join(".desklink");
+        assert!(fs::read(db.join("devices.vault"))
+            .unwrap()
+            .starts_with(b"DLVAULT1"));
+        assert!(!db.join("devices.json").exists());
+        let admin = |args: &[&str]| {
+            let result = Command::new(&bin).args(args).output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            String::from_utf8(result.stdout).unwrap()
+        };
+        let list = admin(&["--devices"]);
+        let id = list.split_whitespace().next().unwrap();
+        assert_eq!(id.len(), 32);
+        admin(&["--allow", id, "view"]);
+        wait(Box::new(|u| matches!(u, Update::Recovering(true))));
+        wait(Box::new(|u| matches!(u, Update::Recovering(false))));
+        wait(Box::new(|u| matches!(u, Update::VideoActivity(..))));
+        tx.send(Action::Files(None)).unwrap();
+        wait(Box::new(
+            |u| matches!(u,Update::FilesDone(msg) if !msg.contains("已校验")),
+        ));
+        admin(&["--revoke", id]);
+        wait(Box::new(|u| matches!(u, Update::Recovering(true))));
+        assert!(!admin(&["--devices"]).contains(id));
+        assert!(fs::read_to_string(db.join("access.log"))
+            .unwrap()
+            .contains("revoke"));
+        eprintln!("vault migration, live downgrade, file denial, live revoke OK");
+    }
     cmd(Cmd::Quit);
     drop(tx);
     while updates.recv_timeout(Duration::from_secs(1)).is_ok() {}

@@ -1,9 +1,9 @@
-DeskLink 2.5.0 · Apple Silicon · macOS 13 及以上
+DeskLink 2.6.0 · Apple Silicon · macOS 13 及以上
 
 同时连接多台电脑
 
-先连接 Linux，例如 alice@linux-host。按 ⌘N 或点“连接 → 新建连接…”，输入 win://bob@windows-host 连接 Windows。
-每台主机都要安装对应的 DeskLink 服务端并可通过 SSH 登录。也可用 mac://alice@mac-host 连接 Mac。
+在被控机点击“共享本机”。输入 linux-host 连接，按 ⌘N 新建窗口，输入 windows-host 连接 Windows。
+首次连接核对配对码。可在主机启动窗口点“设备授权”调整控制、文件和剪贴板权限。登录钥匙串用于保护设备身份。
 不同窗口独立收流、重连和传输文件，标题标明系统和主机。点击窗口即可切换操作目标。
 ⌘W 或红色关闭按钮只断开当前连接。⌘Q 退出整个应用。连接同一桌面时仍需确认是否接管。
 

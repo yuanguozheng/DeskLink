@@ -141,11 +141,37 @@ fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
     activate(app);
     ui_log!("mac_menu phase=chooser running={}", yes!(app, "isRunning"));
     get!(alert, "addButtonWithTitle:", ns("共享本机"));
+    get!(alert, "addButtonWithTitle:", ns("设备授权"));
     loop {
         match get!(alert, "runModal") {
             1000 => (),
+            1003 => {
+                let result = crate::direct::access::manage_ui(|title, items| {
+                    let panel = Owned(new("NSAlert"));
+                    say!(panel.0, "setMessageText:", ns(title));
+                    let menu = Owned(get!(
+                        alloc("NSPopUpButton"),
+                        "initWithFrame:pullsDown:",
+                        rect(530., 30.),
+                        false
+                    ));
+                    for item in items {
+                        say!(menu.0, "addItemWithTitle:", ns(item));
+                    }
+                    say!(panel.0, "setAccessoryView:", menu.0);
+                    get!(panel.0, "addButtonWithTitle:", ns("确定"));
+                    get!(panel.0, "addButtonWithTitle:", ns("取消"));
+                    (get!(panel.0, "runModal") == 1000).then(|| get!(menu.0, "indexOfSelectedItem"))
+                });
+                if !result.is_empty() {
+                    say!(alert, "setInformativeText:", ns(&result));
+                }
+                continue;
+            }
             1002 => {
                 let result = (|| -> Result<()> {
+                    // 在可见的主进程中请求录屏和辅助功能权限，系统提示不占用子进程监听超时。
+                    platform::init()?;
                     let mut child = crate::session::start_sharing()?;
                     let panel = Owned(new("NSAlert"));
                     say!(panel.0, "setMessageText:", ns("共享本机 · TCP 49215"));

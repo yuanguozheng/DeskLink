@@ -12,7 +12,10 @@ use std::{
 };
 
 fn approve(peer: &str, code: &str) -> bool {
-    let text=format!("设备 {peer} 请求控制当前桌面。\n请在另一端核对配对码 {code}。\n仅在本人发起且两端一致时授权。");
+    let Ok(grant) = access::initial() else {
+        return false;
+    };
+    let text=format!("设备 {peer} 请求连接。权限 {grant}（full 含控制、剪贴板、文件和音频，view 仅观看）。\n请在另一端核对配对码 {code}。\n仅在本人发起且两端一致时授权。");
     #[cfg(target_os = "linux")]
     {
         let r = Command::new("/usr/bin/zenity")
@@ -57,6 +60,13 @@ pub(super) fn authorize(
     let mut flags = [0; 2];
     s.r.read_exact(&mut flags)?;
     let pair = !known || flags[0] != 0;
+    if flags[1] != 0
+        && known
+        && !access::Policy::get(&vault::decode(&fs::read(p)?)?, &s.peer)?.files
+    {
+        s.w.write_all(&[0, 0])?;
+        bail!("此设备未授权文件传输");
+    }
     if pair && (!open || flags[1] != 0) {
         s.w.write_all(&[0, 0])?;
         bail!("未开放配对")
@@ -117,18 +127,30 @@ fn backend(files: bool, ticket: &str, peer: &str) -> Result<Command> {
     Ok(cmd)
 }
 fn handle(tcp: TcpStream, until: Instant) -> Result<()> {
-    let peer = tcp.peer_addr()?.ip().to_string();
+    let peer = tcp.peer_addr()?.ip().to_canonical().to_string();
     let p = path()?;
     let mut s = handshake(tcp, false, &identity(&p)?)?;
     static ASKING: AtomicBool = AtomicBool::new(false);
+    let device = access::id(&s.peer);
     let (files, ticket) = authorize(&mut s, &p, Instant::now() < until, |code| {
         if ASKING.swap(true, Ordering::AcqRel) {
             return false;
         }
-        let yes = approve(&peer, code);
+        let yes = approve(&format!("{peer} · {device}"), code);
         ASKING.store(false, Ordering::Release);
+        if yes {
+            access::audit("confirmed", &device, &peer);
+        }
         yes
-    })?;
+    })
+    .inspect_err(|_| access::audit("denied", &device, &peer))?;
+    let (policy, _watch) = access::watch(&p, s.peer, &s.guard.0)?;
+    ensure!(!files || policy.files, "文件未授权");
+    access::audit(
+        if files { "file-open" } else { "desktop-open" },
+        &device,
+        &peer,
+    );
     #[cfg(target_os = "linux")]
     let (mut proc, mut input, mut output) = {
         let mut proc = backend(files, &ticket, &peer)?
@@ -148,7 +170,11 @@ fn handle(tcp: TcpStream, until: Instant) -> Result<()> {
     };
     // 对端关闭时先关闭后台进程的输入，让原桌面清理逻辑释放按键并恢复屏幕。
     thread::spawn(move || {
-        let _ = io::copy(&mut s.r, &mut input);
+        if files {
+            let _ = io::copy(&mut s.r, &mut input);
+        } else {
+            let _ = policy.forward(&mut s.r, &mut input);
+        }
         #[cfg(any(windows, target_os = "macos"))]
         let _ = input.shutdown(Shutdown::Write);
     });
@@ -162,6 +188,11 @@ fn handle(tcp: TcpStream, until: Instant) -> Result<()> {
             s.w.write_all(&buf[..n])?;
         }
     })();
+    access::audit(
+        if files { "file-close" } else { "desktop-close" },
+        &device,
+        &peer,
+    );
     drop(s.guard);
     drop(output);
     #[cfg(target_os = "linux")]
@@ -170,6 +201,8 @@ fn handle(tcp: TcpStream, until: Instant) -> Result<()> {
     Ok(())
 }
 pub fn serve(port: u16, pair: bool) -> Result<()> {
+    let networks = access::Networks::configured()?;
+    access::initial()?;
     let _ = identity(&path()?)?;
     let listeners = if let Ok(bind) = std::env::var("DESKLINK_BIND") {
         vec![TcpListener::bind((
@@ -205,12 +238,21 @@ pub fn serve(port: u16, pair: bool) -> Result<()> {
     static ACTIVE: AtomicUsize = AtomicUsize::new(0);
     thread::scope(|scope| {
         for listener in listeners {
+            let networks = &networks;
             scope.spawn(move || {
                 for socket in listener.incoming().flatten() {
-                    if ACTIVE.load(Ordering::Relaxed) >= 16 {
+                    if !socket.peer_addr().is_ok_and(|a| networks.allows(a.ip())) {
                         continue;
                     }
-                    ACTIVE.fetch_add(1, Ordering::Relaxed);
+                    if ACTIVE
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                            (n < 16).then_some(n + 1)
+                        })
+                        .is_err()
+                    {
+                        continue;
+                    }
+
                     thread::spawn(move || {
                         if let Err(e) = handle(socket, until) {
                             eprintln!("DeskLink 会话结束 · {e}");

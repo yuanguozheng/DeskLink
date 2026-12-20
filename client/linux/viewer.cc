@@ -1,4 +1,5 @@
 #include <QProcess>
+#include <QInputDialog>
 #include "video.h"
 #include <QActionGroup>
 #include <QBuffer>
@@ -373,6 +374,15 @@ static Window *win;
 static int argc = 1;
 static char title[] = "DeskLink";
 static char *argv[] = {title, nullptr};
+extern "C" void dl_devices();
+extern "C" int dl_choose_device(const char *title, const char *items) {
+  auto entries = QString::fromUtf8(items).split('\n');
+  bool ok = false;
+  auto selected = QInputDialog::getItem(QApplication::activeWindow(), "DeskLink",
+      QString::fromUtf8(title), entries, 0, false, &ok);
+  return ok ? entries.indexOf(selected) : -1;
+}
+
 extern "C" const char *dl_init(const char *value, bool ask, int *options) {
   if (qEnvironmentVariableIsEmpty("QT_XCB_GL_INTEGRATION"))
     qputenv("QT_XCB_GL_INTEGRATION", "xcb_egl");
@@ -439,6 +449,8 @@ extern "C" const char *dl_init(const char *value, bool ask, int *options) {
                      &QDialog::accept);
     QObject::connect(&actions, &QDialogButtonBox::rejected, &dialog,
                      &QDialog::reject);
+    auto devices = actions.addButton("设备授权", QDialogButtonBox::ActionRole);
+    QObject::connect(devices, &QPushButton::clicked, &dialog, [] { dl_devices(); });
     auto share = actions.addButton("共享本机", QDialogButtonBox::ActionRole);
     QObject::connect(share, &QPushButton::clicked, &dialog, [&] {
       QProcess server;
@@ -448,7 +460,7 @@ extern "C" const char *dl_init(const char *value, bool ask, int *options) {
           server.readLine() != "READY\n") {
         server.kill();
         server.waitForFinished(1000);
-        QMessageBox::warning(&dialog, "DeskLink", "启动共享失败，请检查端口和运行环境。");
+        QMessageBox::warning(&dialog, "DeskLink", "启动共享失败，请检查密钥环是否已解锁，以及端口和运行环境。");
         return;
       }
       QMessageBox stop(QMessageBox::Information, "DeskLink",

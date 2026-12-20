@@ -245,6 +245,7 @@ final class Session extends Thread {
         long handle = 0;
         try {
             boolean remembered = false;
+            DeviceVault.init(ui);
             directChannel(ui.getNoBackupFilesDir().getAbsolutePath().getBytes(UTF_8), true);
             handle = open(ep.address().getBytes(UTF_8), flags, rate);
             if (handle == 0) throw new IOException("无法初始化会话");

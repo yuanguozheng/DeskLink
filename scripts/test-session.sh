@@ -2,6 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 077
+if [[ "${1:-}" == --direct6 ]]; then
+    export DESKLINK_TEST_IPV6=1
+    set -- --direct
+fi
 test ! -e /tmp/.X11-unix/X186
 lab=$(mktemp -d /var/tmp/desklink-test.XXXXXXXX)
 trap 'rm -r -- "$lab"' EXIT
@@ -35,7 +39,8 @@ t=${@: -2:1}
 exec ./desklink-media "$HOME/x870-orientation/$t.sock" "$t" 49215
 SH
 chmod 700 "$lab/ssh"
-export DESKLINK_SHARE_TEST=1 DESKLINK_SSH="$lab/ssh" DBUS_SESSION_BUS_ADDRESS="unix:path=$lab/no-bus"
+export DESKLINK_SHARE_TEST=1 DESKLINK_SSH="$lab/ssh"
+if [[ "${1:-}" != --direct ]];then export DBUS_SESSION_BUS_ADDRESS="unix:path=$lab/no-bus";fi
 if [[ "${1:-}" == --viewer ]]; then
     test ! -e /tmp/.X11-unix/X187
     export QT_QPA_PLATFORM=xcb QT_IM_MODULE=compose QT_SCREEN_SCALE_FACTORS=1
@@ -46,6 +51,17 @@ fi
 if [[ "${1:-}" == --direct ]]; then
     # 使用临时设备身份和回环地址，只替换隔离桌面的 systemd 启动步骤。
     unset DESKLINK_SSH
+    # 隔离真实用户的密钥环、会话总线及设备授权。
+    unset SSH_AUTH_SOCK GNOME_KEYRING_CONTROL
+    if [[ -z "${DESKLINK_TEST_KEYRING:-}" ]];then
+        export DESKLINK_TEST_KEYRING=1
+        /usr/bin/dbus-run-session -- bash "$0" --direct
+        exit
+    fi
+    export XDG_RUNTIME_DIR="$lab/run" XDG_DATA_HOME="$lab/data" XDG_CONFIG_HOME="$lab/config"
+    mkdir -m700 "$XDG_RUNTIME_DIR" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
+    printf 'temporary' | HOME="$lab" /usr/bin/gnome-keyring-daemon --unlock --components=secrets >/dev/null
+    HOME="$lab" /usr/bin/gnome-keyring-daemon --start --components=secrets >/dev/null
     cp dist/linux-client/DeskLink/desklink "$lab/desklink"
     mkdir "$lab/runtime"
     cp -r dist/linux-client/DeskLink/runtime/lib "$lab/runtime/"
@@ -54,19 +70,21 @@ if [[ "${1:-}" == --direct ]]; then
     ln -s ../desklink "$lab/runtime/desklink-media"
     sed -i '/^if action=="open":/a\    os.execv(str(BASE/"desklink-media"),[str(BASE/"desklink-media"),str(socket),ticket,value])' "$lab/runtime/desklink-video-session"
     export DESKLINK_BIND=127.0.0.1
+    if [[ "${DESKLINK_TEST_IPV6:-}" == 1 ]];then export DESKLINK_BIND=::1;fi
     export DESKLINK_TEST_ADDR=$(/usr/bin/python3 - "$lab" <<'PY'
-import json, socket, sys
+import json, os, socket, sys
 from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 k=X25519PrivateKey.generate()
 pub=list(k.public_key().public_bytes_raw())
-s=socket.socket()
-s.bind(('127.0.0.1',0))
+ip=os.environ['DESKLINK_BIND']
+s=socket.socket(socket.AF_INET6 if ':' in ip else socket.AF_INET)
+s.bind((ip,0))
 port=s.getsockname()[1]
 d=Path(sys.argv[1])/'.desklink'
 d.mkdir()
-(d/'devices.json').write_text(json.dumps({'secret':list(k.private_bytes_raw()),'clients':[pub],'hosts':{f'[127.0.0.1]:{port}':pub}}))
-print(f'127.0.0.1:{port}')
+(d/'devices.json').write_text(json.dumps({'secret':list(k.private_bytes_raw()),'clients':[pub],'hosts':{f'[{ip}]:{port}':pub}}))
+print(f'[{ip}]:{port}' if ':' in ip else f'{ip}:{port}')
 PY
 )
     test -n "$DESKLINK_TEST_ADDR"

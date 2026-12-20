@@ -21,6 +21,7 @@ use std::{
 };
 
 extern "C" {
+    fn dl_choose_device(title: *const c_char, items: *const c_char) -> i32;
     fn dl_init(hosts: *const c_char, ask: bool, options: *mut i32) -> *const c_char;
     fn dl_error(msg: *const c_char);
     fn dl_open(mode: *const c_char, sync: bool);
@@ -351,4 +352,16 @@ pub fn run(mut o: Options) -> Result<()> {
         }
     }
     result
+}
+
+#[no_mangle]
+extern "C" fn dl_devices() {
+    let result = crate::direct::access::manage_ui(|title, items| unsafe {
+        dl_choose_device(string(title).as_ptr(), string(&items.join("\n")).as_ptr())
+            .try_into()
+            .ok()
+    });
+    if !result.is_empty() {
+        unsafe { dl_error(string(&result).as_ptr()) }
+    }
 }

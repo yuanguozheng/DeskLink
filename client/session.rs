@@ -1014,7 +1014,25 @@ fn probe(o: Options) -> Result<()> {
     #[cfg(target_os = "macos")]
     let mut decoder = crate::mac::Decoder::default();
     for i in 0..count {
-        let f = client.frames.recv_timeout(Duration::from_secs(16))?;
+        let f = match client.frames.recv_timeout(Duration::from_secs(16)) {
+            Ok(f) => f,
+            Err(e) => {
+                // 帧通道可能先于 Closed 被释放。保留连接失败原因，避免只显示通道关闭。
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while let Ok(u) = client
+                    .updates
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                {
+                    if let Update::Closed(reason) = u {
+                        if !reason.is_empty() {
+                            bail!("{reason}")
+                        }
+                        break;
+                    }
+                }
+                return Err(e.into());
+            }
+        };
         let (data, rows) = parser.parse(&f)?;
         ensure!(!data.is_empty(), "no picture");
         shifts += rows.is_some() as usize;
@@ -1058,13 +1076,19 @@ pub(crate) fn start_sharing() -> Result<Child> {
     let mut pipe = child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut buf = [0; 6];
-        let _ = tx.send(pipe.read_exact(&mut buf).is_ok() && &buf == b"READY\n");
+        use std::io::BufRead;
+        let mut line = String::new();
+        let _ = std::io::BufReader::new(&mut pipe).read_line(&mut line);
+        let _ = tx.send(line);
     });
-    if rx.recv_timeout(Duration::from_secs(6)) != Ok(true) {
+    let ready = rx.recv_timeout(Duration::from_secs(8)).unwrap_or_default();
+    if ready != "READY\n" {
         let _ = child.kill();
         let _ = child.wait();
-        bail!("启动共享失败，请检查端口 49215、已有共享和包内 FFmpeg");
+        if let Some(reason) = ready.strip_prefix("ERROR ") {
+            bail!("{}", reason.trim())
+        }
+        bail!("启动共享失败，请检查系统密钥库、端口 49215、已有共享和包内 FFmpeg");
     }
     Ok(child)
 }
@@ -1085,6 +1109,9 @@ pub fn entry() -> i32 {
                 return direct::serve(port, pair);
                 #[cfg(any(windows, target_os = "macos"))]
                 return crate::portable::serve(port, pair);
+            }
+            Some(cmd @ ("--devices" | "--allow" | "--revoke")) => {
+                return direct::access::manage(cmd, &std::env::args().skip(2).collect::<Vec<_>>())
             }
             Some("--forget-devices") => return direct::forget(),
             _ => (),
@@ -1119,6 +1146,9 @@ pub fn entry() -> i32 {
         bail!("当前构建仅含收流探测，请执行 make linux-client 构建 Linux 图形客户端")
     })();
     if let Err(e) = result {
+        if std::env::args().nth(1).as_deref() == Some("--pair-ui") {
+            let _ = writeln!(std::io::stdout(), "ERROR {e}");
+        }
         eprintln!("DeskLink: {e:#}");
         1
     } else {

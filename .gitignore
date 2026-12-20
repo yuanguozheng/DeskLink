@@ -56,3 +56,6 @@ Thumbs.db
 # Device identities and local authorization records
 .desklink/
 devices.json
+devices.vault
+devices.lock
+device.wrap
