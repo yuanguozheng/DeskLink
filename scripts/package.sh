@@ -20,6 +20,9 @@ git ls-files -z | tar -cf - --null -T - | tar -xf - -C "$stage/src"
     install -m 644 LICENSE NOTICE ThirdPartyNotices.txt DeskLink/
 )
 install -Dm755 dist/DeskLink/DeskLink.app/Contents/MacOS/DeskLink "$stage/src/DeskLink/DeskLink.app/Contents/MacOS/DeskLink"
+install -Dm755 dist/DeskLink/DeskLink.app/Contents/MacOS/ffmpeg "$stage/src/DeskLink/DeskLink.app/Contents/MacOS/ffmpeg"
+install -Dm644 dist/DeskLink/DeskLink.app/Contents/_CodeSignature/CodeResources "$stage/src/DeskLink/DeskLink.app/Contents/_CodeSignature/CodeResources"
+install -m644 dist/DeskLink/FFmpeg.txt "$stage/src/DeskLink/"
 (
     cd "$stage/src"
     zip -qr ../DeskLink.zip DeskLink

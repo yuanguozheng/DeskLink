@@ -44,7 +44,8 @@ if [[ "${1:-}" == --direct ]]; then
     unset DESKLINK_SSH
     cp dist/linux-client/DeskLink/desklink "$lab/desklink"
     mkdir "$lab/runtime"
-    cp "$lab"/desklink-{grab,live,video-session,share} "$lab/runtime/"
+    cp -r dist/linux-client/DeskLink/runtime/lib "$lab/runtime/"
+    cp dist/linux-client/DeskLink/runtime/desklink-grab "$lab"/desklink-{live,video-session,share} "$lab/runtime/"
     cp "$lab/share-qt" "$lab/runtime/"
     ln -s ../desklink "$lab/runtime/desklink-media"
     sed -i '/^if action=="open":/a\    os.execv(str(BASE/"desklink-media"),[str(BASE/"desklink-media"),str(socket),ticket,value])' "$lab/runtime/desklink-video-session"
@@ -68,4 +69,4 @@ PY
     export DESKLINK_TEST_SERVER="$lab/desklink"
 fi
 testbin=$(cargo test --locked --test isolated --no-run --message-format=json | python3 -c 'import json,sys;print([x["executable"] for x in map(json.loads,sys.stdin) if x.get("executable") and x["target"]["name"]=="isolated"][0])')
-HOME="$lab" LIBGL_ALWAYS_SOFTWARE=1 timeout 40 xvfb-run -n 186 -s '-screen 0 1280x720x24 -extension GLX -extension DRI2 -extension DRI3 -nolisten tcp -noreset' "$testbin" --ignored
+HOME="$lab" LIBGL_ALWAYS_SOFTWARE=1 timeout 40 xvfb-run -n 186 -s '-screen 0 1280x720x24 -extension GLX -extension DRI2 -extension DRI3 -nolisten tcp -noreset' "$testbin" --ignored --show-output

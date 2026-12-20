@@ -11,6 +11,8 @@ DeskLink 远程操作已登录的桌面，保留当前打开的窗口。Linux、
 
 运行桌面程序，输入 IP 或主机名连接。Linux 和 Mac 选择「共享本机」，Windows 输入 `/share`。首次在两端核对配对码。终端入口为 `desklink --pair` 和 `desklink --server`。默认 TCP 49215。
 
+Windows 和 Mac 随包提供 FFmpeg，Linux 内置精简编解码库、Qt 6 及相关插件。驱动和系统权限仍需由本机提供。
+
 构建统一桌面包可分别运行 `make linux-client`、`make windows`、`make client`。Android 使用 `make android`。下方分离部署命令保留给旧版 SSH 使用。
 
 ## 从源码安装

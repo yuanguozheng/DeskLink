@@ -1,6 +1,6 @@
 # Windows 与 macOS 双端使用说明
 
-新版直接运行 DeskLink.exe 或 DeskLink.app 即可。输入主机名或 IP 直连。Windows 输入 `/share` 开启共享，Mac 点击「共享本机」。直连免 SSH，无需移动到用户目录。两端仍需 FFmpeg，参见下方依赖说明和[直连指南](direct.md)。
+新版直接运行 DeskLink.exe 或 DeskLink.app 即可。输入主机名或 IP 直连。Windows 输入 `/share` 开启共享，Mac 点击「共享本机」。直连免 SSH，无需移动到用户目录。两端随包提供 FFmpeg，参见[直连指南](direct.md)。
 
 ## 旧版 SSH 模式
 
@@ -9,8 +9,8 @@ DeskLink 2.5 的 Windows x64 和 Apple Silicon 包都可以当主机或客户端
 ## 启动主机
 
 1. 主机需要系统 SSH 服务。Windows 使用 OpenSSH Server，Mac 使用系统设置中的「远程登录」。只允许受信任账号访问。先从客户端终端验证 `ssh alice@desktop.local` 并核对主机指纹。建议使用 SSH 密钥。安装包不会更改 SSH、防火墙或开机启动项。
-2. Windows 主机和客户端都需要 FFmpeg。已有可用的 `ffmpeg.exe` 时将它放在 DeskLink.exe 旁，或者放入 PATH。也可以运行包内 `Install-FFmpeg.cmd`。这个脚本从 PyPI 下载固定版本的 imageio-ffmpeg Windows x64 包，核对 SHA-256 后只解出 FFmpeg，无需 Python。脚本不会覆盖已有的 ffmpeg.exe。主机需要 gdigrab 和 libx264，客户端需要 H.264 和 HEVC 解码器。
-3. Mac 主机需要带 AVFoundation 和 VideoToolbox 的 FFmpeg，可运行 `brew install ffmpeg` 安装。Mac 客户端不需要 FFmpeg。可用 DESKLINK_FFMPEG 指定绝对路径。
+2. Windows 保留与主程序同目录的 ffmpeg.exe。默认通过随包提供的二进制使用 gdigrab 和 libx264 以及驱动支持的硬件编解码器。无需运行安装脚本。
+3. Mac 主机使用应用内的 FFmpeg 进行 AVFoundation 采集与 VideoToolbox 编码。客户端使用系统 VideoToolbox。可用 DESKLINK_FFMPEG 指定可信的绝对路径。
 4. 在本机图形桌面使用 `DeskLink.exe --server` 或 `./DeskLink.app/Contents/MacOS/DeskLink --server`。Mac 按系统提示允许屏幕录制和辅助功能，按要求重新启动主机程序。保留终端窗口，关闭即停止共享。只在需要共享时启动。不可操作 Windows 的 UAC 安全桌面、登录界面或高权限程序。
 
 ## 连接

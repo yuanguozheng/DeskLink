@@ -52,18 +52,21 @@ fn session() {
         }
     }
     let addr = std::env::var("DESKLINK_TEST_ADDR").unwrap_or_else(|_| "127.0.0.1".into());
-    let _server = std::env::var("DESKLINK_TEST_SERVER").ok().map(|bin| {
-        let server = Server(
-            Command::new(bin)
-                .args(["--server", addr.split_once(':').unwrap().1])
-                .spawn()
-                .unwrap(),
-        );
-        std::thread::sleep(Duration::from_millis(300));
-        server
-    });
+    let launch = || {
+        std::env::var("DESKLINK_TEST_SERVER").ok().map(|bin| {
+            let server = Server(
+                Command::new(bin)
+                    .args(["--server", addr.split_once(':').unwrap().1])
+                    .spawn()
+                    .unwrap(),
+            );
+            std::thread::sleep(Duration::from_millis(300));
+            server
+        })
+    };
+    let mut server = launch();
     let c = Client::open(Options {
-        addr,
+        addr: addr.clone(),
         mode: "keep".into(),
         codec: "hevc".into(),
         limit: 75,
@@ -93,6 +96,18 @@ fn session() {
     };
     let cmd = |c| tx.send(Action::Cmd(c)).unwrap();
     wait(Box::new(|u| matches!(u, Update::Mode(_, _, true))));
+    if server.is_some() {
+        // 首帧交付后强制中断隔离主机。重新建立连接后必须收到新视频才继续输入测试。
+        wait(Box::new(|u| matches!(u, Update::VideoActivity(..))));
+        let start = Instant::now();
+        drop(server.take());
+        wait(Box::new(|u| matches!(u, Update::Recovering(true))));
+        server = launch();
+        assert!(server.is_some());
+        wait(Box::new(|u| matches!(u, Update::Recovering(false))));
+        wait(Box::new(|u| matches!(u, Update::VideoActivity(..))));
+        eprintln!("direct recovery video_ms={}", start.elapsed().as_millis());
+    }
     cmd(Cmd::Auto(false));
     wait(Box::new(|u| matches!(u, Update::Mode(_, _, false))));
     cmd(Cmd::Auto(true));

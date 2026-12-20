@@ -17,12 +17,13 @@ install -d -m 700 "$base"
 mkdir -p "$HOME/.local/bin" "$applications"
 if [[ "$PWD" != "$base" ]]; then
     install -m 755 desklink "$base/desklink.new"
-    mv -f "$base/desklink.new" "$base/desklink"
-    install -m 644 LICENSE NOTICE ThirdPartyNotices.txt linux.md "$base/"
+    install -m 644 qt.conf LICENSE NOTICE ThirdPartyNotices.txt linux.md "$base/"
     install -d -m 700 "$base/runtime"
     install -m 755 runtime/desklink-{grab,share,live,video-session} "$base/runtime/"
+    cp -a --remove-destination runtime/{lib,plugins,licenses} "$base/runtime/"
     ln -sfn ../desklink "$base/runtime/desklink-media"
     install -m 644 direct.md libyuv-LICENSE x265-COPYING "$base/"
+    mv -f "$base/desklink.new" "$base/desklink"
 fi
 ln -sfn "$base/desklink" "$bin"
 cat > "$applications/desklink.desktop" <<DESKTOP

@@ -13,8 +13,8 @@ mkdir -p .cache/src
 tar --no-same-owner --strip-components=1 -xf x265_4.1.orig.tar.xz -C .cache/src
 patch -d .cache/src/source -p1 <desktop.patch
 cmake -S .cache/src/source -B .cache/build -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_CXX_FLAGS="-O3 -march=native" \
-    -DCMAKE_C_FLAGS="-O3 -march=native" -DENABLE_LIBNUMA=OFF -DENABLE_CLI=OFF \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_CXX_FLAGS="-O3 -march=x86-64 -mtune=generic" \
+    -DCMAKE_C_FLAGS="-O3 -march=x86-64 -mtune=generic" -DENABLE_LIBNUMA=OFF -DENABLE_CLI=OFF \
     -DENABLE_SHARED=OFF -DENABLE_PIC=ON -DENABLE_ASSEMBLY=ON \
     -DENABLE_HDR10_PLUS=OFF -DEXPORT_C_API=ON
 cmake --build .cache/build --clean-first --target x265-static -j "${DESKLINK_BUILD_JOBS:-8}"

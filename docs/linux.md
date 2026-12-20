@@ -29,7 +29,7 @@ DESKLINK_CLIPBOARD=0 ./desklink --host alice@workstation.local tcp fast keep
 
 ## 运行环境与加速
 
-本次预编译包适用于 x86-64 Linux，构建环境为 Ubuntu 26.04、Qt 6.10、FFmpeg 8。需要桌面 OpenGL 3.3、Qt 6 Widgets/OpenGLWidgets、libavcodec.so.62、libavutil.so.60、EGL、SSH 客户端及显卡驱动。可用 `ldd ./desklink` 检查缺少的库。其他发行版建议用源码构建。已测试 X11，原生 Wayland 仍需实机验证。
+本次预编译包适用于 x86-64 Linux，构建环境为 Ubuntu 26.04、Qt 6.10、FFmpeg 8。包内提供 Qt 6、平台插件、ICU、libavcodec.so.62、libavutil.so.60 和 libx264。需要兼容的系统运行库、桌面 OpenGL 3.3、EGL 和显卡驱动。只有旧模式需要 SSH 客户端。可用 `ldd ./desklink` 检查缺少的库。其他发行版建议用源码构建。已测试 X11，原生 Wayland 仍需实机验证。
 
 1. FFmpeg 通过 VA-API 解码 H.264/H.265。支持 EGL DMA-BUF 的驱动可直接采样 NV12 表面。OpenGL 着色器同时完成滚动行还原、五列复原、颜色转换和等比例缩放。
 2. 无法直接导入时在保留硬解的情况下上传 NV12，硬解不可用时改为软件解码。窗口只保留最新待显示的帧。标题栏 fps 统计客户端绘制提交，不能代表显示器扫描或输入延迟。
@@ -38,7 +38,7 @@ DESKLINK_CLIPBOARD=0 ./desklink --host alice@workstation.local tcp fast keep
 
 ## 源码构建与验证
 
-使用 Rust 1.86+、C++17、pkg-config、Qt6OpenGLWidgets、libavcodec、libavutil、gl、egl 和 libdrm 的开发包。在本项目源码根目录运行。
+生成 Linux 发行包还需要 NASM、x264、VA-API 和 Vulkan 开发文件、Qt 6 XCB / Wayland 插件与 dpkg-query。首次构建会下载校验过的 FFmpeg 8.0.1 源码，可预放到 dist/media-cache/ffmpeg-8.0.1.tar.xz。使用 Rust 1.86+、C++17、pkg-config、Qt6OpenGLWidgets、libavcodec、libavutil、gl、egl 和 libdrm 的开发包。在本项目源码根目录运行。
 
 ```sh
 make linux-client

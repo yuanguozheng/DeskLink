@@ -26,3 +26,4 @@ fi
 install -m 644 "client/macos/$app/Info.plist" "$out/$app/"
 
 install -m 644 LICENSE NOTICE ThirdPartyNotices.txt docs/direct.md "$out/"
+bash scripts/mac-bundle.sh

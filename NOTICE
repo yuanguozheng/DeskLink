@@ -17,9 +17,12 @@ host/capture/libyuv-LICENSE in the source tree, and in x265-COPYING and
 libyuv-LICENSE in the Linux build directory. The x265 source archive,
 changes and build instructions are in host/x265/ in the source tree.
 
-The Linux graphical viewer dynamically links to system libraries including
-Qt 6, FFmpeg (libavcodec and libavutil), EGL and OpenGL. These libraries
-and the GPU drivers are provided separately by the operating system.
+The Linux desktop bundle includes dynamically linked Qt 6, ICU, libx264
+and FFmpeg (libavcodec and libavutil). See runtime/licenses for versions
+and copyright notices. The system provides EGL, OpenGL and GPU drivers.
+The Windows and macOS bundles include a separate FFmpeg executable.
+See FFmpeg.txt for the upstream build and archive digest. Additional
+third-party terms apply to those executables independently of DeskLink.
 
 The Android client includes JSch (mwiede fork, BSD-style license) and
 Bouncy Castle Java (MIT license). The APK includes JSch.txt and

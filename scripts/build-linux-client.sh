@@ -1,7 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build" cargo build --release --locked --features linux-gui --bin desklink
+bash scripts/linux-codecs.sh
+RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build -C link-arg=-Wl,--disable-new-dtags,-rpath,\$ORIGIN/runtime/lib" cargo build --release --locked --features linux-gui --bin desklink
 dest=dist/linux-client/DeskLink
 mkdir -p "$dest/runtime"
 install -m 755 "${CARGO_TARGET_DIR:-target}/release/desklink" "$dest/"
@@ -11,6 +12,7 @@ install -m 755 dist/linux/desklink-grab host/session/desklink-{share,live,video-
 ln -sfn ../desklink "$dest/runtime/desklink-media"
 install -m 644 host/capture/libyuv-LICENSE "$dest/"
 install -m 644 host/x265/COPYING "$dest/x265-COPYING"
+python3 scripts/bundle-linux.py "$dest"
 tar -C dist/linux-client --owner=0 --group=0 -czf "dist/DeskLink-Linux-$(uname -m).tar.gz" \
-  DeskLink/{desklink,install-client.sh,linux.md,direct.md,LICENSE,NOTICE,ThirdPartyNotices.txt,libyuv-LICENSE,x265-COPYING} \
-  DeskLink/runtime/desklink-{grab,media,share,live,video-session}
+  DeskLink/{desklink,qt.conf,install-client.sh,linux.md,direct.md,LICENSE,NOTICE,ThirdPartyNotices.txt,libyuv-LICENSE,x265-COPYING} \
+  DeskLink/runtime/{lib,plugins,licenses} DeskLink/runtime/desklink-{grab,media,share,live,video-session}
