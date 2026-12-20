@@ -58,9 +58,9 @@ pub fn size() -> (u16, u16) {
 pub fn encoders(hevc: bool) -> Vec<&'static str> {
     let mut v = vec![];
     if hevc {
-        v.push("hevc_videotoolbox");
+        v.push("hevc_sck");
     }
-    v.extend(["h264_videotoolbox", "libx264"]);
+    v.extend(["h264_sck", "h264_videotoolbox", "libx264"]);
     v
 }
 thread_local! {

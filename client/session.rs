@@ -1097,6 +1097,8 @@ pub fn entry() -> i32 {
     let result = (|| -> Result<()> {
         #[cfg(not(target_os = "android"))]
         match std::env::args().nth(1).as_deref() {
+            #[cfg(target_os = "macos")]
+            Some("--capture-vt") => return crate::portable::video::capture_entry(),
             Some("--server" | "--pair" | "--pair-ui") => {
                 let pair = std::env::args().nth(1).unwrap() != "--server";
                 let port = std::env::args()

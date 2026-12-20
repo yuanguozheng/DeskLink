@@ -37,6 +37,12 @@ Linux 需要 X11、systemd 用户会话、Python 3、zenity 及原有采集和�
 
 ## 运行库与诊断
 
-- Windows 和 macOS 先使用包内工具。仅在排障时用 DESKLINK_FFMPEG 指定可信的完整路径。显卡驱动和硬件编解码接口由系统提供。Mac 应用使用本地签名，未做 Apple 公证。
+- Windows 使用包内工具。Mac 2.6.1 首选 ScreenCaptureKit 和 VideoToolbox，使用 FFmpeg 作为后备。仅在排障时用 DESKLINK_FFMPEG 指定可信的完整路径。显卡驱动和硬件编解码接口由系统提供。Mac 应用使用本地签名，未做 Apple 公证。
 - Linux 包内附专用 FFmpeg 共享库、libx264、Qt 6、平台插件和 ICU。解压后运行 ./desklink，不要单独复制可执行文件。主机侧剪贴板和文件选择器依赖系统 Python 3 与 PyQt6，音频使用 pactl 和 parec。请保留系统的图形驱动和窗口系统。建议解压到新目录，停止旧版共享后再更新。
 - 查看 FFmpeg.txt 或 runtime/licenses/components.txt 核对第三方组件来源。构建脚本及 DeskLink 源码不包含所有第三方二进制的完整对应源码。再次分发二进制包前，请备齐对应版本源码、许可和构建材料。
+
+## Mac 主机 2.6.1
+
+更新主机即可使用原生采集，原有 2.6.0 客户端可以继续连接。签名更新后系统可能要求重新允许录屏、辅助功能和登录钥匙串访问。已配对的设备使用 `--server` 即可。升级前先停止旧共享。
+
+主机每五秒记录一行 `capture_stats`。同一连接内，原生路径的码率更新、丢包与关键帧请求应保持相同的 `generation`。手动更改编码格式、采集退出或连续五秒没有有效输出时才切换编码会话。后备 FFmpeg 路径依赖定期关键帧恢复，不根据网络波动反复重启。静止桌面仅发送低频心跳，帧数不代表动态画面帧率。

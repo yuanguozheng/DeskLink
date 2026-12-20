@@ -56,6 +56,23 @@ impl Drop for Process {
 
 pub fn start(size: (u16, u16), encoder: &str, rate: u8) -> Result<Process> {
     let (w, h) = size;
+    #[cfg(target_os = "macos")]
+    if encoder.ends_with("_sck") {
+        let child = Command::new(std::env::current_exe()?)
+            .arg("--capture-vt")
+            .arg(w.to_string())
+            .arg(h.to_string())
+            .arg(if encoder.starts_with("hevc") {
+                "1"
+            } else {
+                "0"
+            })
+            .arg(rate.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        return Ok(Process(child));
+    }
     let mut c = ffmpeg();
     #[cfg(windows)]
     c.args([
@@ -142,7 +159,11 @@ pub fn start(size: (u16, u16), encoder: &str, rate: u8) -> Result<Process> {
             "-bf",
             "0",
             "-g",
-            "60",
+            if cfg!(target_os = "macos") {
+                "30"
+            } else {
+                "60"
+            },
             "-b:v",
             &bitrate,
             "-maxrate",
@@ -285,4 +306,70 @@ fn split_start_codes() {
             stream
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn capture_entry() -> Result<()> {
+    extern "C" {
+        fn dl_capture_main(w: i32, h: i32, hevc: i32, rate: i32) -> i32;
+    }
+    let v = std::env::args()
+        .skip(2)
+        .map(|arg| arg.parse::<i32>())
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let [w, h, codec, rate] = v[..] else {
+        anyhow::bail!("无效采集参数")
+    };
+    ensure!(
+        (2..=3840).contains(&w) && (2..=3840).contains(&h) && (8..=160).contains(&rate),
+        "无效采集尺寸或码率"
+    );
+    ensure!(
+        unsafe { dl_capture_main(w, h, codec, rate) } == 0,
+        "系统采集异常"
+    );
+    Ok(())
+}
+
+pub(super) fn receive(
+    mut r: impl Read,
+    hevc: bool,
+    size: (u16, u16),
+    native: bool,
+    mut send: impl FnMut(Frame) -> bool,
+) -> Result<()> {
+    if !native {
+        return frames(r, hevc, size, send);
+    }
+    loop {
+        let mut header = [0; 4];
+        r.read_exact(&mut header)?;
+        let word = u32::from_be_bytes(header);
+        let len = (word & 0x7fff_ffff) as usize;
+        ensure!((5..=MAX_FRAME).contains(&len), "无效采集帧长度");
+        let mut data = vec![0; len];
+        r.read_exact(&mut data)?;
+        if !send(unit(data, size.0, size.1, word >> 31 != 0, hevc)) {
+            return Ok(());
+        }
+    }
+}
+
+#[test]
+fn native_packets_delivered_without_waiting_for_next_frame() {
+    let mut data = Vec::new();
+    for key in [true, false, true] {
+        let len = if key { 0x80000006u32 } else { 6 };
+        data.extend(len.to_be_bytes());
+        data.extend([0, 0, 0, 1, 0x26, 1]);
+    }
+    let mut keys = Vec::new();
+    receive(&data[..], true, (3840, 2160), true, |f| {
+        assert_eq!(f.data.len(), 6);
+        keys.push(f.m.key);
+        keys.len() < 3
+    })
+    .unwrap();
+    assert_eq!(keys, [true, false, true]);
+    assert!(receive(&[0xff; 4][..], true, (3840, 2160), true, |_| true).is_err());
 }

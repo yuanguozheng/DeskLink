@@ -10,15 +10,16 @@ RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build" \
     cargo build --release --locked --lib --features apple-static --target aarch64-apple-darwin
 lib="${CARGO_TARGET_DIR:-target}/aarch64-apple-darwin/release/libdesklink.a"
 if [[ "$(uname -s)" == Darwin ]]; then
-    bash scripts/link-macos.sh "$lib" "$bin"
+    bash scripts/link-macos.sh "$lib" "$bin" host/portable/capture.m
 else
     : "${DESKLINK_BUILD_MAC:?Specify the macOS SSH build host with DESKLINK_BUILD_MAC}"
     remote=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=6 -- "$DESKLINK_BUILD_MAC")
     stage=$("${remote[@]}" 'mktemp -d /tmp/desklink-build.XXXXXXXX')
     [[ "$stage" =~ ^/tmp/desklink-build\.[a-zA-Z0-9]{8}$ ]]
-    trap '"${remote[@]}" "cd $stage && rm -f lib.a DeskLink && cd /tmp && rmdir $stage" || true' EXIT
+    trap '"${remote[@]}" "cd $stage && rm -f lib.a DeskLink capture.m && cd /tmp && rmdir $stage" || true' EXIT
     "${remote[@]}" "cd $stage && cat >lib.a" <"$lib"
-    "${remote[@]}" "cd $stage && bash -s -- lib.a DeskLink" <scripts/link-macos.sh
+    "${remote[@]}" "cd $stage && cat >capture.m" <host/portable/capture.m
+    "${remote[@]}" "cd $stage && bash -s -- lib.a DeskLink capture.m" <scripts/link-macos.sh
     "${remote[@]}" "cat $stage/DeskLink" >"$bin.next"
     chmod 755 "$bin.next"
     mv "$bin.next" "$bin"

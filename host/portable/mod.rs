@@ -333,11 +333,14 @@ fn capture(
     id: u64,
 ) -> Result<video::Process> {
     let hevc = name.starts_with("hevc");
+    let native = name.ends_with("_sck");
     let mut p = video::start(size, name, rate)?;
     let r = p.0.stdout.take().unwrap();
     let t = tx.clone();
     thread::spawn(move || {
-        if let Err(e) = video::frames(r, hevc, size, |f| t.send(Event::Frame(id, f)).is_ok()) {
+        if let Err(e) = video::receive(r, hevc, size, native, |f| {
+            t.send(Event::Frame(id, f)).is_ok()
+        }) {
             eprintln!("encoder {e}");
         }
         let _ = t.send(Event::End(id));
@@ -416,6 +419,12 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
     let mut encoder = None;
     let mut encoded_rate = link.budget;
     let mut last_frame = Instant::now();
+    let mut last_key_request = None::<Instant>;
+    let mut pending_key = false;
+    let mut last_adjust = Instant::now();
+    let mut want_hevc = codec == "hevc";
+    let mut telemetry = Instant::now();
+    let (mut frames, mut keys, mut refreshes, mut losses, mut adjustments) = (0u64, 0, 0, 0, 0);
     loop {
         ensure!(
             !owner.stop.load(std::sync::atomic::Ordering::Acquire),
@@ -427,7 +436,12 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
                 .context("采集失败，请检查录屏授权、FFmpeg 和编码器")?;
             generation += 1;
             encoded_rate = link.budget;
-            eprintln!("capture {}x{} {name} {encoded_rate}M", size.0, size.1);
+            eprintln!(
+                "capture {}x{} {name} {encoded_rate}M generation={generation}",
+                size.0, size.1
+            );
+            pending_key = false;
+            last_key_request = None;
             encoder = Some(capture(&tx, size, name, encoded_rate, generation)?);
             last_restart = Instant::now();
             last_frame = last_restart;
@@ -446,11 +460,17 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
                 Cmd::Release => input = Input::default(),
                 Cmd::Rate(n) => {
                     link.manual(n);
-                    encoder = None;
+                    if !cfg!(target_os = "macos") && link.budget != encoded_rate {
+                        encoder = None;
+                    }
                 }
                 Cmd::Codec(c) => {
-                    choices = platform::encoders(c == "hevc");
-                    encoder = None;
+                    let next = c == "hevc";
+                    if next != want_hevc {
+                        want_hevc = next;
+                        choices = platform::encoders(next);
+                        encoder = None;
+                    }
                 }
                 Cmd::Auto(v) => {
                     link.auto = v;
@@ -463,10 +483,12 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
                 Cmd::Missing(i, v) => link.repair(out, i, v)?,
                 Cmd::Loss => {
                     link.fallback();
-                    encoder = None;
+                    losses += 1;
+                    pending_key = true;
                 }
-                Cmd::Refresh if last_restart.elapsed() > Duration::from_millis(400) => {
-                    encoder = None
+                Cmd::Refresh => {
+                    refreshes += 1;
+                    pending_key = true;
                 }
                 Cmd::Sync(v) => {
                     sync = v;
@@ -510,11 +532,17 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
                 }
             }
             Ok(Event::End(id)) if id == generation => {
+                eprintln!("capture_end generation={id} reason=eof");
                 choices.remove(0);
                 encoder = None;
             }
             Ok(Event::Frame(id, f)) if id == generation => {
                 last_frame = Instant::now();
+                frames += 1;
+                if f.m.key {
+                    keys += 1;
+                    pending_key = false;
+                }
                 let codec = if f.m.hevc { "hevc" } else { "fast" };
                 link.send_frame(out, f, |due| {
                     thread::sleep(due.saturating_duration_since(Instant::now()))
@@ -524,7 +552,8 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
                     control(out, &Cmd::Mode(codec.into(), link.budget, link.udp))?;
                     prev = Some(mode);
                 }
-                if last_restart.elapsed() > Duration::from_secs(4)
+                if !cfg!(target_os = "macos")
+                    && last_restart.elapsed() > Duration::from_secs(4)
                     && link.budget.abs_diff(encoded_rate) >= encoded_rate / 3
                 {
                     encoder = None;
@@ -532,7 +561,39 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
             }
             _ => (),
         }
-        if last_frame.elapsed() > Duration::from_secs(5) {
+        // 原生采集通过控制管道更新 VT 属性，丢帧和调码率均不重开屏幕流。
+        if let Some(process) = encoder.as_mut() {
+            if let Some(pipe) = process.0.stdin.as_mut() {
+                if pending_key
+                    && last_key_request.is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+                {
+                    let _ = pipe.write_all(&[0]);
+                    pending_key = false;
+                    last_key_request = Some(Instant::now());
+                }
+                if link.budget != encoded_rate
+                    && last_adjust.elapsed() >= Duration::from_millis(250)
+                {
+                    if pipe.write_all(&[link.budget]).is_ok() {
+                        encoded_rate = link.budget;
+                        adjustments += 1;
+                    }
+                    last_adjust = Instant::now();
+                }
+            } else if !cfg!(target_os = "macos")
+                && pending_key
+                && last_restart.elapsed() > Duration::from_millis(400)
+            {
+                encoder = None;
+            }
+        }
+        if telemetry.elapsed() >= Duration::from_secs(5) {
+            eprintln!("capture_stats generation={generation} frames={frames} keys={keys} refresh={refreshes} loss={losses} rate_changes={adjustments} encoded={encoded_rate} budget={} udp={}",link.budget,link.udp);
+            telemetry = Instant::now();
+            (frames, keys, refreshes, losses, adjustments) = (0, 0, 0, 0, 0);
+        }
+        if encoder.is_some() && last_frame.elapsed() > Duration::from_secs(5) {
+            eprintln!("capture_end generation={generation} reason=no_frame");
             choices.remove(0);
             encoder = None;
         }
