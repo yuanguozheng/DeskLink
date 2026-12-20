@@ -6,6 +6,7 @@ import android.content.*;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Environment;
+import android.os.ParcelFileDescriptor;
 import android.os.StatFs;
 import android.os.SystemClock;
 import android.provider.MediaStore;
@@ -28,6 +29,16 @@ final class Transfer extends Thread {
     private final String command;
     private volatile com.jcraft.jsch.Session link;
     private volatile boolean cancelled;
+    private volatile ParcelFileDescriptor direct;
+
+    private void closeDirect() {
+        ParcelFileDescriptor socket = direct;
+        if (socket == null) return;
+        try {
+            android.system.Os.shutdown(socket.getFileDescriptor(), android.system.OsConstants.SHUT_RDWR);
+        } catch (Exception ignored) {}
+        try { socket.close(); } catch (IOException ignored) {}
+    }
     private long lastReport;
     private int completed;
     private final byte[] buffer = new byte[65536];
@@ -44,6 +55,7 @@ final class Transfer extends Thread {
     void cancelJob() {
         cancelled = true;
         interrupt();
+        closeDirect();
         com.jcraft.jsch.Session s = link;
         if (s != null) new Thread(s::disconnect, "DeskLink-stop-files").start();
     }
@@ -196,19 +208,28 @@ final class Transfer extends Thread {
         try {
             report("正在建立文件通道…");
             check();
-            link = owner.newLink();
-            check();
-            link.connect(10000);
-            check();
-            link.setConfig("max_input_buffer_size", "2097152");
-            ChannelExec channel = (ChannelExec) link.openChannel("exec");
-            channel.setCommand(command);
-            DataInputStream in =
-                    new DataInputStream(new BufferedInputStream(channel.getInputStream(), 65536));
-            DataOutputStream out =
-                    new DataOutputStream(
-                            new BufferedOutputStream(channel.getOutputStream(), 65536));
-            channel.connect(8000);
+            InputStream source;
+            OutputStream sink;
+            if (command.startsWith("direct:")) {
+                int fd = owner.fileChannel(command.substring(7));
+                if (fd < 0) throw new IOException("无法建立加密文件通道");
+                direct = ParcelFileDescriptor.adoptFd(fd);
+                source = new FileInputStream(direct.getFileDescriptor());
+                sink = new FileOutputStream(direct.getFileDescriptor());
+            } else {
+                link = owner.newLink();
+                check();
+                link.connect(10000);
+                check();
+                link.setConfig("max_input_buffer_size", "2097152");
+                ChannelExec channel = (ChannelExec) link.openChannel("exec");
+                channel.setCommand(command);
+                source = channel.getInputStream();
+                sink = channel.getOutputStream();
+                channel.connect(8000);
+            }
+            DataInputStream in = new DataInputStream(new BufferedInputStream(source, 65536));
+            DataOutputStream out = new DataOutputStream(new BufferedOutputStream(sink, 65536));
             check();
             out.write(token);
             out.writeByte(upload == null ? 2 : 1);
@@ -231,6 +252,7 @@ final class Transfer extends Thread {
                             : "文件传输失败 · " + (e.getMessage() == null ? "文件通道已关闭" : e.getMessage());
             if (completed > 0) result += "，已保存 " + completed + " 个";
         } finally {
+            closeDirect();
             Arrays.fill(token, (byte) 0);
             if (link != null) link.disconnect();
         }

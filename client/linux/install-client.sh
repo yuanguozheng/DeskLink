@@ -19,9 +19,10 @@ if [[ "$PWD" != "$base" ]]; then
     install -m 755 desklink "$base/desklink.new"
     mv -f "$base/desklink.new" "$base/desklink"
     install -m 644 LICENSE NOTICE ThirdPartyNotices.txt linux.md "$base/"
-    if [[ ! -e "$base/desklink-hosts.txt" ]]; then
-        install -m 600 desklink-hosts.txt "$base/"
-    fi
+    install -d -m 700 "$base/runtime"
+    install -m 755 runtime/desklink-{grab,share,live,video-session} "$base/runtime/"
+    ln -sfn ../desklink "$base/runtime/desklink-media"
+    install -m 644 direct.md libyuv-LICENSE x265-COPYING "$base/"
 fi
 ln -sfn "$base/desklink" "$bin"
 cat > "$applications/desklink.desktop" <<DESKTOP

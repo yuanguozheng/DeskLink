@@ -1,0 +1,425 @@
+//! 直连只传桌面和文件协议。使用 Noise XX 双向认证，未授权时绝不启动桌面进程。
+use crate::wire::random;
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{self, Read, Write},
+    net::{Shutdown, TcpStream, ToSocketAddrs},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+pub const PORT: u16 = 49215;
+const HELLO: &[u8] = b"DeskLink/3";
+type Key = [u8; 32];
+
+pub fn target(host: &str) -> Result<(String, u16)> {
+    let (name, port) = if let Some(rest) = host.strip_prefix('[') {
+        let (ip, tail) = rest.split_once(']').context("IPv6 地址缺少 ]")?;
+        ensure!(ip.contains(':'), "无效 IPv6 地址");
+        (
+            ip,
+            if tail.is_empty() {
+                PORT
+            } else {
+                tail.strip_prefix(':').context("无效端口")?.parse()?
+            },
+        )
+    } else if host.matches(':').count() == 1 {
+        let (name, p) = host.split_once(':').unwrap();
+        (name, p.parse()?)
+    } else {
+        (host, PORT)
+    };
+    ensure!(port > 0 && !name.is_empty(), "无效地址或端口");
+    Ok((name.to_ascii_lowercase(), port))
+}
+
+#[derive(Serialize, Deserialize)]
+struct Devices {
+    secret: Key,
+    hosts: BTreeMap<String, Key>,
+    clients: BTreeSet<Key>,
+}
+static LOCK: Mutex<()> = Mutex::new(());
+#[cfg(target_os = "android")]
+pub static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn path() -> Result<PathBuf> {
+    #[cfg(target_os = "android")]
+    let dir = ROOT.get().context("设备目录不可用")?.clone();
+    #[cfg(not(target_os = "android"))]
+    let dir = PathBuf::from(
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            .context("用户目录不可用")?,
+    )
+    .join(".desklink");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+    }
+    #[cfg(windows)]
+    fs::create_dir_all(&dir)?;
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = dir.symlink_metadata()?;
+        ensure!(
+            meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
+            "~/.desklink 必须是本用户的私有目录，权限应为 700"
+        );
+    }
+    Ok(dir.join("devices.json"))
+}
+impl Devices {
+    fn load(path: &Path) -> Result<Self> {
+        match fs::read(path) {
+            Ok(b) => Ok(serde_json::from_slice(&b)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let d = Self {
+                    secret: random()?,
+                    hosts: Default::default(),
+                    clients: Default::default(),
+                };
+                d.save(path, true)?;
+                Ok(d)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+    fn save(&self, path: &Path, new: bool) -> Result<()> {
+        let tmp = path.with_extension(format!("{:016x}.tmp", u64::from_be_bytes(random()?)));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut f = options.open(&tmp)?;
+        f.write_all(&serde_json::to_vec(self)?)?;
+        f.sync_all()?;
+        drop(f);
+        // Android 沙箱拒绝 hard link，应用单进程内由 LOCK 串行创建并原子替换。
+        if new && !cfg!(target_os = "android") {
+            let result = fs::hard_link(&tmp, path);
+            let _ = fs::remove_file(&tmp);
+            result?;
+        } else {
+            fs::rename(tmp, path)?;
+        }
+        Ok(())
+    }
+}
+#[cfg(not(target_os = "android"))]
+pub fn forget() -> Result<()> {
+    let p = path()?;
+    let mut d = Devices::load(&p)?;
+    d.clients.clear();
+    d.hosts.clear();
+    d.save(&p, false)
+}
+
+// 只在处理一条记录时共享 Noise 状态，阻塞读写不会持锁。
+type State = Arc<Mutex<snow::TransportState>>;
+struct Reader {
+    tcp: TcpStream,
+    state: State,
+    encrypted: Vec<u8>,
+    plain: Vec<u8>,
+    offset: usize,
+    len: usize,
+}
+struct Writer {
+    tcp: TcpStream,
+    state: State,
+    buf: Vec<u8>,
+}
+pub struct Guard(pub(crate) TcpStream);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+}
+fn invalid(e: snow::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e)
+}
+impl Read for Reader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.offset == self.len {
+            let mut h = [0; 2];
+            self.tcp.read_exact(&mut h)?;
+            let n = u16::from_be_bytes(h) as usize;
+            self.tcp.read_exact(&mut self.encrypted[..n])?;
+            self.len = self
+                .state
+                .lock()
+                .unwrap()
+                .read_message(&self.encrypted[..n], &mut self.plain)
+                .map_err(invalid)?;
+            self.offset = 0;
+            if self.len == 0 {
+                return Err(io::Error::from(io::ErrorKind::InvalidData));
+            }
+        }
+        let n = out.len().min(self.len - self.offset);
+        out[..n].copy_from_slice(&self.plain[self.offset..self.offset + n]);
+        self.offset += n;
+        Ok(n)
+    }
+}
+impl Write for Writer {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let size = data.len().min(65535 - 16);
+        let n = self
+            .state
+            .lock()
+            .unwrap()
+            .write_message(&data[..size], &mut self.buf[2..])
+            .map_err(invalid)?;
+        self.buf[..2].copy_from_slice(&(n as u16).to_be_bytes());
+        self.tcp.write_all(&self.buf[..2 + n])?;
+        Ok(size)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+struct Session {
+    guard: Guard,
+    r: Reader,
+    w: Writer,
+    peer: Key,
+    code: String,
+    local: Key,
+}
+fn handshake(mut tcp: TcpStream, initiator: bool, secret: &Key) -> Result<Session> {
+    tcp.set_nodelay(true)?;
+    tcp.set_read_timeout(Some(Duration::from_secs(6)))?;
+    tcp.set_write_timeout(Some(Duration::from_secs(8)))?;
+    let b = snow::Builder::new("Noise_XX_25519_AESGCM_SHA256".parse()?)
+        .prologue(HELLO)?
+        .local_private_key(secret)?;
+    let mut hs = if initiator {
+        b.build_initiator()?
+    } else {
+        b.build_responder()?
+    };
+    let mut buf = [0; 256];
+    while !hs.is_handshake_finished() {
+        if hs.is_my_turn() {
+            let n = hs.write_message(&[], &mut buf)?;
+            tcp.write_all(&(n as u16).to_be_bytes())?;
+            tcp.write_all(&buf[..n])?;
+        } else {
+            let mut h = [0; 2];
+            tcp.read_exact(&mut h)?;
+            let n = u16::from_be_bytes(h) as usize;
+            ensure!(n <= buf.len(), "对端不是 DeskLink 直连服务");
+            tcp.read_exact(&mut buf[..n])?;
+            hs.read_message(&buf[..n], &mut [0; 256])?;
+        }
+    }
+    let code = hs.get_handshake_hash()[..5]
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<String>();
+    let peer = hs.get_remote_static().context("缺少设备身份")?.try_into()?;
+    let state = Arc::new(Mutex::new(hs.into_transport_mode()?));
+    tcp.set_read_timeout(Some(Duration::from_secs(65)))?;
+    Ok(Session {
+        guard: Guard(tcp.try_clone()?),
+        r: Reader {
+            tcp: tcp.try_clone()?,
+            state: state.clone(),
+            encrypted: vec![0; 65535],
+            plain: vec![0; 65535],
+            len: 0,
+            offset: 0,
+        },
+        w: Writer {
+            tcp,
+            state,
+            buf: vec![0; 65537],
+        },
+        peer,
+        code,
+        local: *secret,
+    })
+}
+impl Session {
+    fn trust(&self, path: &Path, host: Option<&str>, add: bool) -> Result<bool> {
+        let _lock = LOCK.lock().unwrap();
+        let mut d = Devices::load(path)?;
+        ensure!(d.secret == self.local, "设备身份已变化");
+        if let Some(addr) = host {
+            if let Some(old) = d.hosts.get(addr) {
+                ensure!(*old == self.peer, "主机身份已改变，已拒绝连接");
+                return Ok(true);
+            }
+            if add {
+                d.hosts.insert(addr.to_owned(), self.peer);
+            }
+        } else {
+            if d.clients.contains(&self.peer) {
+                return Ok(true);
+            }
+            if add {
+                d.clients.insert(self.peer);
+            }
+        }
+        if add {
+            d.save(path, false)?;
+        }
+        Ok(add)
+    }
+}
+pub type Input = Box<dyn Read + Send>;
+pub type Sink = Box<dyn Write + Send>;
+pub type Pipe = (Guard, Input, Sink, u8);
+fn identity(path: &Path) -> Result<Key> {
+    let _lock = LOCK.lock().unwrap();
+    Ok(Devices::load(path)?.secret)
+}
+pub fn dial(
+    host: &str,
+    ticket: &str,
+    files: bool,
+    confirm: impl FnOnce(&str) -> bool,
+) -> Result<Pipe> {
+    let (name, port) = target(host)?;
+    let id = format!("[{name}]:{port}");
+    let tcp = (name.as_str(), port)
+        .to_socket_addrs()?
+        .take(6)
+        .find_map(|a| TcpStream::connect_timeout(&a, Duration::from_secs(4)).ok())
+        .context("直连失败，请检查地址、端口及主机共享状态")?;
+    let p = path()?;
+    let s = handshake(tcp, true, &identity(&p)?)?;
+    client(s, &p, &id, ticket, files, confirm)
+}
+fn client(
+    mut s: Session,
+    p: &Path,
+    id: &str,
+    ticket: &str,
+    files: bool,
+    confirm: impl FnOnce(&str) -> bool,
+) -> Result<Pipe> {
+    let known = s.trust(p, Some(id), false)?;
+    s.w.write_all(&[(!known) as u8, files as u8])?;
+    let mut hello = [0; 2];
+    s.r.read_exact(&mut hello)?;
+    ensure!(matches!(hello[0], 1..=3), "主机未授权，请在主机启用配对");
+    let pairing = !known || hello[1] != 0;
+    if pairing {
+        ensure!(!files && confirm(&s.code), "未确认配对");
+    }
+    let mut request = [0; 5];
+    request[0] = files as u8;
+    request[1..].copy_from_slice(
+        &u32::from_str_radix(ticket.strip_prefix("x870.").context("会话无效")?, 16)?.to_be_bytes(),
+    );
+    s.w.write_all(&request)?;
+    let mut ok = [0];
+    s.r.read_exact(&mut ok)?;
+    ensure!(ok == [1], "主机未确认配对");
+    if !known {
+        s.trust(p, Some(id), true)?;
+    }
+    s.r.tcp.set_read_timeout(if files {
+        Some(Duration::from_secs(120))
+    } else {
+        None
+    })?;
+    Ok((s.guard, Box::new(s.r), Box::new(s.w), hello[0]))
+}
+
+#[cfg(not(target_os = "android"))]
+#[path = "listener.rs"]
+mod listener;
+#[cfg(not(target_os = "android"))]
+pub use listener::serve;
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::*;
+    use std::{net::TcpListener, thread};
+
+    #[test]
+    fn pair_reconnect_transfer_and_refuse_changed_identity() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "desklink-pair-{:016x}",
+            u64::from_be_bytes(random()?)
+        ));
+        fs::create_dir(&dir)?;
+        let c = dir.join("client");
+        let h = dir.join("host");
+        let client_key = identity(&c)?;
+        let host_key = identity(&h)?;
+        for (open, files, allow, success) in [
+            (false, false, false, false),
+            (true, true, true, false),
+            (true, false, false, false),
+            (true, false, true, true),
+            (false, false, false, true),
+            (false, true, false, true),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let addr = listener.local_addr()?;
+            let server = h.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = thread::spawn(move || -> Result<()> {
+                let mut s = handshake(listener.accept()?.0, false, &host_key)?;
+                let (f, t) = listener::authorize(&mut s, &server, open, |code| {
+                    tx.send(code.to_string()).unwrap();
+                    allow
+                })?;
+                assert_eq!(files, f);
+                assert_eq!(t, "x870.01234567");
+                let mut data = vec![0; 155000];
+                s.r.read_exact(&mut data)?;
+                s.w.write_all(&data)?;
+                Ok(())
+            });
+            let s = handshake(TcpStream::connect(addr)?, true, &client_key)?;
+            let pipe = client(s, &c, "lab", "x870.01234567", files, |code| {
+                assert!(open);
+                assert_eq!(code, rx.recv_timeout(Duration::from_secs(2)).unwrap());
+                true
+            });
+            assert_eq!(pipe.is_ok(), success);
+            if let Ok((_g, mut r, mut w, _)) = pipe {
+                let data = vec![87; 155000];
+                w.write_all(&data)?;
+                let mut echo = vec![0; data.len()];
+                r.read_exact(&mut echo)?;
+                assert_eq!(data, echo);
+            }
+            assert_eq!(worker.join().unwrap().is_ok(), success);
+        }
+        let l = TcpListener::bind("127.0.0.1:0")?;
+        let addr = l.local_addr()?;
+        let worker = thread::spawn(move || {
+            handshake(l.accept().unwrap().0, false, &random().unwrap()).unwrap()
+        });
+        let s = handshake(TcpStream::connect(addr)?, true, &client_key)?;
+        let _other = worker.join().unwrap();
+        assert!(s.trust(&c, Some("lab"), false).is_err());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}

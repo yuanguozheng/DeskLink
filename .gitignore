@@ -52,3 +52,7 @@ Thumbs.db
 
 # Cargo
 /target/
+
+# Device identities and local authorization records
+.desklink/
+devices.json

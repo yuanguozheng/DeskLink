@@ -54,7 +54,7 @@ def check_owner(pid):
     proc = Path("/proc") / str(pid)
     args = (proc / "cmdline").read_bytes().split(b"\0")
     exe = Path(os.readlink(proc / "exe").removesuffix(" (deleted)"))
-    if (exe.name not in ("desklink-media", "x870-media")
+    if (exe.name not in ("desklink-media", "x870-media", "desklink")
             or len(args) < 4 or not re.fullmatch(rb"x870\.[A-Za-z0-9]{8}", args[2])
             or args[1] != os.fsencode(state.parent / (args[2].decode() + ".sock"))):
         refuse("桌面正在被其他服务使用，未中断连接")

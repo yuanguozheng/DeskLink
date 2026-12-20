@@ -27,6 +27,15 @@ pub(crate) fn ffmpeg() -> Command {
                 })
                 .filter(|f| f.is_file())
         })
+        .or_else(|| {
+            #[cfg(target_os = "macos")]
+            for path in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+                if std::path::Path::new(path).is_file() {
+                    return Some(path.into());
+                }
+            }
+            None
+        })
         .unwrap_or_else(|| "ffmpeg".into());
     let mut c = Command::new(path);
     #[cfg(windows)]

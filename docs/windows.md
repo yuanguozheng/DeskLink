@@ -1,5 +1,9 @@
 # Windows 与 macOS 双端使用说明
 
+新版直接运行 DeskLink.exe 或 DeskLink.app 即可。输入主机名或 IP 直连。Windows 输入 `/share` 开启共享，Mac 点击「共享本机」。直连免 SSH，无需移动到用户目录。两端仍需 FFmpeg，参见下方依赖说明和[直连指南](direct.md)。
+
+## 旧版 SSH 模式
+
 DeskLink 2.5 的 Windows x64 和 Apple Silicon 包都可以当主机或客户端。远程控制的是已登录用户的主屏。请先将包里的 DeskLink 目录放到主机登录账号的个人目录，路径为 Windows 的 `%USERPROFILE%\DeskLink` 或 macOS 的 `~/DeskLink`。只用客户端时可以放在其他目录。
 
 ## 启动主机
@@ -7,11 +11,11 @@ DeskLink 2.5 的 Windows x64 和 Apple Silicon 包都可以当主机或客户端
 1. 主机需要系统 SSH 服务。Windows 使用 OpenSSH Server，Mac 使用系统设置中的「远程登录」。只允许受信任账号访问。先从客户端终端验证 `ssh alice@desktop.local` 并核对主机指纹。建议使用 SSH 密钥。安装包不会更改 SSH、防火墙或开机启动项。
 2. Windows 主机和客户端都需要 FFmpeg。已有可用的 `ffmpeg.exe` 时将它放在 DeskLink.exe 旁，或者放入 PATH。也可以运行包内 `Install-FFmpeg.cmd`。这个脚本从 PyPI 下载固定版本的 imageio-ffmpeg Windows x64 包，核对 SHA-256 后只解出 FFmpeg，无需 Python。脚本不会覆盖已有的 ffmpeg.exe。主机需要 gdigrab 和 libx264，客户端需要 H.264 和 HEVC 解码器。
 3. Mac 主机需要带 AVFoundation 和 VideoToolbox 的 FFmpeg，可运行 `brew install ffmpeg` 安装。Mac 客户端不需要 FFmpeg。可用 DESKLINK_FFMPEG 指定绝对路径。
-4. 在本机图形桌面双击 Windows 的 `DeskLink-Server.cmd` 或 Mac 的 `DeskLink-Server.command`。Mac 按系统提示允许屏幕录制和辅助功能，按要求重新启动主机程序。保留终端窗口，关闭即停止共享。只在需要共享时启动。不可操作 Windows 的 UAC 安全桌面、登录界面或高权限程序。
+4. 在本机图形桌面使用 `DeskLink.exe --server` 或 `./DeskLink.app/Contents/MacOS/DeskLink --server`。Mac 按系统提示允许屏幕录制和辅助功能，按要求重新启动主机程序。保留终端窗口，关闭即停止共享。只在需要共享时启动。不可操作 Windows 的 UAC 安全桌面、登录界面或高权限程序。
 
 ## 连接
 
-在 Windows 打开 `DeskLink-Client.cmd` 输入地址，或者打开 Mac 客户端的 `DeskLink.command`。Windows 客户端默认使用系统 OpenSSH Client。桌面所属账号和 SSH 登录账号需要相同。
+在 Windows 或 Mac 打开 DeskLink 输入地址。Windows 客户端默认使用系统 OpenSSH Client。桌面所属账号和 SSH 登录账号需要相同。
 
 | 被控端 | 地址示例 | 远程启动的程序 |
 | --- | --- | --- |

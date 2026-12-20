@@ -1,10 +1,10 @@
 # DeskLink Linux 图形客户端
 
-在已登录的 Linux 图形桌面上运行。此包仅安装客户端，不修改 SSH 服务、开机启动、现有 Linux 主机或其他平台。主机安装步骤见源码 README。
+在已登录的 Linux 图形桌面上运行。同一个程序可连接或共享桌面。输入 IP 或主机名直连，默认 TCP 49215。被控机选「共享本机」，两端核对配对码。详见[直连指南](direct.md)。
 
 ## 使用
 
-解压后进入 DeskLink，执行 `./desklink` 即可使用。也可运行 `./install-client.sh` 安装到当前用户的应用菜单和 `~/.local/bin/desklink`。从菜单启动会保留终端，供 SSH 核对主机指纹、输入密码和查看日志。自动重连需要 SSH 密钥或 agent。
+解压后进入 DeskLink，执行 `./desklink` 即可使用。也可运行 `./install-client.sh` 安装到当前用户的应用菜单和 `~/.local/bin/desklink`。下表为兼容旧版 SSH 的地址语法。
 
 | 远程主机 | 输入示例 |
 | --- | --- |

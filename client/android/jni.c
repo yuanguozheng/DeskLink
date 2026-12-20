@@ -68,3 +68,16 @@ void API(closeInput)(JNIEnv *env, jclass cls, jlong tx) {
 jboolean API(keyPending)(JNIEnv *env, jclass cls, jlong s) {
   return dl_key_pending((const void *)(intptr_t)s);
 }
+
+extern void dl_directory(const uint8_t *, size_t);
+extern int dl_files(const uint8_t *, size_t);
+jint API(directChannel)(JNIEnv *env, jclass cls, jbyteArray data, jboolean init) {
+  jbyte *p = (*env)->GetByteArrayElements(env, data, NULL);
+  if (!p) return -1;
+  size_t n = (*env)->GetArrayLength(env, data);
+  int fd = -1;
+  if (init) dl_directory((const uint8_t *)p, n);
+  else fd = dl_files((const uint8_t *)p, n);
+  (*env)->ReleaseByteArrayElements(env, data, p, JNI_ABORT);
+  return fd;
+}

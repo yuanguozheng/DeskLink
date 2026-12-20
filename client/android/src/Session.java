@@ -27,6 +27,12 @@ final class Session extends Thread {
         JSch.setConfig("keypairgen.eddsa", "com.jcraft.jsch.bc.KeyPairGenEdDSA");
     }
 
+    static native int directChannel(byte[] data, boolean init);
+
+    int fileChannel(String ticket) {
+        return directChannel((new Endpoint(host, port).address() + "\n" + ticket).getBytes(UTF_8), false);
+    }
+
     private static native long open(byte[] address, int flags, int rate);
 
     private static native void close(long ptr);
@@ -492,20 +498,26 @@ final class Session extends Thread {
         String reason = "";
         long handle = 0;
         try {
-            ssh.setHostKeyRepository(new Trust());
             Endpoint ep = new Endpoint(host, port);
-            if (useSaved) secret = LoginStore.read(ui.prefs, ep, user);
-            loadKey();
-            login();
-            if (stopped) return;
-            saveLogin(ep);
-            String scheme = detect();
-            if (stopped) return;
-            boolean linux = scheme.isEmpty();
-            post(() -> ui.viewport.platform(linux));
-            status("正在启动 " + (linux ? "Linux" : scheme.equals("mac://") ? "macOS" : "Windows") + " 桌面…");
-            handle = open((scheme + user + "@" + host).getBytes(UTF_8),
-                    linux ? flags : flags & ~24, rate);
+            if (platform == -1) {
+                directChannel(ui.getNoBackupFilesDir().getAbsolutePath().getBytes(UTF_8), true);
+                handle = open(ep.address().getBytes(UTF_8), flags, rate);
+            } else {
+                ssh.setHostKeyRepository(new Trust());
+                if (useSaved) secret = LoginStore.read(ui.prefs, ep, user);
+                loadKey();
+                login();
+                if (stopped) return;
+                saveLogin(ep);
+                String scheme = detect();
+                if (stopped) return;
+                boolean linux = scheme.isEmpty();
+                post(() -> ui.viewport.platform(linux));
+                status("正在启动 " + (linux ? "Linux" : scheme.equals("mac://") ? "macOS" : "Windows") + " 桌面…");
+                handle = open((scheme + user + "@" + host).getBytes(UTF_8),
+                        linux ? flags : flags & ~24, rate);
+                ui.prefs.edit().putBoolean("direct", false).remove("directAddress").apply();
+            }
             if (handle == 0) throw new IOException("无法初始化会话");
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);
             synchronized (inputLock) {
@@ -541,7 +553,7 @@ final class Session extends Thread {
                     continue;
                 }
                 if (meta[0] == 9) {
-                    android.util.Log.i("DeskLink", "SSH session ready");
+                    android.util.Log.i("DeskLink", "session ready");
                     if (recovering) status("已连接，等待视频关键帧…");
                     post(() -> access(data));
                     continue;
@@ -577,6 +589,15 @@ final class Session extends Thread {
                                                 text + "\n接管将断开对方。",
                                                 "接管",
                                                 yes -> command(yes ? "yes" : "no")));
+                        break;
+                    case 12:
+                        post(() -> ui.confirm("核对配对码", text, "一致，允许",
+                                yes -> command(yes ? "yes" : "no")));
+                        break;
+                    case 13:
+                        ui.prefs.edit().putBoolean("direct", true)
+                                .putString("directAddress", ep.address()).apply();
+                        post(() -> ui.viewport.platform(data[0] != 0));
                         break;
                     case 11:
                         recovering = true;

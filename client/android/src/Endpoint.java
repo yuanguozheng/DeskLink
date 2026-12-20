@@ -7,7 +7,11 @@ import java.util.Locale;
 // 裸 IPv6 始终视为完整地址，显式端口使用 [IPv6]:port，避免误截最后一段。
 record Endpoint(String host, int port) {
     static Endpoint parse(String input) {
-        String s = input.trim(), host = s, port = "22";
+        return parse(input, 49215);
+    }
+
+    static Endpoint parse(String input, int fallback) {
+        String s = input.trim(), host = s, port = String.valueOf(fallback);
         if (s.startsWith("[")) {
             int end = s.indexOf(']');
             if (end < 2 || !s.substring(1, end).contains(":")) return null;

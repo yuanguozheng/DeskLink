@@ -119,7 +119,7 @@ fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
     say!(
         alert,
         "setInformativeText:",
-        ns("Linux 直接输入用户名@主机。Windows 加 win:// 前缀，Mac 加 mac:// 前缀。同一台主机的备用地址用逗号分隔。连上后按 ⌘N 可再开一个窗口。")
+        ns("输入 IP 或主机名，可带端口，自动识别系统。同一台主机的备用地址用逗号分隔。连上后按 ⌘N 可再开一个窗口。")
     );
     let field = get!(alloc("NSTextField"), "initWithFrame:", rect(400., 26.));
     say!(
@@ -127,7 +127,7 @@ fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
         "setStringValue:",
         ns(&hosts(&o.addr).unwrap_or_default().join(", "))
     );
-    say!(field, "setPlaceholderString:", ns("alice@desktop.local"));
+    say!(field, "setPlaceholderString:", ns("desktop.local:49215"));
     say!(alert, "setAccessoryView:", field);
     say!(field, "release");
     say!(alert, "setShowsSuppressionButton:", true);
@@ -140,7 +140,40 @@ fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
     say!(get!(alert, "window"), "setInitialFirstResponder:", field);
     activate(app);
     ui_log!("mac_menu phase=chooser running={}", yes!(app, "isRunning"));
-    while get!(alert, "runModal") == 1000 {
+    get!(alert, "addButtonWithTitle:", ns("共享本机"));
+    loop {
+        match get!(alert, "runModal") {
+            1000 => (),
+            1002 => {
+                let result = (|| -> Result<()> {
+                    let mut child = std::process::Command::new(std::env::current_exe()?)
+                        .arg("--pair")
+                        .spawn()?;
+                    std::thread::sleep(Duration::from_millis(350));
+                    anyhow::ensure!(
+                        child.try_wait()?.is_none(),
+                        "主机启动失败，请检查权限、FFmpeg 和端口"
+                    );
+                    let panel = Owned(new("NSAlert"));
+                    say!(panel.0, "setMessageText:", ns("共享本机 · TCP 49215"));
+                    say!(
+                        panel.0,
+                        "setInformativeText:",
+                        ns("前 120 秒允许新设备请求配对。请核对两端配对码。")
+                    );
+                    get!(panel.0, "addButtonWithTitle:", ns("停止共享"));
+                    get!(panel.0, "runModal");
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    say!(alert, "setInformativeText:", ns(&e.to_string()));
+                }
+                continue;
+            }
+            _ => return false,
+        }
         o.addr = text(get!(field, "stringValue"));
         o.sync = get!(check, "state") == 1;
         match hosts(&o.addr) {
@@ -148,7 +181,6 @@ fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
             Err(e) => say!(alert, "setInformativeText:", ns(&e.to_string())),
         }
     }
-    false
 }
 fn menu(app: Id, view: Id) -> Vec<(usize, Id)> {
     let mut items = Vec::new();
@@ -221,7 +253,7 @@ fn menu(app: Id, view: Id) -> Vec<(usize, Id)> {
     add(link, "新建连接…", 24, "n");
     add(link, "关闭当前连接", 25, "w");
     add(link, "自动 · 优先 UDP", 14, "");
-    add(link, "固定 SSH / TCP", 15, "");
+    add(link, "固定 TCP", 15, "");
     add(link, "刷新关键帧", 16, "");
     for i in 0..get!(bar, "numberOfItems") {
         let root = get!(bar, "itemAtIndex:", i);
@@ -555,6 +587,14 @@ impl App {
                 Update::Target(host) => {
                     self.host = crate::mac_menu::host_label(&host);
                     self.title("正在连接");
+                }
+                Update::Pair(text, reply) => {
+                    let a = Owned(new("NSAlert"));
+                    say!(a.0, "setMessageText:", ns("核对配对码"));
+                    say!(a.0, "setInformativeText:", ns(&text));
+                    get!(a.0, "addButtonWithTitle:", ns("取消"));
+                    get!(a.0, "addButtonWithTitle:", ns("允许"));
+                    let _ = reply.send(get!(a.0, "runModal") == 1001);
                 }
                 Update::Busy(host, peer, reply) => {
                     let a = new("NSAlert");
@@ -1143,7 +1183,7 @@ fn start(app: Id, mut o: Options, probe: u64) -> Result<Option<SessionStats>> {
         changed: now,
         size: dims.size,
         video: Size::default(),
-        mode: "SSH".into(),
+        mode: "TCP".into(),
         report: now,
         total: 0,
         bytes: 0,

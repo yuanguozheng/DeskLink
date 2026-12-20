@@ -43,9 +43,27 @@ fn session() {
     assert_eq!(std::env::var("DISPLAY").unwrap(), ":186");
     assert!(std::env::var("HOME")
         .unwrap()
-        .starts_with("/tmp/desklink-test."));
+        .starts_with("/var/tmp/desklink-test."));
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let addr = std::env::var("DESKLINK_TEST_ADDR").unwrap_or_else(|_| "127.0.0.1".into());
+    let _server = std::env::var("DESKLINK_TEST_SERVER").ok().map(|bin| {
+        let server = Server(
+            Command::new(bin)
+                .args(["--server", addr.split_once(':').unwrap().1])
+                .spawn()
+                .unwrap(),
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        server
+    });
     let c = Client::open(Options {
-        addr: "127.0.0.1".into(),
+        addr,
         mode: "keep".into(),
         codec: "hevc".into(),
         limit: 75,

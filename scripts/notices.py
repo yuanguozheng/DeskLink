@@ -12,7 +12,7 @@ notices = {}
 packages = []
 for package in tomllib.loads((root/"Cargo.lock").read_text())["package"]:
     name, version = package["name"], package["version"]
-    if name in ("desklink", "wasi"):  # no WebAssembly targets in this distribution
+    if name in ("desklink", "wasi", "r-efi"):  # no UEFI or WebAssembly targets in this distribution
         continue
     label = f"{name} {version}"
     directory = next(registry.glob(f"*/{name}-{version}"), None)

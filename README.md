@@ -1,6 +1,6 @@
 # DeskLink
 
-DeskLink 远程操作已登录的桌面，保留当前打开的窗口。Linux、Windows 和 macOS 均可作为主机或客户端。SSH 负责登录，视频可自动切换到加密 UDP。
+DeskLink 远程操作已登录的桌面，保留当前打开的窗口。Linux、Windows 和 macOS 均可作为主机或客户端。默认使用[设备配对直连](docs/direct.md)，无需 SSH。视频可自动切换到加密 UDP。
 
 | 平台 | 主机 | 客户端 |
 | --- | --- | --- |
@@ -9,7 +9,9 @@ DeskLink 远程操作已登录的桌面，保留当前打开的窗口。Linux、
 | Windows x64 | Win32、FFmpeg、SendInput | Win32、FFmpeg |
 | [Android 15+](docs/android.md) | — | ARM64、x86_64，MediaCodec、SurfaceView、AudioTrack、双向文件传输和剪贴板同步 |
 
-[Linux 图形客户端](docs/linux.md) 和 [Windows 与 Mac 双端指南](docs/windows.md) 包括依赖、授权、地址和功能边界。Windows 使用 `win://alice@desktop.local`，Mac 使用 `mac://alice@desktop.local`，Linux 直接输入 `alice@desktop.local`。新主机在当前桌面手动启动，Linux 主机仍由 SSH 按需启动。
+运行桌面程序，输入 IP 或主机名连接。Linux 和 Mac 选择「共享本机」，Windows 输入 `/share`。首次在两端核对配对码。终端入口为 `desklink --pair` 和 `desklink --server`。默认 TCP 49215。
+
+构建统一桌面包可分别运行 `make linux-client`、`make windows`、`make client`。Android 使用 `make android`。下方分离部署命令保留给旧版 SSH 使用。
 
 ## 从源码安装
 
@@ -47,10 +49,10 @@ make client
 ## 从 Mac 第一次连接 Linux
 
 1. 在 Mac 终端运行 `ssh alice@desktop.local`，用你的 Linux 用户名和主机地址替换示例。核对主机指纹，确认能登录后输入 `exit`。直接打开应用时，建议先配置 SSH 密钥或 SSH agent。
-2. 打开 `dist/DeskLink/DeskLink.command`，输入刚才用的 `alice@desktop.local`。也可以填 IPv4、IPv6 地址或 SSH 别名。省略用户名时，DeskLink 使用系统 SSH 的登录设置。
+2. 打开 `dist/DeskLink/DeskLink.app`，输入刚才用的 `alice@desktop.local`。也可以填 IPv4、IPv6 地址或 SSH 别名。省略用户名时，默认改用设备配对直连。
 3. 确认是否同步剪贴板，再点击“连接”。如果已有其他客户端连接，选择“断开并接管”会停止对方的操作和文件传输。点击“取消”或 55 秒内不做选择，原连接不受影响。
 
-要保存常用地址，编辑客户端目录里的 `desklink-hosts.txt`，每行一个。多个地址会按顺序尝试。不要把个人地址填进源码里的模板。
+要保存常用地址，可在客户端目录里新建 `desklink-hosts.txt`，每行一个。多个地址会按顺序尝试。不要把个人地址填进源码里的模板。
 
 ## 从 Mac 同时操作多台电脑
 
@@ -63,11 +65,11 @@ make client
 | 复制文字和图片 | 默认自动同步。在 Linux 中按 `Ctrl+C`，切到 Mac 应用按 `⌘V`。反向复制用 `⌘C` 和 `Ctrl+V`。处理敏感内容前，在“传输”菜单里关闭“自动同步剪贴板”。 |
 | 发送或接收文件 | 在“传输”菜单里选择文件。两端都保存到 `~/Downloads/DeskLink`。发送文件夹前请先压缩。 |
 | 听到 Linux 的声音 | 在“桌面”菜单里选择“开启或关闭声音”。声音默认关闭。 |
-| 切换横竖屏 | 在“桌面”菜单里选择方向或“跟随窗口比例”。自动旋转只支持一个启用的显示器。多屏请用 `./DeskLink.command keep` 启动。 |
+| 切换横竖屏 | 在“桌面”菜单里选择方向或“跟随窗口比例”。自动旋转只支持一个启用的显示器。多屏请用 `./DeskLink.app/Contents/MacOS/DeskLink keep` 启动。 |
 
 刚连接时标题栏显示 TCP，视频通过 SSH 传输。UDP 可用时客户端会自动切换，网络不稳时会暂时改用 SSH。只有 SSH 能解析的别名可能一直使用 TCP。
 
-连接失败时，从终端运行 `./DeskLink.command` 查看报错。更多选项见 [Mac 使用说明](client/macos/使用说明.txt)。
+连接失败时，从终端运行 `./DeskLink.app/Contents/MacOS/DeskLink` 查看报错。更多选项见 [Mac 使用说明](client/macos/使用说明.txt)。
 
 ## 开发与测试
 

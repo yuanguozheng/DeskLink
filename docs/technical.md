@@ -1,5 +1,10 @@
 # DeskLink 2.5 技术说明
 
+## 新版直连
+
+默认入口见[直连指南](direct.md)。`internal/direct.rs` 在可靠 TCP 上使用 Snow 的 Noise XX 与设备身份，认证后传输原有的 DeskLink/2 帧。设备授权与接管已有桌面是两个独立确认。文件通道独立认证，仍需要当前会话令牌。Windows 和 macOS 复用进程内回环中继。Linux 继续通过 systemd 用户单元隔离采集生命周期。使用 `DESKLINK_BIND` 可指定监听 IP。用 `make test-direct` 运行隔离桌面测试，需要 Xvfb、xauth 和 Python cryptography。以下 SSH 描述针对兼容模式。
+
+
 下面主要说明 Linux 主机及 Mac 客户端。[Windows 双端与 Mac 主机](windows.md) 使用独立的桌面进程。
 
 帧间隔调节、UDP 加速及逐帧日志见 [Mac 帧间隔与链路耗时](presentation.md)。
@@ -28,7 +33,7 @@ Mac 客户端针对 macOS 13 及以上 Apple Silicon。Linux 上先添加 aarch6
 
 ## 连接设置和版本兼容
 
-在 Mac 上输入 `alice@desktop.local`，或使用 `./DeskLink.command --host alice@desktop.local`。省略用户名时，系统 SSH 会读取 `~/.ssh/config` 中的用户设置，默认使用本地登录名。文件传输使用相同的 SSH 目标。UDP 直接解析主机地址，不读取 SSH 的 HostName 或跳板设置。IPv6 可以写成 `alice@[2001:db8::10]`。
+在 Mac 上输入 `alice@desktop.local`，或使用 `./DeskLink.app/Contents/MacOS/DeskLink --host alice@desktop.local`。省略用户名时默认使用直连。文件传输使用相同的 SSH 目标。UDP 直接解析主机地址，不读取 SSH 的 HostName 或跳板设置。IPv6 可以写成 `alice@[2001:db8::10]`。
 
 客户端没有内置服务器地址。`--host` 优先于 `DESKLINK_HOSTS` 和 `DESKLINK_HOST`。未指定时，连接窗口从客户端目录里的 `desklink-hosts.txt` 读取地址。文件中每行一个地址，`#` 后的内容会被忽略。使用 `--connect` 可跳过窗口，直接连接已配置的地址。
 
@@ -90,7 +95,7 @@ media_tx_mbps 和 media_rx_mbps 每约五秒报告最近各窗口的峰值。按
 
 make test-takeover 使用 Xvfb :187 和独立的临时 systemd 用户单元检查拒绝探测、取消、确认接管和过期确认。make test-quality 用相同合成图样比较两种布局的解码亮度、色度和新露出区域的 PSNR。make test 运行 Rust 单元测试并检查 Apple Silicon 代码。make test-session 使用 Xvfb :186、临时 HOME、模拟 SSH 启动器和模拟文件选择，验证两端程序、实际采集、UDP 与 TCP 切换、输入、中文剪贴板和双向文件。make test-cpu 和 make test-x11 检查 C++ 采集、时钟、滚动、编码与 XDamage。上述测试不接管真实桌面。
 
-在已获授权的测试主机上可运行 ./DeskLink.command --host HOST --probe 120 keep 检查媒体会话。该命令会占用目标的桌面锁。DESKLINK_UI_PROBE=180 ./DeskLink.command --host HOST keep 使用隐藏窗口和独立剪贴板，输出帧提交间隔统计。测试不测物理屏幕刷新。
+在已获授权的测试主机上可运行 ./DeskLink.app/Contents/MacOS/DeskLink --host HOST --probe 120 keep 检查媒体会话。该命令会占用目标的桌面锁。DESKLINK_UI_PROBE=180 ./DeskLink.app/Contents/MacOS/DeskLink --host HOST keep 使用隐藏窗口和独立剪贴板，输出帧提交间隔统计。测试不测物理屏幕刷新。
 
 ### Mac 多窗口
 

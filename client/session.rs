@@ -1,4 +1,4 @@
-use crate::{files::*, video::*, wire::*};
+use crate::{direct, files::*, video::*, wire::*};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     collections::VecDeque,
@@ -38,6 +38,11 @@ fn udp_host(destination: &str) -> &str {
     let destination = self::destination(destination).0;
     destination.split_once('@').map_or(destination, |(_, h)| h)
 }
+fn native(host: &str) -> bool {
+    !host.contains('@')
+        && destination(host).1.is_none()
+        && std::env::var_os("DESKLINK_SSH").is_none()
+}
 pub fn hosts(list: &str) -> Result<Vec<String>> {
     let mut out = vec![];
     for s in list
@@ -65,6 +70,12 @@ pub fn hosts(list: &str) -> Result<Vec<String>> {
         if h.starts_with('[') && h.ends_with(']') && h.contains(':') {
             h = &h[1..h.len() - 1]
         }
+        let endpoint = if native(full) {
+            Some(direct::target(full)?)
+        } else {
+            None
+        };
+        let h = endpoint.as_ref().map_or(h, |v| v.0.as_str());
         let ip = if let Some((a, z)) = h.split_once('%') {
             a.parse::<std::net::Ipv6Addr>().is_ok() && valid(z)
         } else {
@@ -80,7 +91,17 @@ pub fn hosts(list: &str) -> Result<Vec<String>> {
             Some((user, _)) => format!("{user}@{h}"),
             None => h.to_string(),
         };
-        let target = format!("{}{target}", &full[..full.len() - destination.len()]);
+        let target = if let Some((_, port)) = endpoint {
+            if port == direct::PORT {
+                target
+            } else if h.contains(':') {
+                format!("[{h}]:{port}")
+            } else {
+                format!("{h}:{port}")
+            }
+        } else {
+            format!("{}{target}", &full[..full.len() - destination.len()])
+        };
         if !out.contains(&target) {
             out.push(target)
         }
@@ -168,6 +189,9 @@ pub enum Update {
     FileAccess(String, [u8; 32]),
     #[cfg(target_os = "macos")]
     Target(String),
+    Pair(String, Sender<bool>),
+    #[cfg(target_os = "android")]
+    Platform(bool),
     Busy(String, String, Sender<bool>),
     Mode(String, u8, bool),
     Info(String),
@@ -284,15 +308,21 @@ fn transfer(
     cancel: Arc<AtomicBool>,
 ) -> Result<()> {
     let rate = setting("FILE_MBPS").parse::<u32>().unwrap_or(870).min(2500);
-    let mut c = ssh(&host);
-    if destination(&host).1.is_some() {
-        c.arg("--bridge-files");
+    let (_guard, mut r, mut w): (Box<dyn Send>, direct::Input, direct::Sink) = if native(&host) {
+        let (guard, r, w, _) = direct::dial(&host, &ticket, true, |_| false)?;
+        (Box::new(guard), r, w)
     } else {
-        c.arg(remote("desklink-media")).args(["files", &ticket]);
-    }
-    let mut p = Ssh(c.spawn()?);
-    let mut w = p.0.stdin.take().unwrap();
-    let mut r = p.0.stdout.take().unwrap();
+        let mut c = ssh(&host);
+        if destination(&host).1.is_some() {
+            c.arg("--bridge-files");
+        } else {
+            c.arg(remote("desklink-media")).args(["files", &ticket]);
+        }
+        let mut p = Ssh(c.spawn()?);
+        let w = p.0.stdin.take().unwrap();
+        let r = p.0.stdout.take().unwrap();
+        (Box::new(p), Box::new(r), Box::new(w))
+    };
     w.write_all(&key)?;
     w.write_all(&[if paths.is_some() { 1 } else { 2 }])?;
     w.write_all(&rate.to_be_bytes())?;
@@ -350,7 +380,8 @@ fn udp(
     auto: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
 ) -> Result<()> {
-    let addr = (udp_host(&host), port)
+    let name = direct::target(udp_host(&host))?.0;
+    let addr = (name.as_str(), port)
         .to_socket_addrs()?
         .next()
         .ok_or_else(|| anyhow::anyhow!("UDP 地址不可用"))?;
@@ -535,31 +566,83 @@ fn connect(
             let _ = ui.send(Update::Info(format!("正在连接 {host}")));
         }
         let ticket = format!("x870.{:08x}", u32::from_be_bytes(random()?));
-        #[cfg(not(target_os = "android"))]
-        let (p, r, out) = {
-            let mut cmd = ssh_session(&host, retry.is_some());
-            if destination(&host).1.is_some() {
-                cmd.arg("--bridge");
-            } else {
-                cmd.arg(remote("desklink-video-session"))
-                    .args(["open", &ticket, "49215"]);
-            }
-            let mut p = Ssh(cmd.spawn()?);
-            let r = p.0.stdout.take().unwrap();
-            let out = output(p.0.stdin.take().unwrap());
-            (p, r, out)
-        };
-        // Android 由应用内 SSH 接管远端命令。每次重连都创建独立的双向管道。
-        #[cfg(target_os = "android")]
-        let (p, r, out) = {
-            let command = match destination(&host).1 {
-                Some(bin) => format!("{bin} --bridge"),
-                None => format!(
-                    "exec {} open {ticket} 49215",
-                    remote("desklink-video-session")
-                ),
+        let (p, r, out): (Box<dyn Send>, direct::Input, Output) = if native(&host) {
+            let pipe = direct::dial(&host, &ticket, false, |code| {
+                if retry.is_some() || state.options.probe > 0 {
+                    return false;
+                }
+                let (tx, rx) = mpsc::channel();
+                let _ = ui.send(Update::Pair(
+                    format!(
+                        "主机 {host} · 配对码 {code}\n请核对主机显示的配对码，仅在两端一致时允许。"
+                    ),
+                    tx,
+                ));
+                rx.recv_timeout(Duration::from_secs(55)).unwrap_or(false)
+            });
+            let (guard, reader, writer, platform) = match pipe {
+                Ok(pipe) => pipe,
+                Err(e)
+                    if retry.is_some()
+                        && (e.downcast_ref::<std::io::Error>().is_some()
+                            || e.to_string().starts_with("直连失败")) =>
+                {
+                    continue
+                }
+                Err(_) if retry.is_none() && !targets.as_slice().is_empty() => continue,
+                Err(e) => return Err(e),
             };
-            crate::android::channel(&ui, command)?
+            let name = match platform {
+                1 => "Linux",
+                2 => "Windows",
+                _ => "macOS",
+            };
+            let _ = ui.send(Update::Info(format!("直连 · {name}")));
+            #[cfg(target_os = "macos")]
+            let _ = ui.send(Update::Target(match platform {
+                2 => format!("win://{host}"),
+                3 => format!("mac://{host}"),
+                _ => host.clone(),
+            }));
+            #[cfg(target_os = "android")]
+            let _ = ui.send(Update::Platform(platform == 1));
+            if platform != 1 {
+                state.options.mode = "keep".into();
+            }
+            // 每条控制消息末尾都会 flush，将长度、类型和载荷合为一次认证写入。
+            (
+                Box::new(guard),
+                reader,
+                output(std::io::BufWriter::with_capacity(4096, writer)),
+            )
+        } else {
+            #[cfg(not(target_os = "android"))]
+            let (p, r, out) = {
+                let mut cmd = ssh_session(&host, retry.is_some());
+                if destination(&host).1.is_some() {
+                    cmd.arg("--bridge");
+                } else {
+                    cmd.arg(remote("desklink-video-session"))
+                        .args(["open", &ticket, "49215"]);
+                }
+                let mut p = Ssh(cmd.spawn()?);
+                let r = p.0.stdout.take().unwrap();
+                let out = output(p.0.stdin.take().unwrap());
+                (p, r, out)
+            };
+            // Android 由应用内 SSH 接管远端命令。每次重连都创建独立的双向管道。
+            #[cfg(target_os = "android")]
+            let (p, r, out) = {
+                let command = match destination(&host).1 {
+                    Some(bin) => format!("{bin} --bridge"),
+                    None => format!(
+                        "exec {} open {ticket} 49215",
+                        remote("desklink-video-session")
+                    ),
+                };
+                crate::android::channel(&ui, command)?
+            };
+            (Box::new(p), Box::new(r), out)
         };
         let Ok((mut r, mut greeting)) = greet(r) else {
             continue;
@@ -623,9 +706,13 @@ fn connect(
         #[cfg(target_os = "android")]
         {
             // 文件授权只属于本次已验证的桌面，每次重连都换新。
-            let cmd = match destination(&host).1 {
-                Some(bin) => format!("{bin} --bridge-files"),
-                None => format!("exec {} files {ticket}", remote("desklink-media")),
+            let cmd = if native(&host) {
+                format!("direct:{ticket}")
+            } else {
+                match destination(&host).1 {
+                    Some(bin) => format!("{bin} --bridge-files"),
+                    None => format!("exec {} files {ticket}", remote("desklink-media")),
+                }
             };
             let _ = ui.send(Update::FileAccess(cmd, file_key));
         }
@@ -960,9 +1047,26 @@ fn probe(o: Options) -> Result<()> {
 }
 pub fn entry() -> i32 {
     let result = (|| -> Result<()> {
+        #[cfg(not(target_os = "android"))]
+        match std::env::args().nth(1).as_deref() {
+            Some("--server" | "--pair") => {
+                let pair = std::env::args().nth(1).unwrap() == "--pair";
+                let port = std::env::args()
+                    .nth(2)
+                    .map(|v| v.parse::<u16>())
+                    .transpose()?
+                    .unwrap_or(direct::PORT);
+                ensure!(port > 0, "端口无效");
+                #[cfg(target_os = "linux")]
+                return direct::serve(port, pair);
+                #[cfg(any(windows, target_os = "macos"))]
+                return crate::portable::serve(port, pair);
+            }
+            Some("--forget-devices") => return direct::forget(),
+            _ => (),
+        }
         #[cfg(any(windows, target_os = "macos"))]
         match std::env::args().nth(1).as_deref() {
-            Some("--server") => return crate::portable::serve(),
             Some("--bridge") => return crate::portable::bridge(false),
             Some("--bridge-files") => return crate::portable::bridge(true),
             _ => (),
@@ -1003,7 +1107,15 @@ fn addresses() {
         hosts("box,[2001:db8::1],box,192.0.2.1").unwrap(),
         ["box", "2001:db8::1", "192.0.2.1"]
     );
+    assert_eq!(
+        hosts("host:49215,host:8080,[fd11::7]:1234,fd11::7").unwrap(),
+        ["host", "host:8080", "[fd11::7]:1234", "fd11::7"]
+    );
     for s in [
+        "host:0",
+        "host:65536",
+        "[fd11::5]:",
+        "host:abc",
         "-v",
         "a b",
         "1.2.3.456",

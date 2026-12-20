@@ -1,6 +1,7 @@
 #[cfg(target_os = "android")]
 #[path = "../client/android/bridge.rs"]
 mod android;
+mod direct;
 pub mod files;
 pub mod link;
 #[cfg(all(target_os = "linux", feature = "linux-gui"))]

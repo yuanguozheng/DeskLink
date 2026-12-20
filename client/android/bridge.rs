@@ -136,6 +136,11 @@ unsafe extern "C" fn dl_poll(s: &mut Session, meta: *mut i32) -> *const u8 {
                 ),
                 Update::Info(v) | Update::FilesDone(v) => (3, v.into_bytes()),
                 Update::Closed(v) => (4, v.into_bytes()),
+                Update::Pair(text, reply) => {
+                    s.busy = Some(reply);
+                    (12, text.into_bytes())
+                }
+                Update::Platform(linux) => (13, vec![linux as u8]),
                 Update::Busy(_, peer, reply) => {
                     s.busy = Some(reply);
                     (5, peer.into_bytes())
@@ -170,4 +175,37 @@ unsafe extern "C" fn dl_poll(s: &mut Session, meta: *mut i32) -> *const u8 {
 #[no_mangle]
 unsafe extern "C" fn dl_key_pending(s: &Session) -> i32 {
     s.client.frames.key_pending() as i32
+}
+
+// Android 使用应用私有目录，设备身份不依赖 HOME，也不写共享存储。
+#[no_mangle]
+unsafe extern "C" fn dl_directory(path: *const u8, n: usize) {
+    if let Ok(p) = std::str::from_utf8(slice::from_raw_parts(path, n)) {
+        let _ = crate::direct::ROOT.set(p.into());
+    }
+}
+
+// 将文件通道接回原有的 SAF 读写逻辑。任一端结束后唤醒另一端。
+#[no_mangle]
+unsafe extern "C" fn dl_files(spec: *const u8, n: usize) -> i32 {
+    fn start(data: &[u8]) -> Result<i32> {
+        let (host, ticket) = std::str::from_utf8(data)?
+            .split_once('\n')
+            .ok_or_else(|| anyhow::anyhow!("无效文件通道"))?;
+        let (guard, mut r, mut w, _) = crate::direct::dial(host, ticket, true, |_| false)?;
+        let (mut local, java) = UnixStream::pair()?;
+        let mut reader = local.try_clone()?;
+        let close = guard.0.try_clone()?;
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut reader, &mut w);
+            let _ = close.shutdown(Shutdown::Both);
+        });
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut r, &mut local);
+            let _ = local.shutdown(Shutdown::Both);
+            drop(guard);
+        });
+        Ok(java.into_raw_fd())
+    }
+    start(slice::from_raw_parts(spec, n)).unwrap_or(-1)
 }

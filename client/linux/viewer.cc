@@ -1,3 +1,4 @@
+#include <QProcess>
 #include "video.h"
 #include <QActionGroup>
 #include <QBuffer>
@@ -400,11 +401,10 @@ extern "C" const char *dl_init(const char *value, bool ask, int *options) {
     heading.setFont(font);
     layout.addWidget(&heading);
     QLineEdit host(QString::fromUtf8(value));
-    host.setPlaceholderText("用户名@主机、IP 或 SSH 别名");
+    host.setPlaceholderText("IP 或主机名，默认端口 49215");
     host.setClearButtonEnabled(true);
     layout.addWidget(&host);
-    QLabel tip("Linux 直接输入地址，Windows 加 win://，Mac 加 "
-               "mac://。\n可用逗号分隔多个候选地址。");
+    QLabel tip("自动识别平台。可输入 主机:端口 或 [IPv6]:端口。");
     tip.setWordWrap(true);
     layout.addWidget(&tip);
     QFormLayout form;
@@ -439,6 +439,24 @@ extern "C" const char *dl_init(const char *value, bool ask, int *options) {
                      &QDialog::accept);
     QObject::connect(&actions, &QDialogButtonBox::rejected, &dialog,
                      &QDialog::reject);
+    auto share = actions.addButton("共享本机", QDialogButtonBox::ActionRole);
+    QObject::connect(share, &QPushButton::clicked, &dialog, [&] {
+      QProcess server;
+      server.setProcessChannelMode(QProcess::ForwardedChannels);
+      server.start(QCoreApplication::applicationFilePath(), {"--pair"});
+      if (!server.waitForStarted() || server.waitForFinished(400)) {
+        QMessageBox::warning(&dialog, "DeskLink", "启动共享失败，请检查端口和运行环境。");
+        return;
+      }
+      QMessageBox stop(QMessageBox::Information, "DeskLink",
+          "共享本机 · TCP 49215\n前 120 秒允许新设备请求配对，请核对两端配对码。",
+          QMessageBox::Close, &dialog);
+      stop.button(QMessageBox::Close)->setText("停止共享");
+      QObject::connect(&server, &QProcess::finished, &stop, &QDialog::reject);
+      stop.exec();
+      server.terminate();
+      if (!server.waitForFinished(2000)) server.kill();
+    });
     layout.addWidget(&actions);
     host.setFocus();
     host.selectAll();
@@ -465,9 +483,9 @@ extern "C" void dl_error(const char *msg) {
   err.setTextFormat(Qt::PlainText);
   err.exec();
 }
-extern "C" bool dl_busy(const char *peer) {
+extern "C" bool dl_busy(const char *peer, bool pair) {
   QMessageBox q(QMessageBox::Question, "DeskLink",
-                QString("桌面正在由 %1 使用。断开旧连接并接管？")
+                pair ? QString::fromUtf8(peer) : QString("桌面正在由 %1 使用。断开旧连接并接管？")
                     .arg(QString::fromUtf8(peer)),
                 QMessageBox::Yes | QMessageBox::No, win);
   q.setTextFormat(Qt::PlainText);

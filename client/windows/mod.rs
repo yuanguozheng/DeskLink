@@ -385,11 +385,14 @@ pub fn run(mut o: Options) -> Result<()> {
     platform::init()?;
     if !o.direct {
         eprintln!(
-            "DeskLink · 输入目标（Linux 直接填地址，Windows 加 win://，Mac 加 mac://）\n默认 {}",
+            "DeskLink · 输入 IP 或主机名（可带端口），输入 /share 共享本机\n默认 {}",
             o.addr.trim()
         );
         let mut s = String::new();
         std::io::stdin().read_line(&mut s)?;
+        if s.trim() == "/share" {
+            return crate::portable::serve(crate::direct::PORT, true);
+        }
         if !s.trim().is_empty() {
             o.addr = s.trim().to_owned();
         }
@@ -455,6 +458,19 @@ pub fn run(mut o: Options) -> Result<()> {
                         bail!("{s}");
                     }
                     return Ok(());
+                }
+                Update::Pair(text, reply) => {
+                    let msg = wide(&text);
+                    let _ = reply.send(
+                        unsafe {
+                            MessageBoxW(
+                                hwnd,
+                                msg.as_ptr(),
+                                w!("DeskLink"),
+                                MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+                            )
+                        } == IDYES,
+                    );
                 }
                 Update::Busy(_, peer, reply) => {
                     let msg = wide(&format!("桌面正在由 {peer} 使用，断开旧连接并接管？"));

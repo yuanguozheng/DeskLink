@@ -114,12 +114,17 @@ fn local_auth(s: &mut TcpStream, key: &[u8; 32], role: Option<u8>) -> Result<u8>
         .map_err(|_| anyhow::anyhow!("local auth"))?;
     Ok(kind[0])
 }
-pub fn bridge(files: bool) -> Result<()> {
+pub(crate) fn local_stream(files: bool) -> Result<TcpStream> {
     let bytes = fs::read(endpoint()?).context("请在主机当前桌面启动 DeskLink Server")?;
     ensure!(bytes.len() == 34, "invalid endpoint");
     let mut s = TcpStream::connect(("127.0.0.1", be16(&bytes)))?;
     local_auth(&mut s, bytes[2..].try_into()?, Some(u8::from(files)))?;
     s.set_read_timeout(None)?;
+    s.set_nodelay(true)?;
+    Ok(s)
+}
+pub fn bridge(files: bool) -> Result<()> {
+    let mut s = local_stream(files)?;
     let mut wr = s.try_clone()?;
     thread::spawn(move || {
         let _ = std::io::copy(&mut std::io::stdin().lock(), &mut wr);
@@ -143,7 +148,7 @@ struct Owner {
 }
 type Slot = Arc<Mutex<Option<Arc<Owner>>>>;
 
-pub fn serve() -> Result<()> {
+pub fn serve(port: u16, pair: bool) -> Result<()> {
     platform::init()?;
     ensure!(
         video::ffmpeg()
@@ -173,7 +178,13 @@ pub fn serve() -> Result<()> {
     opt.open(&tmp)?
         .write_all(&[&listener.local_addr()?.port().to_be_bytes()[..], &key].concat())?;
     fs::rename(tmp, path)?;
-    eprintln!("DeskLink Server 已就绪 · 仅接受本机中继 · 关闭窗口停止共享");
+    // 回环中继同时供兼容模式使用，对外监听只接受已加密的 DeskLink 协议。
+    thread::spawn(move || {
+        if let Err(e) = crate::direct::serve(port, pair) {
+            eprintln!("DeskLink: {e}");
+            std::process::exit(1);
+        }
+    });
     let slot: Slot = Default::default();
     for socket in listener.incoming() {
         let mut s = socket?;

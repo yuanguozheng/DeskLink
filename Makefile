@@ -18,8 +18,6 @@ test-android:
 client:
 	bash scripts/build-macos.sh
 	python3 scripts/verify-macos.py
-	zsh -n dist/DeskLink/DeskLink.command
-	zsh -n dist/DeskLink/DeskLink-Server.command
 
 host: server grab session
 
@@ -74,8 +72,12 @@ windows:
 .PHONY: linux linux-client test-linux-client test-linux-gpu
 linux: host linux-client
 
-linux-client:
+linux-client: grab
 	bash scripts/build-linux-client.sh
+
+.PHONY: test-direct
+test-direct: host linux-client
+	bash scripts/test-session.sh --direct
 
 test-linux-client: host linux-client
 	bash scripts/test-session.sh --viewer

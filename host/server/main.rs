@@ -281,7 +281,7 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
     drop(audio);
     Ok(())
 }
-fn main() -> Result<()> {
+pub fn main() -> Result<()> {
     let a: Vec<_> = env::args().collect();
     if a.len() == 3 && a[1] == "files" {
         let t = &a[2];
@@ -291,7 +291,7 @@ fn main() -> Result<()> {
                 && t[5..].bytes().all(|b| b.is_ascii_hexdigit()),
             "bad ticket"
         );
-        let base = env::current_exe()?.parent().unwrap().to_owned();
+        let base = std::path::PathBuf::from(&a[0]).parent().unwrap().to_owned();
         let dir = Command::new(base.join("desklink-video-session"))
             .args(["path", t, "0"])
             .stdin(Stdio::null())

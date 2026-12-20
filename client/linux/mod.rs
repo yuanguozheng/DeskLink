@@ -26,7 +26,7 @@ extern "C" {
     fn dl_open(mode: *const c_char, sync: bool);
     fn dl_close();
     fn dl_next(args: *mut i32, buf: *mut *const u8, len: *mut usize) -> *const c_char;
-    fn dl_busy(peer: *const c_char) -> bool;
+    fn dl_busy(peer: *const c_char, pair: bool) -> bool;
     fn dl_title(text: *const c_char);
     fn dl_paste(data: *const u8, len: usize);
     fn dl_decoder() -> *mut c_void;
@@ -236,8 +236,11 @@ fn events(tx: &Sender<Action>, updates: &Receiver<Update>, mut sync: bool) -> Re
         }
         while let Ok(update) = updates.try_recv() {
             match update {
+                Update::Pair(text, reply) => {
+                    let _ = reply.send(unsafe { dl_busy(string(&text).as_ptr(), true) });
+                }
                 Update::Busy(_, peer, reply) => {
-                    let _ = reply.send(unsafe { dl_busy(string(&peer).as_ptr()) });
+                    let _ = reply.send(unsafe { dl_busy(string(&peer).as_ptr(), false) });
                 }
                 Update::Mode(c, n, udp) => {
                     mode = format!(
