@@ -28,7 +28,8 @@ public final class Main extends Activity {
     private CheckBox avc, tcp, sync;
     private TextView progress;
     private Session picking;
-    private Button key;
+    private Button key, deviceButton;
+    private boolean deviceKey, generating;
     private TextView error;
     private Uri identity;
     private AlertDialog dialog;
@@ -174,7 +175,7 @@ public final class Main extends Activity {
                         "选择 SSH 私钥（可选）",
                         false,
                         () -> {
-                            if (identity != null) {
+                            if (deviceKey || identity != null) {
                                 setKey(null);
                                 return;
                             }
@@ -184,7 +185,10 @@ public final class Main extends Activity {
                                             .setType("*/*"),
                                     1);
                         });
+        deviceButton = button("", false, this::showDeviceKey);
+        add(box, deviceButton, 8);
         add(box, key, 8);
+        useDevice(prefs.getBoolean("deviceKey", false));
         LinearLayout options = new LinearLayout(this);
         avc = new CheckBox(this);
         avc.setText("使用 H.264");
@@ -238,9 +242,88 @@ public final class Main extends Activity {
         }
     }
 
+    private void useDevice(boolean enabled) {
+        deviceKey = enabled;
+        identity = null;
+        password.setText("");
+        password.setVisibility(enabled ? View.GONE : View.VISIBLE);
+        password.setHint("密码");
+        deviceButton.setText(
+                enabled
+                        ? "本机密钥已启用 · 查看公钥"
+                        : prefs.getBoolean("generated", false)
+                                ? "使用本机密钥 · 查看公钥"
+                                : "生成并使用本机 SSH 密钥");
+        key.setText(enabled ? "改用密码或导入私钥" : "导入已有 SSH 私钥（可选）");
+    }
+
+    private void showDeviceKey() {
+        if (generating || session != null) return;
+        generating = true;
+        deviceButton.setText("正在读取或生成本机密钥…");
+        deviceButton.setEnabled(false);
+        key.setEnabled(false);
+        // 生成和读取可能涉及安全硬件，不阻塞界面。
+        new Thread(
+                        () -> {
+                            try {
+                                String line = DeviceKey.open(true).publicLine();
+                                runOnUiThread(
+                                        () -> {
+                                            if (isDestroyed() || isFinishing()) return;
+                                            generating = false;
+                                            deviceButton.setEnabled(true);
+                                            key.setEnabled(true);
+                                            prefs.edit()
+                                                    .putBoolean("generated", true)
+                                                    .putBoolean("deviceKey", true)
+                                                    .apply();
+                                            useDevice(true);
+                                            error.setVisibility(View.GONE);
+                                            new AlertDialog.Builder(this)
+                                                    .setTitle("本机 SSH 公钥")
+                                                    .setMessage(
+                                                            "首次连接请将下方整行公钥交给主机管理员，追加到目标账号的"
+                                                                + " ~/.ssh/authorized_keys。已授权可直接连接。清除应用数据或卸载后需重新授权。\n\n"
+                                                                    + line)
+                                                    .setPositiveButton(
+                                                            "复制公钥",
+                                                            (d, w) -> {
+                                                                getSystemService(
+                                                                                ClipboardManager
+                                                                                        .class)
+                                                                        .setPrimaryClip(
+                                                                                ClipData
+                                                                                        .newPlainText(
+                                                                                                "DeskLink"
+                                                                                                    + " SSH",
+                                                                                                line));
+                                                                toast("已复制公钥");
+                                                            })
+                                                    .setNegativeButton("关闭", null)
+                                                    .show();
+                                        });
+                            } catch (Exception e) {
+                                runOnUiThread(
+                                        () -> {
+                                            if (isDestroyed() || isFinishing()) return;
+                                            generating = false;
+                                            deviceButton.setEnabled(true);
+                                            key.setEnabled(true);
+                                            deviceButton.setText("重试本机 SSH 密钥");
+                                            toast("本机密钥不可用 · " + e.getClass().getSimpleName());
+                                        });
+                            }
+                        },
+                        "DeskLink-key")
+                .start();
+    }
+
     private void setKey(Uri uri) {
+        useDevice(false);
+        prefs.edit().putBoolean("deviceKey", false).apply();
         identity = uri;
-        key.setText(uri == null ? "选择 SSH 私钥（可选）" : "已选择私钥 · 点按移除");
+        if (uri != null) key.setText("已选择私钥 · 点按移除");
         password.setText("");
         password.setHint(uri == null ? "密码" : "私钥口令（若有）");
     }
@@ -271,8 +354,12 @@ public final class Main extends Activity {
             port.setError("1–65535");
             return;
         }
-        if (identity == null && password.length() == 0) {
-            password.setError("请输入密码或选择私钥");
+        if (generating) {
+            toast("请等待本机密钥生成");
+            return;
+        }
+        if (!deviceKey && identity == null && password.length() == 0) {
+            password.setError("请生成本机密钥、输入密码或导入私钥");
             return;
         }
         int platform = os.indexOfChild(os.findViewById(os.getCheckedRadioButtonId()));
@@ -293,6 +380,7 @@ public final class Main extends Activity {
                         p,
                         password.getText().toString(),
                         identity,
+                        deviceKey,
                         (avc.isChecked() ? 1 : 0)
                                 | (tcp.isChecked() ? 2 : 0)
                                 | (sync.isChecked() ? 4 : 0),

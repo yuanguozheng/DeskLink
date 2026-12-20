@@ -69,6 +69,7 @@ final class Session extends Thread {
     private final String prefix, host, user;
     private final int port, flags, rate;
     private final Uri identity;
+    private final boolean deviceKey;
     private final byte[] secret;
     private final JSch ssh = new JSch();
     private volatile com.jcraft.jsch.Session link;
@@ -98,6 +99,7 @@ final class Session extends Thread {
             int port,
             String password,
             Uri identity,
+            boolean deviceKey,
             int flags,
             int rate) {
         super("DeskLink");
@@ -110,6 +112,7 @@ final class Session extends Thread {
         this.flags = flags;
         this.rate = rate;
         this.identity = identity;
+        this.deviceKey = deviceKey;
         secret = password.getBytes(UTF_8);
         decoder = new Decoder(this);
         clipboard = new ClipboardSync(ui, this, (flags & 4) != 0);
@@ -284,6 +287,10 @@ final class Session extends Thread {
     }
 
     private void loadKey() throws Exception {
+        if (deviceKey) {
+            ssh.addIdentity(DeviceKey.open(false), null);
+            return;
+        }
         if (identity == null) return;
         try (InputStream in = ui.getContentResolver().openInputStream(identity)) {
             if (in == null) throw new IOException("无法读取私钥");
@@ -308,8 +315,10 @@ final class Session extends Thread {
         com.jcraft.jsch.Session next = ssh.getSession(user, host, port);
         if (stopped) throw new InterruptedException();
         next.setConfig("StrictHostKeyChecking", "yes");
-        next.setConfig("PreferredAuthentications", identity == null ? "password" : "publickey");
-        if (identity == null) next.setPassword(secret.clone());
+        next.setConfig(
+                "PreferredAuthentications",
+                !deviceKey && identity == null ? "password" : "publickey");
+        if (!deviceKey && identity == null) next.setPassword(secret.clone());
         next.setServerAliveInterval(5000);
         next.setServerAliveCountMax(3);
         return next;
@@ -469,10 +478,20 @@ final class Session extends Thread {
                 }
             }
         } catch (Exception | LinkageError e) {
-            reason =
-                    trustError != null
-                            ? trustError
-                            : "连接失败 · " + e.getClass().getSimpleName() + " · " + e.getMessage();
+            if (trustError == null
+                    && e instanceof JSchException
+                    && "Auth fail for methods 'publickey'".equals(e.getMessage())) {
+                reason =
+                        deviceKey
+                                ? "本机密钥未通过验证，请核对用户名并在主机授权本机公钥。"
+                                : identity == null
+                                        ? "主机只接受公钥，请生成本机密钥并授权，或导入已有私钥。"
+                                        : "私钥未通过验证，请核对用户名和主机已授权的公钥。";
+            } else
+                reason =
+                        trustError != null
+                                ? trustError
+                                : "连接失败 · " + e.getClass().getSimpleName() + " · " + e.getMessage();
         } finally {
             String result = reason;
             long tx;
