@@ -27,6 +27,7 @@ public final class Main extends Activity {
     private RadioGroup os;
     private CheckBox avc, tcp, sync;
     private TextView progress;
+    TextView recovery;
     private Session picking;
     private Button key, deviceButton;
     private boolean deviceKey, generating;
@@ -36,7 +37,7 @@ public final class Main extends Activity {
     SharedPreferences prefs;
     Session session;
     Screen screen;
-    private Viewport viewport;
+    Viewport viewport;
     TextView status;
 
     int dp(int n) {
@@ -208,7 +209,7 @@ public final class Main extends Activity {
         error.setVisibility(View.GONE);
         add(box, error, 10);
         add(box, button("连接桌面", true, this::connect), 18);
-        add(box, label("点按左键，长按右键，单指拖动。双指滚动或捏合缩放，放大后双指平移。", 13, MUTED), 15);
+        add(box, label("连接后点底栏「触屏」或「鼠标」切换操作方式。双指捏合缩放，在「控制」中调整画面比例。", 13, MUTED), 15);
         form.addView(box);
         root.addView(form, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER_HORIZONTAL));
         root.addOnLayoutChangeListener(
@@ -371,6 +372,8 @@ public final class Main extends Activity {
                 .putBoolean("avc", avc.isChecked())
                 .putBoolean("tcp", tcp.isChecked())
                 .apply();
+        boolean follow = platform == 0;
+        boolean portrait = root.getHeight() > root.getWidth();
         session =
                 new Session(
                         this,
@@ -383,18 +386,26 @@ public final class Main extends Activity {
                         deviceKey,
                         (avc.isChecked() ? 1 : 0)
                                 | (tcp.isChecked() ? 2 : 0)
-                                | (sync.isChecked() ? 4 : 0),
+                                | (sync.isChecked() ? 4 : 0)
+                                | (follow ? (portrait ? 8 : 16) : 0),
                         35);
         password.setText("");
         form.setVisibility(View.GONE);
         LinearLayout desktop = column();
         desktop.setBackgroundColor(0xff000000);
         screen = new Screen(this, session);
-        viewport = new Viewport(this, screen);
+        viewport = new Viewport(this, screen, session, follow, portrait);
         // 进度条浮在视频上，开始和结束传输时不改变 Surface 尺寸或触摸坐标。
         FrameLayout video = new FrameLayout(this);
         video.addView(viewport);
         desktop.addView(video, new LinearLayout.LayoutParams(-1, 0, 1));
+        // 竖屏时工具栏状态常在可视区外，重连进度独立显示，不改变视频尺寸。
+        recovery = label("", 14, MINT);
+        recovery.setGravity(Gravity.CENTER);
+        recovery.setPadding(dp(12), dp(8), dp(12), dp(8));
+        recovery.setBackgroundColor(0xe60b1421);
+        recovery.setVisibility(View.GONE);
+        video.addView(recovery, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
         progress = label("", 14, MINT);
         progress.setGravity(Gravity.CENTER);
         progress.setPadding(0, dp(6), 0, dp(6));
@@ -409,6 +420,15 @@ public final class Main extends Activity {
         tools.setGravity(Gravity.CENTER_VERTICAL);
         tools.setPadding(dp(6), dp(4), dp(6), dp(4));
         row(tools, button("断开", false, () -> disconnect("")), 0, 0);
+        Button inputMode = button(viewport.pad ? "鼠标" : "触屏", false, () -> {});
+        inputMode.setOnClickListener(
+                v -> {
+                    viewport.setPad(!viewport.pad);
+                    prefs.edit().putBoolean("pad", viewport.pad).apply();
+                    inputMode.setText(viewport.pad ? "鼠标" : "触屏");
+                    toast(viewport.pad ? "鼠标模式 · 滑动移动，长按拖拽，双指点按右键" : "触屏模式 · 点按定位，滑动拖拽，长按右键");
+                });
+        row(tools, inputMode, 0, 6);
         row(tools, button("输入", false, this::type), 0, 6);
         row(tools, button("按键", false, this::keys), 0, 6);
         row(tools, button("控制", false, this::controls), 0, 6);
@@ -548,7 +568,9 @@ public final class Main extends Activity {
             "仅 TCP",
             "还原本地缩放",
             session.clipboard.enabled() ? "关闭自动剪贴板同步" : "开启自动剪贴板同步",
-            "解码器"
+            "解码器",
+            viewport.fill ? "等比显示完整桌面" : "等比铺满窗口（裁边）",
+            viewport.follow ? "方向跟随窗口 · 已开启" : "方向跟随窗口 · 已关闭"
         };
         String[] commands = {
             "{\"Copy\":false}",
@@ -568,7 +590,13 @@ public final class Main extends Activity {
                         .setItems(
                                 names,
                                 (d, i) -> {
-                                    if (i == 12) {
+                                    if (i == 14) {
+                                        viewport.followWindow();
+                                    } else if (i == 13) {
+                                        viewport.toggleFill();
+                                    } else if (i == 3 || i == 4) {
+                                        viewport.manual(i == 4);
+                                    } else if (i == 12) {
                                         Session target = session;
                                         dialog =
                                                 new AlertDialog.Builder(this)
@@ -623,6 +651,7 @@ public final class Main extends Activity {
         screen = null;
         status = null;
         progress = null;
+        recovery = null;
         form.setVisibility(View.VISIBLE);
         error.setText(message);
         error.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
@@ -638,7 +667,7 @@ public final class Main extends Activity {
     @Override
     public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
-        if (!focus && screen != null) screen.reset();
+        if (!focus && viewport != null) viewport.resetInput();
         if (session != null) session.clipboard.focus(focus);
     }
 

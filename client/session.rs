@@ -506,12 +506,18 @@ fn connect(
     loop {
         if let Some(start) = retry {
             attempt += 1;
-            state.offline(Duration::from_secs(attempt.min(4)));
+            // Android 长时间切到后台后仍需恢复，断开按钮通过 Quit 立即唤醒等待。
+            let delay = if cfg!(target_os = "android") && start.elapsed() >= RETRY_WINDOW {
+                15
+            } else {
+                attempt.min(4)
+            };
+            state.offline(Duration::from_secs(delay));
             if state.quit {
                 return Ok(());
             }
             ensure!(
-                start.elapsed() < RETRY_WINDOW,
+                cfg!(target_os = "android") || start.elapsed() < RETRY_WINDOW,
                 "网络中断后 90 秒内未能恢复原桌面，请检查网络或已有连接"
             );
             eprintln!(
@@ -854,10 +860,14 @@ fn receive(
                 break;
             }
             let mut f = pending.pop_front().unwrap().frame;
-            last = Instant::now();
-            if last.duration_since(pulse) >= Duration::from_millis(500) {
-                pulse = last;
-                let _ = ui.send(Update::VideoActivity(f.m.id, last));
+            let now = Instant::now();
+            // Android 只有交给解码端的帧才能续期。持续收到缺少参考帧的 P 帧也必须超时重连。
+            if !cfg!(target_os = "android") {
+                last = now;
+            }
+            if now.duration_since(pulse) >= Duration::from_millis(500) {
+                pulse = now;
+                let _ = ui.send(Update::VideoActivity(f.m.id, now));
             }
             control(out, &Cmd::Ack(f.m.id))?;
             if needs_key && !f.m.key {
@@ -876,9 +886,10 @@ fn receive(
                 }
                 continue;
             }
-            f.arrived = last;
+            f.arrived = now;
             match frames.try_send(f) {
                 Ok(()) => {
+                    last = now;
                     if needs_key && !ready.swap(true, Ordering::AcqRel) && reconnecting {
                         eprintln!("reconnect ready frame={latest}");
                         let _ = ui.send(Update::Recovering(false));

@@ -80,6 +80,7 @@ final class Session extends Thread {
     private volatile boolean stopped;
     private volatile String trustError;
     private volatile boolean established;
+    private boolean recovering;
     final ClipboardSync clipboard;
     private byte[] grant;
     private Transfer transfer;
@@ -219,11 +220,19 @@ final class Session extends Thread {
     }
 
     void status(String text) {
-        post(() -> ui.status.setText(text));
+        post(
+                () -> {
+                    ui.status.setText(text);
+                    if (ui.recovery.isShown()) ui.recovery.setText(text);
+                });
     }
 
     void performance(boolean hardware, int fps) {
-        post(() -> ui.status.setText(mode + (hardware ? " · 硬解 " : " · 系统解码 ") + fps + " fps"));
+        post(
+                () -> {
+                    if (ready())
+                        ui.status.setText(mode + (hardware ? " · 硬解 " : " · 系统解码 ") + fps + " fps");
+                });
     }
 
     void videoSize(int w, int h) {
@@ -334,32 +343,57 @@ final class Session extends Thread {
     private void attach(int fd, String command) throws Exception {
         try (ParcelFileDescriptor socket = ParcelFileDescriptor.adoptFd(fd)) {
             if (exec != null) exec.disconnect();
-            if (!link.isConnected()) {
-                try {
-                    login();
-                } catch (JSchException e) {
-                    if (established
-                            && trustError == null
-                            && !String.valueOf(e.getMessage()).contains("Auth fail")) return;
-                    throw e;
-                }
+            if (link == null || !link.isConnected()) {
+                login();
             }
             exec = (ChannelExec) link.openChannel("exec");
             exec.setCommand(command);
-            exec.setInputStream(new ParcelFileDescriptor.AutoCloseInputStream(socket.dup()));
-            // 远端 EOF 必须同步关闭写半边，否则读半边仍持有 fd，重连会多等到看门狗超时。
-            exec.setOutputStream(
-                    new ParcelFileDescriptor.AutoCloseOutputStream(socket.dup()) {
-                        @Override
-                        public void close() throws IOException {
-                            try {
-                                Os.shutdown(getFD(), OsConstants.SHUT_WR);
-                            } catch (Exception ignored) {
+            // 通道尚未打开时 JSch 不一定关闭流。失败时主动关闭两份描述符，避免握手空等 15 秒。
+            InputStream inputPipe = new ParcelFileDescriptor.AutoCloseInputStream(socket.dup());
+            OutputStream outputPipe = null;
+            boolean opened = false;
+            try {
+                exec.setInputStream(inputPipe);
+                // 远端 EOF 必须同步关闭写半边，否则读半边仍持有 fd，重连会多等到看门狗超时。
+                outputPipe =
+                        new ParcelFileDescriptor.AutoCloseOutputStream(socket.dup()) {
+                            @Override
+                            public void close() throws IOException {
+                                try {
+                                    Os.shutdown(getFD(), OsConstants.SHUT_WR);
+                                } catch (Exception ignored) {
+                                }
+                                super.close();
                             }
-                            super.close();
-                        }
-                    });
-            exec.connect(8000);
+                        };
+                exec.setOutputStream(outputPipe);
+                exec.connect(8000);
+                opened = true;
+            } finally {
+                if (!opened) {
+                    try {
+                        if (outputPipe != null) outputPipe.close();
+                    } catch (IOException ignored) {
+                    }
+                    try {
+                        inputPipe.close();
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
+        } catch (JSchException e) {
+            String message = String.valueOf(e.getMessage());
+            if (!established
+                    || stopped
+                    || trustError != null
+                    || message.contains("Auth fail")
+                    || message.contains("Auth cancel")) throw e;
+            // 管道随 try 块关闭，Rust 的握手会收到 EOF 并退避。不能继续借用失效的 SSH。
+            android.util.Log.w("DeskLink", "SSH 重建失败，等待重试 · " + e.getClass().getSimpleName());
+            com.jcraft.jsch.Session stale = link;
+            exec = null;
+            link = null;
+            if (stale != null) stale.disconnect();
         }
     }
 
@@ -423,6 +457,12 @@ final class Session extends Thread {
                             meta[4] != 0,
                             meta[5] != 0,
                             meta[6]);
+                    // SSH 握手成功后仍可能等不到视频，收到关键帧后才结束恢复提示。
+                    if (recovering && meta[5] != 0) {
+                        recovering = false;
+                        android.util.Log.i("DeskLink", "video resumed");
+                        post(() -> ui.recovery.setVisibility(android.view.View.GONE));
+                    }
                     continue;
                 }
                 byte[] data = (byte[]) packet;
@@ -431,7 +471,8 @@ final class Session extends Thread {
                     continue;
                 }
                 if (meta[0] == 9) {
-                    android.util.Log.i("DeskLink", "session ready");
+                    android.util.Log.i("DeskLink", "SSH session ready");
+                    if (recovering) status("已连接，等待视频关键帧…");
                     post(() -> access(data));
                     continue;
                 }
@@ -468,10 +509,14 @@ final class Session extends Thread {
                                                 yes -> command(yes ? "yes" : "no")));
                         break;
                     case 11:
+                        recovering = true;
                         android.util.Log.i("DeskLink", "session recovering");
                         post(
                                 () -> {
+                                    ui.viewport.resetInput();
                                     access(null);
+                                    ui.recovery.setText(text);
+                                    ui.recovery.setVisibility(android.view.View.VISIBLE);
                                     ui.status.setText(text);
                                 });
                         break;

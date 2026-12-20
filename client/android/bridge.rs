@@ -38,7 +38,12 @@ unsafe extern "C" fn dl_open(addr: *const u8, n: usize, flags: i32, rate: u8) ->
     let addr = String::from_utf8_lossy(slice::from_raw_parts(addr, n)).into_owned();
     let client = Client::open(Options {
         addr,
-        mode: "keep".into(),
+        mode: match flags & 24 {
+            8 => "portrait",
+            16 => "landscape",
+            _ => "keep",
+        }
+        .into(),
         codec: if flags & 1 == 0 { "hevc" } else { "fast" }.into(),
         tcp: flags & 2 != 0,
         limit: rate,

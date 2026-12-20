@@ -7,7 +7,7 @@ final class Screen extends SurfaceView implements SurfaceHolder.Callback {
     private final GestureDetector gestures;
     private final float step;
     private float previousY, wheel;
-    private boolean dragging, scrolling, right, resume;
+    private boolean dragging, scrolling, right, resume, touching;
     private int w = 16, h = 9;
 
     Screen(Main ui, Session session) {
@@ -25,7 +25,7 @@ final class Screen extends SurfaceView implements SurfaceHolder.Callback {
                             }
 
                             public void onLongPress(MotionEvent e) {
-                                if (dragging || scrolling || !isShown()) return;
+                                if (!touching || dragging || scrolling || !isShown()) return;
                                 click(e, 3);
                                 right = true;
                                 performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
@@ -88,7 +88,7 @@ final class Screen extends SurfaceView implements SurfaceHolder.Callback {
     }
 
     void reset() {
-        dragging = scrolling = right = false;
+        touching = dragging = scrolling = right = false;
         session.releaseInput();
     }
 
@@ -124,6 +124,7 @@ final class Screen extends SurfaceView implements SurfaceHolder.Callback {
             return true;
         }
         if (action == MotionEvent.ACTION_DOWN) {
+            touching = true;
             scrolling = dragging = right = false;
         }
         gestures.onTouchEvent(e);
@@ -141,6 +142,7 @@ final class Screen extends SurfaceView implements SurfaceHolder.Callback {
                 wheel -= Math.copySign(step, wheel);
             }
         } else if (action == MotionEvent.ACTION_UP) {
+            touching = false;
             if (dragging) mouse(e, 1, false);
             else if (!scrolling && !right) click(e, 1);
             dragging = false;
