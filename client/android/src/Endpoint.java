@@ -7,11 +7,7 @@ import java.util.Locale;
 // 裸 IPv6 始终视为完整地址，显式端口使用 [IPv6]:port，避免误截最后一段。
 record Endpoint(String host, int port) {
     static Endpoint parse(String input) {
-        return parse(input, 49215);
-    }
-
-    static Endpoint parse(String input, int fallback) {
-        String s = input.trim(), host = s, port = String.valueOf(fallback);
+        String s = input.trim(), host = s, port = "49215";
         if (s.startsWith("[")) {
             int end = s.indexOf(']');
             if (end < 2 || !s.substring(1, end).contains(":")) return null;
@@ -50,19 +46,4 @@ record Endpoint(String host, int port) {
         return (host.contains(":") ? "[" + host + "]" : host) + ":" + port;
     }
 
-    String profile() {
-        return "login:" + address() + "/";
-    }
-
-    static String platform(String banner, String output) {
-        if (banner.contains("OpenSSH_for_Windows")) return "win://";
-        for (String line : output.split("\\R")) {
-            String os = line.trim();
-            if (os.equals("Linux")) return "";
-            if (os.equals("Darwin")) return "mac://";
-            if (os.startsWith("MINGW") || os.startsWith("MSYS") || os.startsWith("CYGWIN"))
-                return "win://";
-        }
-        return null;
-    }
 }

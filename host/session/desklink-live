@@ -97,12 +97,25 @@ def apply(ticket, mode):
         if mode == "keep":
             write_state(ticket, None, None)
             return
-        original = query()
+        # 多屏或虚拟输出可能无法安全旋转，保留当前布局仍可继续采集。
+        try:
+            original = query()
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            log(f"orientation=keep reason={type(error).__name__}")
+            write_state(ticket, None, None)
+            return
         after = target(original, mode)
         log(f"request={mode} from={original[3]} to={after[3]}")
         write_state(ticket, original, after)
         if original != after:
-            rotate(after)
+            try:
+                rotate(after)
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                # 只有确认显示器完全未变才放弃旋转，否则保留恢复记录并终止。
+                if query() != original:
+                    raise
+                log("orientation=keep reason=rotation_unsupported")
+                write_state(ticket, original, original)
 
 
 def restore():

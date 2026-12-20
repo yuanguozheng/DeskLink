@@ -35,7 +35,7 @@ Mac 客户端针对 macOS 13 及以上 Apple Silicon。Linux 上先添加 aarch6
 
 在 Mac 上输入 `alice@desktop.local`，或使用 `./DeskLink.app/Contents/MacOS/DeskLink --host alice@desktop.local`。省略用户名时默认使用直连。文件传输使用相同的 SSH 目标。UDP 直接解析主机地址，不读取 SSH 的 HostName 或跳板设置。IPv6 可以写成 `alice@[2001:db8::10]`。
 
-客户端没有内置服务器地址。`--host` 优先于 `DESKLINK_HOSTS` 和 `DESKLINK_HOST`。未指定时，连接窗口从客户端目录里的 `desklink-hosts.txt` 读取地址。文件中每行一个地址，`#` 后的内容会被忽略。使用 `--connect` 可跳过窗口，直接连接已配置的地址。
+客户端没有内置服务器地址。`--host` 优先于 `DESKLINK_HOSTS` 和 `DESKLINK_HOST`。未指定时，连接窗口从本地配对记录中预填最近认证的直连地址。启动窗口不会自动发起连接。
 
 2.1 与 2.0 可以建立基本连接。接管确认和 4K H.265 五列并行编码要求两端都升级到 2.1。1.x 与 2.x 使用不同协议，不能互连。两个版本可以同时安装，切换前先退出正在使用的客户端。部分旧环境变量、会话锁和视频标记保留了早期的 `X870` 命名，以兼容旧版设置和协议。
 

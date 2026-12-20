@@ -85,7 +85,7 @@ pub fn hosts(list: &str) -> Result<Vec<String>> {
             h.matches('.').count() == 3 && h.bytes().all(|b| b.is_ascii_digit() || b == b'.');
         ensure!(
             h.len() <= 255 && (ip || (!numeric && valid(h))),
-            "请输入有效的 IP、主机名或 SSH 别名"
+            "请输入有效的 IP 或主机名"
         );
         let target = match destination.split_once('@') {
             Some((user, _)) => format!("{user}@{h}"),
@@ -123,18 +123,11 @@ pub struct Options {
 }
 impl Options {
     pub fn parse() -> Result<Self> {
-        let exe = std::env::current_exe()?;
-        let mut base = exe.parent().unwrap();
-        if base.ends_with("MacOS") {
-            base = base.ancestors().nth(3).unwrap_or(base)
-        }
         let configured = ["DESKLINK_HOSTS", "DESKLINK_HOST", "X870_HOSTS", "X870_HOST"]
             .iter()
             .find_map(|k| std::env::var(k).ok().filter(|s| !s.is_empty()));
         let direct = configured.is_some();
-        let addr = configured.unwrap_or_else(|| {
-            std::fs::read_to_string(base.join("desklink-hosts.txt")).unwrap_or_default()
-        });
+        let addr = configured.unwrap_or_default();
         let rate = setting("MBPS");
         let limit = if rate.is_empty() { 75 } else { rate.parse()? };
         ensure!((8..=160).contains(&limit), "码率范围 8–160 Mbps");
@@ -178,6 +171,10 @@ impl Options {
         }
         if o.direct {
             hosts(&o.addr)?;
+        }
+        #[cfg(not(target_os = "android"))]
+        if !o.direct {
+            o.addr = direct::recent().unwrap_or_default();
         }
         Ok(o)
     }
@@ -559,7 +556,7 @@ fn connect(
         } else {
             host = targets
                 .next()
-                .context("无法连接，请检查 SSH、DeskLink 安装路径和主机桌面是否就绪")?;
+                .context("无法连接，请检查主机地址、端口和共享状态")?;
             #[cfg(target_os = "macos")]
             let _ = ui.send(Update::Target(host.clone()));
             #[cfg(not(target_os = "macos"))]
@@ -1045,12 +1042,39 @@ fn probe(o: Options) -> Result<()> {
     let _ = client.updates.recv_timeout(Duration::from_millis(300));
     Ok(())
 }
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn start_sharing() -> Result<Child> {
+    let mut cmd = Command::new(std::env::current_exe()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd
+        .arg("--pair-ui")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut pipe = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = [0; 6];
+        let _ = tx.send(pipe.read_exact(&mut buf).is_ok() && &buf == b"READY\n");
+    });
+    if rx.recv_timeout(Duration::from_secs(6)) != Ok(true) {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("启动共享失败，请检查端口 49215、已有共享和包内 FFmpeg");
+    }
+    Ok(child)
+}
+
 pub fn entry() -> i32 {
     let result = (|| -> Result<()> {
         #[cfg(not(target_os = "android"))]
         match std::env::args().nth(1).as_deref() {
-            Some("--server" | "--pair") => {
-                let pair = std::env::args().nth(1).unwrap() == "--pair";
+            Some("--server" | "--pair" | "--pair-ui") => {
+                let pair = std::env::args().nth(1).unwrap() != "--server";
                 let port = std::env::args()
                     .nth(2)
                     .map(|v| v.parse::<u16>())

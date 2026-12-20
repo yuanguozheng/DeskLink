@@ -5,7 +5,11 @@ umask 077
 test ! -e /tmp/.X11-unix/X186
 lab=$(mktemp -d /var/tmp/desklink-test.XXXXXXXX)
 trap 'rm -r -- "$lab"' EXIT
-cp dist/linux/desklink-{media,share,grab,video-session,live} "$lab/"
+if [[ "${1:-}" == --direct ]]; then
+    cp dist/linux-client/DeskLink/runtime/desklink-{live,video-session,share} "$lab/"
+else
+    cp dist/linux/desklink-{media,share,grab,video-session,live} "$lab/"
+fi
 sed -i 's|^RUNTIME = .*|RUNTIME = Path(os.environ["HOME"])|' "$lab/desklink-live"
 mkdir "$lab/x870-orientation"
 # Simulate only the user's file selection, using the same isolated home on both sides.

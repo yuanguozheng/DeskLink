@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::bail;
 #[cfg(target_os = "macos")]
 use std::process::Command;
 #[cfg(target_os = "linux")]
@@ -181,6 +182,17 @@ pub fn serve(port: u16, pair: bool) -> Result<()> {
         [v4, v6].into_iter().flatten().collect()
     };
     ensure!(!listeners.is_empty(), "无法监听端口 {port}");
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--pair-ui")) {
+        // 只有监听成功才通知启动窗口。窗口意外退出时管道 EOF，不能遗留无人看管的共享。
+        thread::spawn(|| {
+            let mut byte = [0];
+            let _ = io::stdin().read(&mut byte);
+            std::process::exit(0);
+        });
+        let mut ready = io::stdout().lock();
+        ready.write_all(b"READY\n")?;
+        ready.flush()?;
+    }
     let until = Instant::now() + Duration::from_secs(if pair { 120 } else { 0 });
     eprintln!(
         "DeskLink · TCP {port} · {} · 关闭进程停止共享",

@@ -1,4 +1,5 @@
 //! Win32 viewer. Decode runs off the message thread, with one latest image.
+mod chooser;
 pub(crate) mod platform;
 use crate::{
     portable::video::{ffmpeg, Process},
@@ -383,19 +384,8 @@ fn input(hwnd: HWND, m: &MSG) -> bool {
 }
 pub fn run(mut o: Options) -> Result<()> {
     platform::init()?;
-    if !o.direct {
-        eprintln!(
-            "DeskLink · 输入 IP 或主机名（可带端口），输入 /share 共享本机\n默认 {}",
-            o.addr.trim()
-        );
-        let mut s = String::new();
-        std::io::stdin().read_line(&mut s)?;
-        if s.trim() == "/share" {
-            return crate::portable::serve(crate::direct::PORT, true);
-        }
-        if !s.trim().is_empty() {
-            o.addr = s.trim().to_owned();
-        }
+    if !o.direct && !chooser::choose(&mut o.addr)? {
+        return Ok(());
     }
     hosts(&o.addr)?;
     // Give the decoder ordinary full frames; it has no Metal row restoration.

@@ -67,7 +67,8 @@ fn session() {
     let mut server = launch();
     let c = Client::open(Options {
         addr: addr.clone(),
-        mode: "keep".into(),
+        // Xvfb 无可旋转输出，自动请求竖屏时仍应出画并能重连。
+        mode: if server.is_some() { "portrait" } else { "keep" }.into(),
         codec: "hevc".into(),
         limit: 75,
         tcp: false,

@@ -1,6 +1,6 @@
 //! 直连只传桌面和文件协议。使用 Noise XX 双向认证，未授权时绝不启动桌面进程。
 use crate::wire::random;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -43,6 +43,8 @@ struct Devices {
     secret: Key,
     hosts: BTreeMap<String, Key>,
     clients: BTreeSet<Key>,
+    #[serde(default)]
+    last: Option<String>,
 }
 static LOCK: Mutex<()> = Mutex::new(());
 #[cfg(target_os = "android")]
@@ -86,6 +88,7 @@ impl Devices {
                 let d = Self {
                     secret: random()?,
                     hosts: Default::default(),
+                    last: None,
                     clients: Default::default(),
                 };
                 d.save(path, true)?;
@@ -124,7 +127,29 @@ pub fn forget() -> Result<()> {
     let mut d = Devices::load(&p)?;
     d.clients.clear();
     d.hosts.clear();
+    d.last = None;
     d.save(&p, false)
+}
+
+// 只从已认证的主机中预填地址，启动不会自动发起连接。
+#[cfg(not(target_os = "android"))]
+pub fn recent() -> Option<String> {
+    let d: Devices = serde_json::from_slice(&fs::read(path().ok()?).ok()?).ok()?;
+    recent_address(d)
+}
+#[cfg(not(target_os = "android"))]
+fn recent_address(d: Devices) -> Option<String> {
+    let id = d.last?;
+    d.hosts.get(&id)?;
+    let (name, port) = id.strip_prefix('[')?.split_once("]:")?;
+    let port = port.parse::<u16>().ok()?;
+    Some(if port == PORT {
+        name.to_owned()
+    } else if name.contains(':') {
+        id
+    } else {
+        format!("{name}:{port}")
+    })
 }
 
 // 只在处理一条记录时共享 Noise 状态，阻塞读写不会持锁。
@@ -268,9 +293,12 @@ impl Session {
         if let Some(addr) = host {
             if let Some(old) = d.hosts.get(addr) {
                 ensure!(*old == self.peer, "主机身份已改变，已拒绝连接");
-                return Ok(true);
+                if !add || d.last.as_deref() == Some(addr) {
+                    return Ok(true);
+                }
             }
             if add {
+                d.last = Some(addr.to_owned());
                 d.hosts.insert(addr.to_owned(), self.peer);
             }
         } else {
@@ -337,7 +365,7 @@ fn client(
     let mut ok = [0];
     s.r.read_exact(&mut ok)?;
     ensure!(ok == [1], "主机未确认配对");
-    if !known {
+    if !known || (!files && !cfg!(target_os = "android")) {
         s.trust(p, Some(id), true)?;
     }
     s.r.tcp.set_read_timeout(if files {
@@ -358,6 +386,32 @@ pub use listener::serve;
 mod tests {
     use super::*;
     use std::{net::TcpListener, thread};
+
+    #[test]
+    fn recent_requires_paired_address() {
+        for (id, expected) in [
+            ("[lab]:49215", "lab"),
+            ("[192.0.2.1]:50001", "192.0.2.1:50001"),
+            ("[fd11::5]:49215", "fd11::5"),
+            ("[fd11::5]:50001", "[fd11::5]:50001"),
+        ] {
+            let mut d = Devices {
+                secret: [1; 32],
+                hosts: BTreeMap::new(),
+                clients: BTreeSet::new(),
+                last: Some(id.to_owned()),
+            };
+            d.hosts.insert(id.to_owned(), [2; 32]);
+            assert_eq!(recent_address(d).as_deref(), Some(expected));
+        }
+        let d = Devices {
+            secret: [1; 32],
+            hosts: BTreeMap::new(),
+            clients: BTreeSet::new(),
+            last: Some("[old]:49215".into()),
+        };
+        assert!(recent_address(d).is_none());
+    }
 
     #[test]
     fn pair_reconnect_transfer_and_refuse_changed_identity() -> Result<()> {

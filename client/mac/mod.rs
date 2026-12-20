@@ -146,14 +146,7 @@ fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
             1000 => (),
             1002 => {
                 let result = (|| -> Result<()> {
-                    let mut child = std::process::Command::new(std::env::current_exe()?)
-                        .arg("--pair")
-                        .spawn()?;
-                    std::thread::sleep(Duration::from_millis(350));
-                    anyhow::ensure!(
-                        child.try_wait()?.is_none(),
-                        "主机启动失败，请检查权限、FFmpeg 和端口"
-                    );
+                    let mut child = crate::session::start_sharing()?;
                     let panel = Owned(new("NSAlert"));
                     say!(panel.0, "setMessageText:", ns("共享本机 · TCP 49215"));
                     say!(

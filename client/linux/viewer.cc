@@ -442,9 +442,12 @@ extern "C" const char *dl_init(const char *value, bool ask, int *options) {
     auto share = actions.addButton("共享本机", QDialogButtonBox::ActionRole);
     QObject::connect(share, &QPushButton::clicked, &dialog, [&] {
       QProcess server;
-      server.setProcessChannelMode(QProcess::ForwardedChannels);
-      server.start(QCoreApplication::applicationFilePath(), {"--pair"});
-      if (!server.waitForStarted() || server.waitForFinished(400)) {
+      server.setProcessChannelMode(QProcess::ForwardedErrorChannel);
+      server.start(QCoreApplication::applicationFilePath(), {"--pair-ui"});
+      if (!server.waitForStarted(3000) || !server.waitForReadyRead(6000) ||
+          server.readLine() != "READY\n") {
+        server.kill();
+        server.waitForFinished(1000);
         QMessageBox::warning(&dialog, "DeskLink", "启动共享失败，请检查端口和运行环境。");
         return;
       }

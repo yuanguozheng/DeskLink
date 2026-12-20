@@ -12,14 +12,13 @@ import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 
-import com.jcraft.jsch.ChannelExec;
 
 import java.io.*;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.List;
 
-// 单独的 SSH 连接，不与视频、键鼠争用同一条可靠字节流。使用 DeskLink 的大端文件协议。
+// 独立的加密连接，不与视频、键鼠争用同一条可靠字节流。使用 DeskLink 的大端文件协议。
 final class Transfer extends Thread {
     private static final int RATE = 80;
     private final Session owner;
@@ -27,7 +26,6 @@ final class Transfer extends Thread {
     private final List<Uri> upload;
     private final byte[] token;
     private final String command;
-    private volatile com.jcraft.jsch.Session link;
     private volatile boolean cancelled;
     private volatile ParcelFileDescriptor direct;
 
@@ -56,8 +54,6 @@ final class Transfer extends Thread {
         cancelled = true;
         interrupt();
         closeDirect();
-        com.jcraft.jsch.Session s = link;
-        if (s != null) new Thread(s::disconnect, "DeskLink-stop-files").start();
     }
 
     private void check() throws IOException {
@@ -216,18 +212,7 @@ final class Transfer extends Thread {
                 direct = ParcelFileDescriptor.adoptFd(fd);
                 source = new FileInputStream(direct.getFileDescriptor());
                 sink = new FileOutputStream(direct.getFileDescriptor());
-            } else {
-                link = owner.newLink();
-                check();
-                link.connect(10000);
-                check();
-                link.setConfig("max_input_buffer_size", "2097152");
-                ChannelExec channel = (ChannelExec) link.openChannel("exec");
-                channel.setCommand(command);
-                source = channel.getInputStream();
-                sink = channel.getOutputStream();
-                channel.connect(8000);
-            }
+            } else throw new IOException("文件通道无效");
             DataInputStream in = new DataInputStream(new BufferedInputStream(source, 65536));
             DataOutputStream out = new DataOutputStream(new BufferedOutputStream(sink, 65536));
             check();
@@ -254,7 +239,6 @@ final class Transfer extends Thread {
         } finally {
             closeDirect();
             Arrays.fill(token, (byte) 0);
-            if (link != null) link.disconnect();
         }
         owner.fileDone(this, result);
     }

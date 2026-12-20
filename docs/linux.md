@@ -12,7 +12,7 @@
 | Windows x64 | `win://alice@pc.local` |
 | Apple Silicon Mac | `mac://alice@macbook.local` |
 
-可输入 IP、域名、SSH 别名，多个地址用逗号分隔。也可将常用地址逐行填入程序旁的 desklink-hosts.txt。Windows 和 Mac 主机需要先在本地图形桌面启动 DeskLink Server。Linux 主机由 SSH 按需启动。已占用的连接会询问是否接管。
+可输入 IP 或域名，同一台主机的多个地址用逗号分隔。先在被控机点击「共享本机」。已占用的连接会询问是否接管。Linux 多屏或虚拟屏无法安全旋转时，保留当前布局继续采集。
 
 ```sh
 ./desklink --host alice@workstation.local

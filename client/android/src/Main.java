@@ -19,25 +19,15 @@ public final class Main extends Activity {
             MINT = 0xff69e3c8,
             INK = 0xfff2f7ff,
             MUTED = 0xffa7b9d0;
-    private static final String[] SYSTEM = {"自动", "Linux", "Windows", "macOS"},
-            PREFIX = {null, "", "win://", "mac://"};
     private FrameLayout root;
     private ScrollView form;
-    private EditText address, user, password;
-    private LinearLayout settings;
-    private Button forget;
-    private CheckBox remember, legacySsh;
-    private LinearLayout loginBox;
-    private Endpoint selected;
-    private RadioGroup os;
+    private EditText address;
+    private LinearLayout settings, recent;
     private CheckBox avc, tcp, sync;
     private TextView progress;
     TextView recovery;
     private Session picking;
-    private Button key, deviceButton;
-    private boolean deviceKey, generating;
     private TextView error;
-    private Uri identity;
     private AlertDialog dialog;
     SharedPreferences prefs;
     Session session;
@@ -144,10 +134,7 @@ public final class Main extends Activity {
         add(box, label("连接远程桌面", 21, INK), 24);
         int plain = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
         add(box, label("IP 或主机名 · 直连默认端口 49215", 14, MUTED), 16);
-        String last = prefs.getString("host", "");
-        String initial = last.isEmpty() ? "" : new Endpoint(last,
-                Integer.parseInt(prefs.getString("port", "22"))).address();
-        if (prefs.getBoolean("direct", true)) initial = prefs.getString("directAddress", last);
+        String initial = prefs.getString("directAddress", "");
         address = field("主机名:端口 或 [IPv6]:端口", initial,
                 plain | InputType.TYPE_TEXT_VARIATION_URI);
         add(box, address, 8);
@@ -155,67 +142,20 @@ public final class Main extends Activity {
         error = label("", 14, 0xffffad9e);
         error.setVisibility(View.GONE);
         add(box, error, 10);
-        add(box, button("登录与高级设置", false, () -> settings.setVisibility(
+        recent = column();
+        add(box, recent, 8);
+        refreshRecent();
+        address.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_GO);
+        address.setOnEditorActionListener((v, action, event) -> {
+            if (action != android.view.inputmethod.EditorInfo.IME_ACTION_GO) return false;
+            connect();
+            return true;
+        });
+        add(box, button("画质、网络与剪贴板", false, () -> settings.setVisibility(
                 settings.isShown() ? View.GONE : View.VISIBLE)), 8);
         settings = column();
         settings.setVisibility(View.GONE);
         add(box, settings, 4);
-        legacySsh = new CheckBox(this);
-        legacySsh.setText("兼容旧版 SSH · 默认端口 22");
-        legacySsh.setChecked(!prefs.getBoolean("direct", true));
-        add(settings, legacySsh, 4);
-        loginBox = column();
-        add(settings, loginBox, 4);
-        user = field("用户名", prefs.getString("user", ""), plain);
-        password =
-                field("密码", "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        password.setSaveEnabled(false);
-        password.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-        add(loginBox, user, 8);
-        add(loginBox, password, 8);
-        key =
-                button(
-                        "选择 SSH 私钥（可选）",
-                        false,
-                        () -> {
-                            if (deviceKey || identity != null) {
-                                setKey(null);
-                                return;
-                            }
-                            startActivityForResult(
-                                    new Intent(Intent.ACTION_OPEN_DOCUMENT)
-                                            .addCategory(Intent.CATEGORY_OPENABLE)
-                                            .setType("*/*"),
-                                    1);
-                        });
-        deviceButton = button("", false, this::showDeviceKey);
-        add(loginBox, deviceButton, 8);
-        add(loginBox, key, 8);
-        remember = new CheckBox(this);
-        remember.setText("在此设备加密保存密码");
-        remember.setOnClickListener(v -> updatePassword());
-        add(loginBox, remember, 4);
-        forget = button("删除已保存的密码", false, () -> {
-            if (selected == null) return;
-            prefs.edit().remove(selected.profile() + "saved").apply();
-            remember.setChecked(false);
-            updatePassword();
-            toast("已删除此地址的密码");
-        });
-        add(loginBox, forget, 4);
-        add(loginBox, label("主机系统", 14, MUTED), 12);
-        os = new RadioGroup(this);
-        os.setOrientation(RadioGroup.HORIZONTAL);
-        for (String nameOfSystem : SYSTEM) {
-            RadioButton b = new RadioButton(this);
-            b.setId(View.generateViewId());
-            b.setText(nameOfSystem);
-            b.setTextColor(INK);
-            b.setTextSize(13);
-            b.setMinWidth(0);
-            os.addView(b, new RadioGroup.LayoutParams(-2, -2, 1));
-        }
-        add(loginBox, os, 4);
         LinearLayout options = new LinearLayout(this);
         avc = new CheckBox(this);
         avc.setText("使用 H.264");
@@ -231,29 +171,7 @@ public final class Main extends Activity {
         sync.setText("自动同步剪贴板 · 文本和 PNG");
         sync.setChecked(false);
         add(settings, sync, 6);
-        add(settings, button("连接桌面", true, this::connect), 12);
-        add(box, label("首次在主机选择「共享本机」，核对两端配对码。已配对设备可直接连接。旧版 SSH 可在设置中启用。", 13, MUTED), 15);
-        user.addTextChangedListener(new android.text.TextWatcher() {
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            public void onTextChanged(CharSequence s, int start, int before, int count) {}
-            public void afterTextChanged(android.text.Editable s) {
-                remember.setChecked(savedPassword());
-                updatePassword();
-            }
-        });
-        address.addTextChangedListener(new android.text.TextWatcher() {
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            public void onTextChanged(CharSequence s, int start, int before, int count) {}
-            public void afterTextChanged(android.text.Editable s) {
-                selectAddress();
-            }
-        });
-        legacySsh.setOnClickListener(v -> {
-            if (selected != null && selected.port() == (legacySsh.isChecked() ? 49215 : 22))
-                address.setText(selected.host());
-            selectAddress();
-        });
-        selectAddress();
+        add(box, label("首次连接请在主机选择「共享本机」，核对两端配对码。之后可直接连接。", 13, MUTED), 15);
         form.addView(box);
         root.addView(form, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER_HORIZONTAL));
         root.addOnLayoutChangeListener(
@@ -269,7 +187,6 @@ public final class Main extends Activity {
     @Override
     protected void onActivityResult(int request, int result, Intent intent) {
         super.onActivityResult(request, result, intent);
-        if (request == 1 && result == RESULT_OK && intent != null) setKey(intent.getData());
         if (request == 2) {
             Session target = picking;
             picking = null;
@@ -287,120 +204,39 @@ public final class Main extends Activity {
         }
     }
 
-    // 地址变化时清空未提交的凭据，不向新主机沿用上一个账号或密码。
-    private void selectAddress() {
-        loginBox.setVisibility(legacySsh.isChecked() ? View.VISIBLE : View.GONE);
-        selected = Endpoint.parse(value(address), legacySsh.isChecked() ? 22 : 49215);
-        String id = selected == null ? "invalid/" : selected.profile();
-        boolean legacy = selected != null && !prefs.contains(id + "user")
-                && selected.host().equals(prefs.getString("host", ""))
-                && String.valueOf(selected.port()).equals(prefs.getString("port", "22"));
-        user.setText(prefs.getString(id + "user", legacy ? prefs.getString("user", "") : ""));
-        int platform = prefs.getInt(id + "platform", 0);
-        os.check(os.getChildAt(platform).getId());
-        remember.setChecked(prefs.contains(id + "saved"));
-        useDevice(prefs.getBoolean(id + "device", legacy && prefs.getBoolean("deviceKey", false)));
-        error.setVisibility(View.GONE);
+    // 仅保存收到视频关键帧的主机。移除历史记录不改变已授权设备。
+    void rememberHost(String endpoint) {
+        ArrayList<String> list = history();
+        list.remove(endpoint);
+        list.add(0, endpoint);
+        if (list.size() > 4) list.remove(4);
+        prefs.edit().putString("recent", String.join(",", list))
+                .putString("directAddress", endpoint).apply();
     }
 
-    private boolean savedPassword() {
-        return selected != null && prefs.contains(selected.profile() + "saved")
-                && value(user).equals(prefs.getString(selected.profile() + "user", ""));
+    private ArrayList<String> history() {
+        ArrayList<String> list = new ArrayList<>();
+        for (String item : prefs.getString("recent", "").split(","))
+            if (Endpoint.parse(item) != null) list.add(item);
+        return list;
     }
 
-    private void updatePassword() {
-        boolean canSave = !deviceKey && identity == null;
-        remember.setVisibility(canSave ? View.VISIBLE : View.GONE);
-        forget.setVisibility(selected != null && prefs.contains(selected.profile() + "saved")
-                ? View.VISIBLE : View.GONE);
-        password.setHint(identity != null ? "私钥口令（若有）"
-                : savedPassword() && remember.isChecked() ? "已保存密码 · 留空使用" : "密码");
-    }
-
-    private void useDevice(boolean enabled) {
-        deviceKey = enabled;
-        identity = null;
-        password.setText("");
-        password.setVisibility(enabled ? View.GONE : View.VISIBLE);
-        updatePassword();
-        deviceButton.setText(
-                enabled
-                        ? "本机密钥已启用 · 查看公钥"
-                        : prefs.getBoolean("generated", false)
-                                ? "使用本机密钥 · 查看公钥"
-                                : "生成并使用本机 SSH 密钥");
-        key.setText(enabled ? "改用密码或导入私钥" : "导入已有 SSH 私钥（可选）");
-    }
-
-    private void showDeviceKey() {
-        if (generating || session != null) return;
-        generating = true;
-        deviceButton.setText("正在读取或生成本机密钥…");
-        deviceButton.setEnabled(false);
-        key.setEnabled(false);
-        // 生成和读取可能涉及安全硬件，不阻塞界面。
-        new Thread(
-                        () -> {
-                            try {
-                                String line = DeviceKey.open(true).publicLine();
-                                runOnUiThread(
-                                        () -> {
-                                            if (isDestroyed() || isFinishing()) return;
-                                            generating = false;
-                                            deviceButton.setEnabled(true);
-                                            key.setEnabled(true);
-                                            prefs.edit()
-                                                    .putBoolean("generated", true)
-                                                    .putBoolean("deviceKey", true)
-                                                    .apply();
-                                            useDevice(true);
-                                            error.setVisibility(View.GONE);
-                                            new AlertDialog.Builder(this)
-                                                    .setTitle("本机 SSH 公钥")
-                                                    .setMessage(
-                                                            "首次连接请将下方整行公钥交给主机管理员，追加到目标账号的"
-                                                                + " ~/.ssh/authorized_keys。已授权可直接连接。清除应用数据或卸载后需重新授权。\n\n"
-                                                                    + line)
-                                                    .setPositiveButton(
-                                                            "复制公钥",
-                                                            (d, w) -> {
-                                                                getSystemService(
-                                                                                ClipboardManager
-                                                                                        .class)
-                                                                        .setPrimaryClip(
-                                                                                ClipData
-                                                                                        .newPlainText(
-                                                                                                "DeskLink"
-                                                                                                    + " SSH",
-                                                                                                line));
-                                                                toast("已复制公钥");
-                                                            })
-                                                    .setNegativeButton("关闭", null)
-                                                    .show();
-                                        });
-                            } catch (Exception e) {
-                                runOnUiThread(
-                                        () -> {
-                                            if (isDestroyed() || isFinishing()) return;
-                                            generating = false;
-                                            deviceButton.setEnabled(true);
-                                            key.setEnabled(true);
-                                            deviceButton.setText("重试本机 SSH 密钥");
-                                            toast("本机密钥不可用 · " + e.getClass().getSimpleName());
-                                        });
-                            }
-                        },
-                        "DeskLink-key")
-                .start();
-    }
-
-    private void setKey(Uri uri) {
-        useDevice(false);
-        prefs.edit().putBoolean("deviceKey", false).apply();
-        identity = uri;
-        if (uri != null) key.setText("已选择私钥 · 点按移除");
-        password.setText("");
-        updatePassword();
+    private void refreshRecent() {
+        recent.removeAllViews();
+        ArrayList<String> list = history();
+        if (list.isEmpty()) return;
+        add(recent, label("最近连接", 14, MUTED), 10);
+        for (String item : list) {
+            add(recent, button(item, false, () -> {
+                address.setText(item);
+                connect();
+            }), 6);
+        }
+        add(recent, button("清空记录（保留配对）", false, () -> {
+            prefs.edit().remove("recent").remove("directAddress").apply();
+            address.setText("");
+            refreshRecent();
+        }), 6);
     }
 
     private String value(EditText field) {
@@ -409,58 +245,26 @@ public final class Main extends Activity {
 
     private void connect() {
         if (session != null) return;
+        Endpoint selected = Endpoint.parse(value(address));
         if (selected == null) {
             address.setError("请输入 IP 或主机名，端口范围 1–65535，IPv6 带端口时需加方括号");
             return;
         }
-        String host = selected.host(), login = value(user);
-        int p = selected.port();
-        boolean direct = !legacySsh.isChecked();
-        if (!direct && !login.matches("[a-zA-Z0-9_][a-zA-Z0-9._-]{0,254}")) {
-            settings.setVisibility(View.VISIBLE);
-            user.requestFocus();
-            user.setError("首次连接请填写 SSH 用户名");
-            return;
-        }
-        if (generating) {
-            toast("请等待本机密钥生成");
-            return;
-        }
-        boolean useSaved = !direct && !deviceKey && identity == null && password.length() == 0;
-        if (useSaved && (!savedPassword() || !remember.isChecked())) {
-            settings.setVisibility(View.VISIBLE);
-            password.requestFocus();
-            password.setError("请生成本机密钥、输入密码或导入私钥");
-            return;
-        }
-        int platform = direct ? -1 : os.indexOfChild(os.findViewById(os.getCheckedRadioButtonId()));
+        getSystemService(android.view.inputmethod.InputMethodManager.class)
+                .hideSoftInputFromWindow(address.getWindowToken(), 0);
         prefs.edit().putBoolean("avc", avc.isChecked()).putBoolean("tcp", tcp.isChecked()).apply();
-        boolean follow = platform == 1;
         boolean portrait = root.getHeight() > root.getWidth();
-        session =
-                new Session(
-                        this,
-                        platform,
-                        direct ? null : PREFIX[platform],
-                        useSaved,
-                        remember.isChecked() && !deviceKey && identity == null,
-                        host,
-                        login,
-                        p,
-                        direct ? "" : password.getText().toString(),
-                        identity,
-                        deviceKey,
+        session = new Session(this, selected,
                         (avc.isChecked() ? 1 : 0)
                                 | (tcp.isChecked() ? 2 : 0)
                                 | (sync.isChecked() ? 4 : 0)
                                 | (portrait ? 8 : 16),
                         35);
-        password.setText("");
         form.setVisibility(View.GONE);
         LinearLayout desktop = column();
         desktop.setBackgroundColor(0xff000000);
         screen = new Screen(this, session);
-        viewport = new Viewport(this, screen, session, follow, portrait);
+        viewport = new Viewport(this, screen, session, false, portrait);
         // 进度条浮在视频上，开始和结束传输时不改变 Surface 尺寸或触摸坐标。
         FrameLayout video = new FrameLayout(this);
         video.addView(viewport);
@@ -499,7 +303,7 @@ public final class Main extends Activity {
         row(tools, button("按键", false, this::keys), 0, 6);
         row(tools, button("控制", false, this::controls), 0, 6);
         row(tools, button("文件", false, this::files), 0, 6);
-        status = label("正在连接 " + host, 13, MUTED);
+        status = label("正在连接 " + selected.address(), 13, MUTED);
         row(tools, status, 0, 12);
         bar.addView(tools);
         add(desktop, bar, 0);
@@ -719,8 +523,8 @@ public final class Main extends Activity {
         progress = null;
         recovery = null;
         form.setVisibility(View.VISIBLE);
-        updatePassword();
-        settings.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
+        refreshRecent();
+        settings.setVisibility(View.GONE);
         error.setText(message);
         error.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
         if (!message.isEmpty()) form.post(() -> form.fullScroll(View.FOCUS_UP));

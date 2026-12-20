@@ -1,6 +1,6 @@
 # Windows 与 macOS 双端使用说明
 
-新版直接运行 DeskLink.exe 或 DeskLink.app 即可。输入主机名或 IP 直连。Windows 输入 `/share` 开启共享，Mac 点击「共享本机」。直连免 SSH，无需移动到用户目录。两端随包提供 FFmpeg，参见[直连指南](direct.md)。
+新版直接运行 DeskLink.exe 或 DeskLink.app 即可。输入主机名或 IP 直连。Windows 和 Mac 均可点击「共享本机」。直连免 SSH，无需移动到用户目录。两端随包提供 FFmpeg，参见[直连指南](direct.md)。
 
 ## 旧版 SSH 模式
 

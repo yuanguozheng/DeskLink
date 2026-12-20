@@ -10,19 +10,8 @@ llvm="${ANDROID_NDK_HOME:-$sdk/ndk/25.1.8937393}/toolchains/llvm/prebuilt/${NDK_
 src=client/android
 out=dist/android
 mkdir -p "$out"/{deps,assets,lib/arm64-v8a,lib/x86_64}
-dependency() {
-    local file="$out/deps/$1.jar"
-    if [[ ! -f "$file" ]]; then
-        curl -fsSL --retry 3 "https://repo.maven.apache.org/maven2/$2" -o "$file.tmp"
-        mv "$file.tmp" "$file"
-    fi
-    echo "$3  $file" | sha256sum -c -
-}
-dependency jsch com/github/mwiede/jsch/2.27.7/jsch-2.27.7.jar dc9c937a9f56eb9e4028c56ff70a879eeb745de4d879e242e6a4d3cc386532be
-dependency bc org/bouncycastle/bcprov-jdk18on/1.84/bcprov-jdk18on-1.84.jar 64d6c5a6121fcd927152dd182cbed39afe0fda641a970d9bcc0c9cb1858b2731
+rm -f "$out/assets/JSch.txt" "$out/assets/BouncyCastle.txt"
 cp LICENSE NOTICE ThirdPartyNotices.txt "$out/assets/"
-unzip -p "$out/deps/jsch.jar" 'META-INF/LICENSE*.txt' > "$out/assets/JSch.txt"
-java -cp "$out/deps/bc.jar" org.bouncycastle.LICENSE > "$out/assets/BouncyCastle.txt"
 bash "$src/libyuv.sh"
 native() {
     local target=$1 abi=$2
@@ -35,9 +24,9 @@ native aarch64-linux-android arm64-v8a
 native x86_64-linux-android x86_64
 rm -rf "$out/classes" "$out/dex"
 mkdir -p "$out/classes" "$out/dex"
-javac --release 17 -encoding UTF-8 -cp "$platform:$out/deps/jsch.jar" -d "$out/classes" "$src"/src/*.java
+javac --release 17 -encoding UTF-8 -cp "$platform" -d "$out/classes" "$src"/src/*.java
 jar cf "$out/ui.jar" -C "$out/classes" .
-"$bt/d8" --release --lib "$platform" --min-api 35 --output "$out/dex" "$out/ui.jar" "$out/deps/jsch.jar" "$out/deps/bc.jar"
+"$bt/d8" --release --lib "$platform" --min-api 35 --output "$out/dex" "$out/ui.jar"
 "$bt/aapt2" compile --dir "$src/res" -o "$out/res.zip"
 "$bt/aapt2" link -I "$platform" --manifest "$src/AndroidManifest.xml" -A "$out/assets" "$out/res.zip" -o "$out/base.apk"
 (cd "$out" && zip -q base.apk lib/*/*.so && cd dex && zip -q ../base.apk classes*.dex)
