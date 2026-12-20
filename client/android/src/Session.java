@@ -70,7 +70,9 @@ final class Session extends Thread {
     private final int port, flags, rate;
     private final Uri identity;
     private final boolean deviceKey;
-    private final byte[] secret;
+    private byte[] secret;
+    private final int platform;
+    private final boolean useSaved, remember;
     private final JSch ssh = new JSch();
     private volatile com.jcraft.jsch.Session link;
     private ChannelExec exec;
@@ -94,7 +96,10 @@ final class Session extends Thread {
 
     Session(
             Main ui,
+            int platform,
             String prefix,
+            boolean useSaved,
+            boolean remember,
             String host,
             String user,
             int port,
@@ -107,6 +112,9 @@ final class Session extends Thread {
         this.ui = ui;
         power = ui.getSystemService(PowerManager.class);
         this.prefix = prefix;
+        this.platform = platform;
+        this.useSaved = useSaved;
+        this.remember = remember;
         this.host = host;
         this.user = user;
         this.port = port;
@@ -333,6 +341,59 @@ final class Session extends Thread {
         return next;
     }
 
+    // 仅在首次认证后的同一条 SSH 连接上识别。只接受白名单结果，不执行远端返回的内容。
+    private String detect() throws Exception {
+        if (prefix != null) return prefix;
+        status("正在识别主机系统…");
+        String banner = link.getServerVersion();
+        String windows = Endpoint.platform(banner, "");
+        if (windows != null) return windows;
+        ChannelExec probe = (ChannelExec) link.openChannel("exec");
+        try {
+            probe.setCommand("uname -s");
+            probe.setInputStream(null);
+            InputStream in = probe.getInputStream();
+            probe.connect(3000);
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            byte[] buf = new byte[2048];
+            int size = 0;
+            while (!stopped && System.nanoTime() < end && size < buf.length) {
+                int available = in.available();
+                if (available > 0) {
+                    int n = in.read(buf, size, Math.min(buf.length - size, available));
+                    if (n <= 0) break;
+                    size += n;
+                } else if (probe.isClosed() || probe.isEOF()) break;
+                else Thread.sleep(10);
+            }
+            String result = Endpoint.platform(banner, new String(buf, 0, size, UTF_8));
+            if (result != null) return result;
+        } catch (JSchException | IOException ignored) {
+            // 受限 SSH 可能只允许启动 DeskLink，仍可手动选择平台。
+        } finally {
+            probe.disconnect();
+        }
+        throw new IOException("无法识别主机系统，请在登录与高级设置中选择平台");
+    }
+
+    private void saveLogin(Endpoint ep) {
+        String id = ep.profile();
+        android.content.SharedPreferences.Editor edit = ui.prefs.edit()
+                .putString("host", host).putString("port", String.valueOf(port))
+                .putString("user", user).putString(id + "user", user)
+                .putBoolean(id + "device", deviceKey).putInt(id + "platform", platform);
+        if (!remember) edit.remove(id + "saved");
+        else if (!useSaved) {
+            try {
+                edit.putString(id + "saved", LoginStore.seal(ui.prefs, ep, user, secret));
+            } catch (Exception e) {
+                edit.remove(id + "saved");
+                post(() -> ui.toast("系统密钥不可用，本次未保存密码"));
+            }
+        }
+        edit.apply();
+    }
+
     private void login() throws Exception {
         link = newLink();
         if (stopped) throw new InterruptedException();
@@ -432,10 +493,19 @@ final class Session extends Thread {
         long handle = 0;
         try {
             ssh.setHostKeyRepository(new Trust());
+            Endpoint ep = new Endpoint(host, port);
+            if (useSaved) secret = LoginStore.read(ui.prefs, ep, user);
             loadKey();
             login();
             if (stopped) return;
-            handle = open((prefix + user + "@" + host).getBytes(UTF_8), flags, rate);
+            saveLogin(ep);
+            String scheme = detect();
+            if (stopped) return;
+            boolean linux = scheme.isEmpty();
+            post(() -> ui.viewport.platform(linux));
+            status("正在启动 " + (linux ? "Linux" : scheme.equals("mac://") ? "macOS" : "Windows") + " 桌面…");
+            handle = open((scheme + user + "@" + host).getBytes(UTF_8),
+                    linux ? flags : flags & ~24, rate);
             if (handle == 0) throw new IOException("无法初始化会话");
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);
             synchronized (inputLock) {

@@ -14,7 +14,7 @@ final class Viewport extends FrameLayout {
     private final Touchpad pointer;
     private final Session session;
     private final Main ui;
-    private final boolean canRotate;
+    private boolean canRotate;
     private boolean portrait;
     boolean pad, fill, follow;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -59,6 +59,11 @@ final class Viewport extends FrameLayout {
     void manual(boolean vertical) {
         follow = false;
         rotate(vertical);
+    }
+
+    void platform(boolean linux) {
+        canRotate = follow = linux;
+        if (linux) adapt();
     }
 
     void followWindow() {

@@ -11,8 +11,9 @@ android:
 .PHONY: test-android
 test-android:
 	mkdir -p dist/tests/android
-	javac --release 17 -encoding UTF-8 -d dist/tests/android client/android/src/DecodePolicy.java client/android/tests/DecodePolicyTest.java
+	javac --release 17 -encoding UTF-8 -d dist/tests/android client/android/src/DecodePolicy.java client/android/tests/DecodePolicyTest.java client/android/src/Endpoint.java client/android/tests/EndpointTest.java
 	java -ea -cp dist/tests/android org.desklink.DecodePolicyTest
+	java -ea -cp dist/tests/android org.desklink.EndpointTest
 
 client:
 	bash scripts/build-macos.sh
