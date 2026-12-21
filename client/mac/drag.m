@@ -1,0 +1,313 @@
+// Finder 提供目标 URL 后才读取远端文件。所有文件承诺共用串行队列，不阻塞主线程。
+#import <AppKit/AppKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <objc/runtime.h>
+#import <QuartzCore/QuartzCore.h>
+
+extern bool dl_receive_drop(void *view, void *urls, double x, double y);
+extern bool dl_fetch_promise(void *sender, uint64_t token, uint16_t index,
+                             const char *name, const char *path);
+extern void dl_release_sender(void *sender);
+
+@interface DLFileSource : NSObject <NSFilePromiseProviderDelegate, NSDraggingSource>
+@property(nonatomic) void *sender;
+@property(nonatomic) uint64_t token;
+@property(nonatomic, copy) NSArray<NSString *> *names;
+@end
+
+@implementation DLFileSource
+- (void)dealloc { if (_sender) dl_release_sender(_sender); }
+- (NSDragOperation)draggingSession:(NSDraggingSession *)session
+   sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    return context == NSDraggingContextOutsideApplication ? NSDragOperationCopy : NSDragOperationNone;
+}
+- (NSOperationQueue *)operationQueueForFilePromiseProvider:(NSFilePromiseProvider *)provider {
+    static NSOperationQueue *queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = [NSOperationQueue new];
+        queue.maxConcurrentOperationCount = 1;
+    });
+    return queue;
+}
+- (NSString *)filePromiseProvider:(NSFilePromiseProvider *)provider fileNameForType:(NSString *)type {
+    NSString *name = self.names[[provider.userInfo[1] unsignedIntegerValue]];
+    return [name hasSuffix:@"/"] ? [name substringToIndex:name.length - 1] : name;
+}
+- (void)filePromiseProvider:(NSFilePromiseProvider *)provider writePromiseToURL:(NSURL *)url
+          completionHandler:(void (^)(NSError *))complete {
+    NSUInteger i = [provider.userInfo[1] unsignedIntegerValue];
+    BOOL ok = url.isFileURL && dl_fetch_promise(self.sender, self.token, (uint16_t)i,
+                                                self.names[i].UTF8String, url.fileSystemRepresentation);
+    complete(ok ? nil : [NSError errorWithDomain:@"DeskLink" code:1
+        userInfo:@{NSLocalizedDescriptionKey:@"文件接收失败，请确认连接、权限及目标文件名。"}]);
+}
+@end
+
+void dl_start_drag(NSView *view, NSEvent *event, void *sender, uint64_t token, NSArray<NSString *> *names) {
+    DLFileSource *source = [DLFileSource new];
+    source.sender = sender;
+    source.names = names;
+    source.token = token;
+    NSPoint pt = [view convertPoint:event.locationInWindow fromView:nil];
+    NSMutableArray *items = [NSMutableArray array];
+    for (NSUInteger i = 0; i < names.count; ++i) {
+        UTType *type = [names[i] hasSuffix:@"/"] ? UTTypeFolder : ([UTType typeWithFilenameExtension:names[i].pathExtension] ?: UTTypeData);
+        NSFilePromiseProvider *provider = [[NSFilePromiseProvider alloc] initWithFileType:type.identifier delegate:source];
+        // delegate 是弱引用。将其绑定到承诺对象，允许 Finder 在拖放结束后请求数据。
+        provider.userInfo = @[source, @(i)];
+        NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:provider];
+        NSImage *icon = [[NSWorkspace sharedWorkspace] iconForContentType:type];
+        [item setDraggingFrame:NSMakeRect(pt.x-16,pt.y-16,32,32) contents:icon];
+        [items addObject:item];
+    }
+    [view beginDraggingSessionWithItems:items event:event source:source];
+}
+
+static NSDragOperation entered(NSView *view, SEL cmd, id<NSDraggingInfo> info) {
+    if (!(info.draggingSourceOperationMask & NSDragOperationCopy) ||
+        [info.draggingSource isKindOfClass:DLFileSource.class] || NSApp.modalWindow) return NSDragOperationNone;
+    return [info.draggingPasteboard availableTypeFromArray:@[NSPasteboardTypeFileURL]] ?
+        NSDragOperationCopy : NSDragOperationNone;
+}
+static BOOL perform(NSView *view, SEL cmd, id<NSDraggingInfo> info) {
+    if (!entered(view,cmd,info)) return NO;
+    NSArray *urls = [info.draggingPasteboard readObjectsForClasses:@[NSURL.class]
+              options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
+    if (!urls.count || urls.count > 256) return NO;
+    NSPoint point = [view convertPoint:info.draggingLocation fromView:nil];
+    return dl_receive_drop((__bridge void *)view, (__bridge void *)urls, point.x, point.y);
+}
+static NSRect DLAXFrame(NSView *view, SEL cmd);
+void dl_register_drop(Class view) {
+    class_addMethod(view,@selector(accessibilityFrame),(IMP)DLAXFrame,"{CGRect={CGPoint=dd}{CGSize=dd}}@:");
+    class_addMethod(view,@selector(draggingEntered:),(IMP)entered,"Q@:@");
+    class_addMethod(view,@selector(draggingUpdated:),(IMP)entered,"Q@:@");
+    class_addMethod(view,@selector(performDragOperation:),(IMP)perform,"B@:@");
+}
+void dl_enable_drop(NSView *view) {
+    [view registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+}
+
+// 使用独立图层，覆盖全屏视频但不参与鼠标命中测试。
+void dl_file_notice(NSView *view, NSString *message) {
+    static char key;
+    CALayer *old = objc_getAssociatedObject(view, &key);
+    [old removeFromSuperlayer];
+    NSSize size = view.bounds.size;
+    if (!view.layer || size.width < 80 || size.height < 50) return;
+    NSDictionary *attrs = @{NSFontAttributeName: [NSFont systemFontOfSize:14 weight:NSFontWeightMedium],
+                            NSForegroundColorAttributeName: NSColor.whiteColor};
+    CGFloat width = MIN(620, size.width - 52);
+    NSRect text = [message boundingRectWithSize:NSMakeSize(width, 100)
+        options:NSStringDrawingUsesLineFragmentOrigin attributes:attrs];
+    CGFloat w = MIN(width, ceil(text.size.width) + 4), h = ceil(text.size.height) + 4;
+    CALayer *panel = [CALayer layer];
+    panel.frame = CGRectMake(floor((size.width-w-28)/2), 24, w+28, h+16);
+    panel.cornerRadius = 10;
+    panel.backgroundColor = [NSColor colorWithWhite:0.08 alpha:0.94].CGColor;
+    panel.zPosition = 100;
+    panel.autoresizingMask = kCALayerMinXMargin | kCALayerMaxXMargin;
+    CATextLayer *label = [CATextLayer layer];
+    label.frame = CGRectMake(14, 7, w, h);
+    label.contentsScale = view.window.backingScaleFactor ?: 2;
+    label.wrapped = YES;
+    label.alignmentMode = kCAAlignmentCenter;
+    label.string = [[NSAttributedString alloc] initWithString:message attributes:attrs];
+    [panel addSublayer:label];
+    [view.layer addSublayer:panel];
+    objc_setAssociatedObject(view, &key, panel, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak NSView *weakView = view;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        NSView *v = weakView;
+        if (v && objc_getAssociatedObject(v, &key) == panel) {
+            [panel removeFromSuperlayer];
+            objc_setAssociatedObject(v, &key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    });
+}
+
+// Host side. The drag pasteboard is separate from the general clipboard.
+#import <ApplicationServices/ApplicationServices.h>
+static id DLAttribute(AXUIElementRef element, CFStringRef key) {
+    CFTypeRef value = NULL;
+    if (AXUIElementCopyAttributeValue(element, key, &value) != kAXErrorSuccess) return nil;
+    return CFBridgingRelease(value);
+}
+static BOOL DLLocalURL(NSURL *url) {
+    return url.isFileURL && (!url.host.length || [url.host isEqualToString:@"localhost"]);
+}
+char *dl_finder_directory(uint16_t x, uint16_t y) {
+    @autoreleasepool {
+        CGRect bounds = CGDisplayBounds(CGMainDisplayID());
+        AXUIElementRef system = AXUIElementCreateSystemWide(), hit = NULL;
+        AXError result = AXUIElementCopyElementAtPosition(system,
+            bounds.origin.x + x * (bounds.size.width - 1) / 65535.,
+            bounds.origin.y + y * (bounds.size.height - 1) / 65535., &hit);
+        CFRelease(system);
+        if (result != kAXErrorSuccess || !hit) return NULL;
+        pid_t pid = 0;
+        AXUIElementGetPid(hit, &pid);
+        NSString *bundle = [NSRunningApplication runningApplicationWithProcessIdentifier:pid].bundleIdentifier;
+        if (![bundle isEqualToString:@"com.apple.finder"]) { CFRelease(hit); return NULL; }
+        id window = DLAttribute(hit, kAXWindowAttribute);
+        NSString *role = DLAttribute(hit, kAXRoleAttribute);
+        if (!window && [role isEqualToString:@"AXWindow"]) window = (__bridge id)hit;
+        id doc = window ? DLAttribute((__bridge AXUIElementRef)window, kAXDocumentAttribute) : nil;
+        CFRelease(hit);
+        NSURL *url = nil;
+        if ([doc isKindOfClass:NSString.class]) url = [NSURL URLWithString:doc];
+        else if ([doc isKindOfClass:NSURL.class]) url = doc;
+        if (!window && ([role isEqualToString:@"AXScrollArea"] || [role isEqualToString:@"AXGroup"] ||
+                         [role isEqualToString:@"AXList"])) {
+            url = [NSFileManager.defaultManager URLsForDirectory:NSDesktopDirectory inDomains:NSUserDomainMask].firstObject;
+        }
+        return DLLocalURL(url) && url.fileSystemRepresentation ? strdup(url.fileSystemRepresentation) : NULL;
+    }
+}
+int64_t dl_drag_generation(void) {
+    @autoreleasepool { return [NSPasteboard pasteboardWithName:NSPasteboardNameDrag].changeCount; }
+}
+char *dl_drag_items(int64_t before) {
+    @autoreleasepool {
+        NSPasteboard *board = [NSPasteboard pasteboardWithName:NSPasteboardNameDrag];
+        NSInteger current = board.changeCount;
+        if (current == before || ![NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier
+                                  isEqualToString:@"com.apple.finder"]) return NULL;
+        NSArray<NSURL *> *urls = [board readObjectsForClasses:@[NSURL.class]
+            options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
+        if (!urls.count || urls.count > 256 || board.changeCount != current) return NULL;
+        NSMutableArray *paths = [NSMutableArray array];
+        for (NSURL *url in urls) {
+            if (!DLLocalURL(url) || !url.path.isAbsolutePath) return NULL;
+            [paths addObject:url.path];
+        }
+        NSData *bytes = [NSJSONSerialization dataWithJSONObject:paths options:0 error:nil];
+        NSString *json = [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding];
+        return json ? strdup(json.UTF8String) : NULL;
+    }
+}
+
+#import <CoreImage/CoreImage.h>
+#import <CoreMedia/CoreMedia.h>
+// NSAccessibility uses screen points with a bottom-left origin. Recompute the
+// screen conversion when a window moves, including between Retina displays.
+static NSRect DLAXFrame(NSView *view, SEL cmd) {
+    NSSize size = view.bounds.size;
+    NSSize video = [objc_getAssociatedObject(view, @selector(accessibilityFrame)) sizeValue];
+    NSRect rect = view.bounds;
+    if (video.width > 0 && video.height > 0) {
+        CGFloat scale = MIN(size.width/video.width, size.height/video.height);
+        rect = NSMakeRect((size.width-video.width*scale)/2, (size.height-video.height*scale)/2,
+                          video.width*scale, video.height*scale);
+    }
+    return [view.window convertRectToScreen:[view convertRect:rect toView:nil]];
+}
+void dl_accessible(NSView *view, NSString *host, double w, double h, bool ready) {
+    NSSize size = ready ? NSMakeSize(w,h) : NSZeroSize;
+    NSValue *prev = objc_getAssociatedObject(view, @selector(accessibilityFrame));
+    NSString *label = [@"Remote desktop · " stringByAppendingString:host];
+    if (prev && NSEqualSizes(size,prev.sizeValue) && [view.accessibilityLabel isEqualToString:label]) return;
+    objc_setAssociatedObject(view,@selector(accessibilityFrame),[NSValue valueWithSize:size],OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    view.accessibilityElement = YES;
+    view.accessibilityIdentifier = @"desklink_remote_desktop";
+    view.accessibilityRole = NSAccessibilityGroupRole;
+    view.accessibilityLabel = label;
+    view.accessibilityHelp = ready ? [NSString stringWithFormat:@"Remote desktop %.0f×%.0f. Click inside the video to control it.",w,h] : @"Waiting for remote video";
+    view.accessibilityEnabled = ready;
+}
+bool dl_frame_rgba(CMSampleBufferRef sample, size_t w, size_t h, void *out) {
+    CVImageBufferRef buffer = CMSampleBufferGetImageBuffer(sample);
+    if (!buffer || CVPixelBufferGetWidth(buffer)!=w || CVPixelBufferGetHeight(buffer)!=h) return false;
+    static CIContext *context;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{context = [CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}];});
+    if (!context) return false;
+    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CIImage *img = [CIImage imageWithCVPixelBuffer:buffer];
+    [context render:img toBitmap:out rowBytes:w*4 bounds:img.extent format:kCIFormatRGBA8 colorSpace:rgb];
+    CGColorSpaceRelease(rgb);
+    return true;
+}
+
+// Opt-in, local recognition. These are read-only lines of text, never
+// synthesized AX buttons. Vision and AppKit both use bottom-left coordinates.
+#import <Vision/Vision.h>
+@interface DLLine : NSAccessibilityElement
+@property(nonatomic, weak) NSView *video;
+@property(nonatomic) CGRect box;
+@end
+@implementation DLLine
+- (NSRect)accessibilityFrame {
+    NSView *view = self.video;
+    if (!view) return NSZeroRect;
+    NSRect f = view.accessibilityFrame;
+    return NSMakeRect(f.origin.x + _box.origin.x*f.size.width,
+                      f.origin.y + _box.origin.y*f.size.height,
+                      _box.size.width*f.size.width, _box.size.height*f.size.height);
+}
+@end
+
+static char DLRecognition, DLWeakLines, DLBusy;
+void dl_clear_text(NSView *view) {
+    objc_setAssociatedObject(view,&DLRecognition,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(view,&DLWeakLines,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    view.accessibilityChildren = @[];
+    NSAccessibilityPostNotification(view, NSAccessibilityLayoutChangedNotification);
+}
+void dl_read_text(NSView *view, CMSampleBufferRef frame) {
+    CVPixelBufferRef pixel = CMSampleBufferGetImageBuffer(frame);
+    if (!pixel || objc_getAssociatedObject(view,&DLBusy)) return;
+    objc_setAssociatedObject(view,&DLBusy,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSObject *request = [NSObject new];
+    objc_setAssociatedObject(view,&DLRecognition,request,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak NSView *weak = view;
+    CVPixelBufferRetain(pixel);
+    CFTimeInterval start = CACurrentMediaTime();
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        @autoreleasepool {
+            VNRecognizeTextRequest *ocr = [VNRecognizeTextRequest new];
+            ocr.recognitionLanguages = @[@"zh-Hans", @"en-US"];
+            ocr.usesLanguageCorrection = NO;
+            ocr.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+            VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCVPixelBuffer:pixel options:@{}];
+            BOOL ok = [handler performRequests:@[ocr] error:nil];
+            CVPixelBufferRelease(pixel);
+            NSArray *lines = ok ? ocr.results : @[];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSView *v = weak;
+                if (!v) return;
+                objc_setAssociatedObject(v,&DLBusy,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                if (objc_getAssociatedObject(v,&DLRecognition) != request) return;
+                objc_setAssociatedObject(v,&DLRecognition,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                if (!v.window.keyWindow || CACurrentMediaTime()-start > 2.0) { dl_clear_text(v); return; }
+                NSMutableArray *items = [NSMutableArray array];
+                NSDictionary *previous = objc_getAssociatedObject(v,&DLWeakLines);
+                NSMutableDictionary *candidates = [NSMutableDictionary dictionary];
+                for (VNRecognizedTextObservation *o in lines) {
+                    VNRecognizedText *t = [o topCandidates:1].firstObject;
+                    if (t.confidence < .5 || !t.string.length) continue;
+                    // Medium confidence requires two matching observations at
+                    // the same location. Do not promote inferred button roles.
+                    if (t.confidence < .65) {
+                        NSString *key = [NSString stringWithFormat:@"%.0f %.0f %@",
+                            o.boundingBox.origin.x*200, o.boundingBox.origin.y*200, t.string];
+                        candidates[key] = @YES;
+                        if (!previous[key]) continue;
+                    }
+                    DLLine *line = [DLLine new];
+                    line.video = v;
+                    line.box = o.boundingBox;
+                    line.accessibilityParent = v;
+                    line.accessibilityRole = NSAccessibilityStaticTextRole;
+                    line.accessibilityValue = t.string;
+                    [items addObject:line];
+                    if (items.count == 160) break;
+                }
+                objc_setAssociatedObject(v,&DLWeakLines,candidates,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                v.accessibilityChildren = items;
+                NSAccessibilityPostNotification(v, NSAccessibilityLayoutChangedNotification);
+            });
+        }
+    });
+}

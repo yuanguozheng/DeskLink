@@ -125,18 +125,18 @@ pub fn relay(path: &Path) -> Result<()> {
     std::io::copy(&mut socket, &mut std::io::stdout())?;
     Ok(())
 }
-pub fn files(path: &Path, key: [u8; 32]) -> Result<()> {
+pub fn files(path: &Path, key: [u8; 32], offers: super::drag::Offers) -> Result<()> {
     let listener = UnixListener::bind(path)?;
     thread::spawn(move || {
         for s in listener.incoming().flatten() {
-            if let Err(e) = file_job(s, &key) {
+            if let Err(e) = file_job(s, &key, &offers) {
                 eprintln!("file transfer interrupted: {e}")
             }
         }
     });
     Ok(())
 }
-fn file_job(mut s: UnixStream, key: &[u8; 32]) -> Result<()> {
+fn file_job(mut s: UnixStream, key: &[u8; 32], offers: &super::drag::Offers) -> Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut auth = [0; 32];
     s.read_exact(&mut auth)?;
@@ -146,7 +146,49 @@ fn file_job(mut s: UnixStream, key: &[u8; 32]) -> Result<()> {
     let mut request = [0; 5];
     s.read_exact(&mut request)?;
     let mut cb = |_, _, _, _| Ok(());
-    if request[0] == 1 {
+    if request[0] == 3 {
+        let mut id = [0; 8];
+        let mut idx = [0; 2];
+        s.read_exact(&mut id)?;
+        s.read_exact(&mut idx)?;
+        let path = offers.take(u64::from_be_bytes(id), be16(&idx) as usize)?;
+        send_files(&mut s, &[path], be32(&request[1..]).min(2500), &mut cb)?;
+    } else if request[0] == 4 {
+        use super::drop_target::{deliver, locate, Target};
+        let mut xy = [0; 4];
+        s.read_exact(&mut xy)?;
+        let point = [be16(&xy[..2]), be16(&xy[2..])];
+        let target = if offers.enabled.load(std::sync::atomic::Ordering::Acquire) {
+            locate(point).ok().flatten()
+        } else {
+            None
+        };
+        let (dir, mut result) = match &target {
+            Some(t @ Target::Folder { dolphin: true, .. }) => {
+                match super::drop_target::dolphin_directory(t, point) {
+                    Ok(dir) => (dir, 3),
+                    Err(e) => {
+                        eprintln!("Dolphin drop unavailable: {e}");
+                        (downloads()?, 0)
+                    }
+                }
+            }
+            Some(Target::Desktop(desktop))
+                if desktop.symlink_metadata().is_ok_and(|m| m.is_dir()) =>
+            {
+                (desktop.clone(), 2)
+            }
+            _ => (downloads()?, 0),
+        };
+        let files = receive_files(&mut s, &dir, &mut cb)?;
+        if let Some(ref folder @ Target::Folder { dolphin: false, .. }) = target {
+            if deliver(folder, point, &files).unwrap_or(false) {
+                result = 1
+            }
+        }
+        eprintln!("drop received={} target={result}", files.len());
+        s.write_all(&[b'O', b'K', result])?;
+    } else if request[0] == 1 {
         receive_files(&mut s, &downloads()?, &mut cb)?;
         s.write_all(b"OK")?
     } else {

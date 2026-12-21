@@ -88,7 +88,7 @@ pub fn host_label(host: &str) -> String {
     } else if let Some(h) = host.strip_prefix("mac://") {
         ("macOS", h)
     } else {
-        ("Linux", host)
+        ("Linux", host.strip_prefix("ssh://").unwrap_or(host))
     };
     format!(
         "{} · {}",
@@ -149,9 +149,36 @@ impl Tracking {
         Decision::Keep
     }
 }
+// 画面等比居中，跟踪区与输入坐标使用相同边界。
+pub fn video_rect(w: f64, h: f64, vw: f64, vh: f64) -> Option<[f64; 4]> {
+    if !(w > 0. && h > 0. && vw > 0. && vh > 0.) {
+        return None;
+    }
+    let k = (w / vw).min(h / vh);
+    Some([(w - k * vw) / 2., (h - k * vh) / 2., k * vw, k * vh])
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Decision::*, Tracking};
+    #[test]
+    fn focus_rect_excludes_bars_and_empty_video() {
+        assert_eq!(
+            super::video_rect(960., 720., 3840., 2160.),
+            Some([0., 90., 960., 540.])
+        );
+        assert_eq!(
+            super::video_rect(960., 960., 2160., 3840.),
+            Some([210., 0., 540., 960.])
+        );
+        assert_eq!(
+            super::video_rect(960., 540., 3840., 2160.),
+            Some([0., 0., 960., 540.])
+        );
+        assert!(super::video_rect(960., 540., 0., 0.).is_none());
+        assert!(super::video_rect(0., 540., 3840., 2160.).is_none());
+    }
+
     #[test]
     fn sessions_follow_focus_and_close_independently() {
         let mut windows = Windows::new();

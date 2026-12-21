@@ -30,7 +30,7 @@ fn destination(s: &str) -> (&str, Option<&'static str>) {
             Some("exec ./DeskLink/DeskLink.app/Contents/MacOS/DeskLink"),
         )
     } else {
-        (s, None)
+        (s.strip_prefix("ssh://").unwrap_or(s), None)
     }
 }
 // SSH accepts a login name. UDP needs only the network address.
@@ -38,10 +38,28 @@ fn udp_host(destination: &str) -> &str {
     let destination = self::destination(destination).0;
     destination.split_once('@').map_or(destination, |(_, h)| h)
 }
-fn native(host: &str) -> bool {
-    !host.contains('@')
+fn bare_address(host: &str) -> bool {
+    !host.starts_with("ssh://")
+        && !host.contains('@')
         && destination(host).1.is_none()
         && std::env::var_os("DESKLINK_SSH").is_none()
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Direct,
+    Ssh,
+    AutoSsh,
+}
+impl Route {
+    fn initial(host: &str) -> Self {
+        if !bare_address(host) {
+            Self::Ssh
+        } else if host.contains("]:") || host.matches(':').count() == 1 {
+            Self::Direct
+        } else {
+            Self::AutoSsh
+        }
+    }
 }
 pub fn hosts(list: &str) -> Result<Vec<String>> {
     let mut out = vec![];
@@ -66,16 +84,19 @@ pub fn hosts(list: &str) -> Result<Vec<String>> {
                 "SSH 用户名无效，请使用 用户名@主机 或 SSH 别名"
             );
         }
-        let mut h = destination.split_once('@').map_or(destination, |(_, h)| h);
-        if h.starts_with('[') && h.ends_with(']') && h.contains(':') {
-            h = &h[1..h.len() - 1]
-        }
-        let endpoint = if native(full) {
-            Some(direct::target(full)?)
+        let raw = destination.split_once('@').map_or(destination, |(_, h)| h);
+        let explicit_port = raw.contains("]:") || raw.matches(':').count() == 1;
+        let (_, port) = direct::target(raw)?;
+        // 保留别名大小写和显式端口，host:49215 也表示指定直连。
+        let base = if explicit_port {
+            raw.rsplit_once(':').unwrap().0
         } else {
-            None
+            raw
         };
-        let h = endpoint.as_ref().map_or(h, |v| v.0.as_str());
+        let h = base
+            .strip_prefix('[')
+            .and_then(|v| v.strip_suffix(']'))
+            .unwrap_or(base);
         let ip = if let Some((a, z)) = h.split_once('%') {
             a.parse::<std::net::Ipv6Addr>().is_ok() && valid(z)
         } else {
@@ -87,21 +108,17 @@ pub fn hosts(list: &str) -> Result<Vec<String>> {
             h.len() <= 255 && (ip || (!numeric && valid(h))),
             "请输入有效的 IP 或主机名"
         );
-        let target = match destination.split_once('@') {
-            Some((user, _)) => format!("{user}@{h}"),
-            None => h.to_string(),
-        };
-        let target = if let Some((_, port)) = endpoint {
-            if port == direct::PORT {
-                target
-            } else if h.contains(':') {
+        let addr = if explicit_port {
+            if h.contains(':') {
                 format!("[{h}]:{port}")
             } else {
                 format!("{h}:{port}")
             }
         } else {
-            format!("{}{target}", &full[..full.len() - destination.len()])
+            h.to_owned()
         };
+        let prefix = &full[..full.len() - raw.len()];
+        let target = format!("{prefix}{addr}");
         if !out.contains(&target) {
             out.push(target)
         }
@@ -142,9 +159,16 @@ impl Options {
             probe: 0,
             scroll: setting("SCROLL") != "0",
         };
+        #[cfg(not(target_os = "android"))]
+        let mut mcp = None;
         let mut args = std::env::args().skip(1);
         while let Some(s) = args.next() {
             match s.as_str() {
+                #[cfg(not(target_os = "android"))]
+                "--mcp" | "--mcp-control" => {
+                    ensure!(mcp.is_none(), "one MCP mode only");
+                    mcp = Some(s == "--mcp-control");
+                }
                 "--host" => {
                     o.addr = args
                         .next()
@@ -169,6 +193,22 @@ impl Options {
                 _ => bail!("未知参数 {s}"),
             }
         }
+        #[cfg(not(target_os = "android"))]
+        if let Some(control) = mcp {
+            ensure!(
+                o.direct
+                    && hosts(&o.addr)?.len() == 1
+                    && o.probe == 0
+                    && setting("UI_PROBE").is_empty()
+                    && setting("TRACE") != "1",
+                "MCP 需要单个 --host 地址，不支持探测或跟踪模式"
+            );
+            crate::agent::configure(&o.addr, control)?;
+            o.sync = false;
+            if o.mode == "auto" {
+                o.mode = "keep".into();
+            }
+        }
         if o.direct {
             hosts(&o.addr)?;
         }
@@ -186,7 +226,7 @@ pub enum Update {
     FileAccess(String, [u8; 32]),
     #[cfg(target_os = "macos")]
     Target(String),
-    Pair(String, Sender<bool>),
+    Password(String, Sender<Option<String>>),
     #[cfg(target_os = "android")]
     Platform(bool),
     Busy(String, String, Sender<bool>),
@@ -198,11 +238,31 @@ pub enum Update {
     Clipboard(bool, Vec<u8>),
     Sound(Vec<u8>),
     FilesDone(String),
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-gui")
+    ))]
+    Drag(u64, Vec<String>),
 }
 pub enum Action {
+    #[cfg(not(target_os = "android"))]
+    Agent(crate::agent::Batch),
     Cmd(Cmd),
     Data(u8, Vec<u8>),
     Files(Option<Vec<PathBuf>>),
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-gui")
+    ))]
+    Fetch(Promise, Sender<bool>),
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-gui")
+    ))]
+    DropFiles(Vec<PathBuf>, [u16; 2]),
     Cancel,
 }
 #[cfg(any(target_os = "android", test))]
@@ -223,6 +283,8 @@ pub struct Client {
 impl Client {
     pub fn open(o: Options) -> Self {
         let (tx, actions) = mpsc::channel();
+        #[cfg(not(target_os = "android"))]
+        crate::agent::start(tx.clone());
         let (u, updates) = mpsc::channel();
         #[cfg(target_os = "android")]
         let (f, frames) = android_queue::frame_channel();
@@ -251,6 +313,7 @@ impl Drop for Ssh {
         let _ = self.0.wait();
     }
 }
+#[cfg(test)]
 fn ssh(host: &str) -> Command {
     ssh_session(host, false)
 }
@@ -265,15 +328,56 @@ fn ssh_session(host: &str, retry: bool) -> Command {
             .map(PathBuf::from)
             .unwrap_or(ssh),
     );
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // OpenSSH 是控制台程序，桌面和独立文件通道均不创建命令行窗口。
+        c.creation_flags(0x08000000);
+    }
+    let auto = Route::initial(host) == Route::AutoSsh;
     let (host, bridge) = destination(host);
-    if retry {
+    // OpenSSH 接受独立的 -p 参数。只有显式端口才覆盖用户 SSH 配置。
+    let (prefix, addr) = host
+        .split_once('@')
+        .map_or(("", host), |(_, h)| (&host[..host.len() - h.len()], h));
+    let plain;
+    let host = if addr.contains("]:") || addr.matches(':').count() == 1 {
+        let (name, port) = addr.rsplit_once(':').unwrap();
+        c.args(["-p", port]);
+        plain = format!("{prefix}{}", name.trim_matches(['[', ']']));
+        &plain
+    } else {
+        host
+    };
+    if auto {
+        // 自动连接只尝试已有密钥，不登记新主机、转发本地端口或打开密码对话框。
+        c.args([
+            "-o",
+            "PreferredAuthentications=publickey",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "UpdateHostKeys=no",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "PermitLocalCommand=no",
+        ])
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .stderr(Stdio::null());
+    }
+    if retry || auto {
         // Never prompt for credentials in the background.
         c.args(["-o", "BatchMode=yes"]);
     }
     c.args([
         "-T",
         "-o",
-        "ConnectTimeout=4",
+        if auto {
+            "ConnectTimeout=2"
+        } else {
+            "ConnectTimeout=4"
+        },
         "-o",
         "ConnectionAttempts=1",
         "-o",
@@ -296,37 +400,105 @@ fn ssh_session(host: &str, retry: bool) -> Command {
 fn remote(bin: &str) -> String {
     format!("~/.local/opt/desklink-rs/{bin}")
 }
+pub struct Promise {
+    pub token: u64,
+    pub index: u16,
+    pub name: String,
+    pub destination: PathBuf,
+}
+#[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
+pub(crate) fn fetch(
+    tx: &Sender<Action>,
+    dir: PathBuf,
+    token: u64,
+    names: Vec<String>,
+) -> Result<()> {
+    for (index, name) in names.into_iter().enumerate() {
+        let (reply, wait) = mpsc::channel();
+        let file = Promise {
+            token,
+            index: index as u16,
+            name,
+            destination: dir.clone(),
+        };
+        tx.send(Action::Fetch(file, reply))
+            .map_err(|_| anyhow::anyhow!("连接已结束"))?;
+        ensure!(wait.recv().unwrap_or(false), "拖出未完成");
+    }
+    Ok(())
+}
+
+fn split_transfer(
+    event: Action,
+    _drop_target: bool,
+) -> (Action, Option<(Promise, Sender<bool>)>, Option<[u16; 2]>) {
+    match event {
+        #[cfg(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", feature = "linux-gui")
+        ))]
+        Action::Fetch(file, reply) => (Action::Files(None), Some((file, reply)), None),
+        #[cfg(any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", feature = "linux-gui")
+        ))]
+        Action::DropFiles(paths, xy) => {
+            (Action::Files(Some(paths)), None, _drop_target.then_some(xy))
+        }
+        other => (other, None, None),
+    }
+}
 fn transfer(
-    host: String,
+    endpoint: (String, Route),
     ticket: String,
     key: [u8; 32],
     paths: Option<Vec<PathBuf>>,
+    promise: Option<Promise>,
+    point: Option<[u16; 2]>,
     ui: Sender<Update>,
     cancel: Arc<AtomicBool>,
-) -> Result<()> {
+) -> Result<u8> {
+    let (host, route) = endpoint;
     let rate = setting("FILE_MBPS").parse::<u32>().unwrap_or(870).min(2500);
-    let (_guard, mut r, mut w): (Box<dyn Send>, direct::Input, direct::Sink) = if native(&host) {
-        let (guard, r, w, _) = direct::dial(&host, &ticket, true, |_| false)?;
-        (Box::new(guard), r, w)
-    } else {
-        let mut c = ssh(&host);
-        if destination(&host).1.is_some() {
-            c.arg("--bridge-files");
+    let (_guard, mut r, mut w): (Box<dyn Send>, direct::Input, direct::Sink) =
+        if route == Route::Direct {
+            let (guard, r, w, _) = direct::dial(&host, &ticket, true, || None)?;
+            (Box::new(guard), r, w)
         } else {
-            c.arg(remote("desklink-media")).args(["files", &ticket]);
-        }
-        let mut p = Ssh(c.spawn()?);
-        let w = p.0.stdin.take().unwrap();
-        let r = p.0.stdout.take().unwrap();
-        (Box::new(p), Box::new(r), Box::new(w))
-    };
+            let mut c = ssh_session(&host, false);
+            if destination(&host).1.is_some() {
+                c.arg("--bridge-files");
+            } else {
+                c.arg(remote("desklink-media")).args(["files", &ticket]);
+            }
+            let mut p = Ssh(c.spawn()?);
+            let w = p.0.stdin.take().unwrap();
+            let r = p.0.stdout.take().unwrap();
+            (Box::new(p), Box::new(r), Box::new(w))
+        };
     w.write_all(&key)?;
-    w.write_all(&[if paths.is_some() { 1 } else { 2 }])?;
+    w.write_all(&[if promise.is_some() {
+        3
+    } else if point.is_some() {
+        4
+    } else if paths.is_some() {
+        1
+    } else {
+        2
+    }])?;
     w.write_all(&rate.to_be_bytes())?;
+    if let Some([x, y]) = point {
+        w.write_all(&x.to_be_bytes())?;
+        w.write_all(&y.to_be_bytes())?;
+    }
     let (tx, rx) = mpsc::channel();
+    let stopped = cancel.clone();
     thread::spawn(move || {
         let mut last = Instant::now();
         let mut report = |i: usize, n: usize, d: u64, total: u64| {
+            ensure!(!stopped.load(Ordering::Relaxed), "已取消");
             if last.elapsed() > Duration::from_millis(200) {
                 let _ = ui.send(Update::Info(format!(
                     "文件 {i}/{n} · {:.1}/{:.1} MiB",
@@ -337,17 +509,30 @@ fn transfer(
             }
             Ok(())
         };
-        let job = (|| -> Result<()> {
-            if let Some(list) = paths {
+        let job = (|| -> Result<u8> {
+            if let Some(file) = promise {
+                w.write_all(&file.token.to_be_bytes())?;
+                w.write_all(&file.index.to_be_bytes())?;
+                w.flush()?;
+                #[cfg(any(windows, target_os = "linux"))]
+                receive_drop(&mut r, &file.destination, &file.name, &mut report)?;
+                #[cfg(not(any(windows, target_os = "linux")))]
+                receive_promise(&mut r, &file.destination, &file.name, &mut report)?;
+            } else if let Some(list) = paths {
                 send_files(&mut w, &list, rate, &mut report)?;
                 let mut ack = [0; 2];
                 r.read_exact(&mut ack)?;
-                ensure!(&ack == b"OK", "文件校验失败")
+                ensure!(&ack == b"OK", "文件校验失败");
+                if point.is_some() {
+                    let mut result = [0];
+                    r.read_exact(&mut result)?;
+                    return Ok(result[0]);
+                }
             } else {
                 let names = receive_files(&mut r, &downloads()?, &mut report)?;
                 ensure!(!names.is_empty(), "已取消")
             }
-            Ok(())
+            Ok(0)
         })();
         let _ = tx.send(job);
     });
@@ -424,7 +609,10 @@ fn udp(
     }
     Ok(())
 }
-fn greet<R: Read + Send + 'static>(mut r: R) -> Result<(R, Cmd)> {
+fn greet<R: Read + Send + 'static>(r: R) -> Result<(R, Cmd)> {
+    greet_with_timeout(r, Duration::from_secs(15))
+}
+fn greet_with_timeout<R: Read + Send + 'static>(mut r: R, timeout: Duration) -> Result<(R, Cmd)> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut magic = [0; MAGIC.len()];
@@ -436,7 +624,7 @@ fn greet<R: Read + Send + 'static>(mut r: R) -> Result<(R, Cmd)> {
             }
         }
     });
-    Ok(rx.recv_timeout(Duration::from_secs(15))?)
+    Ok(rx.recv_timeout(timeout)?)
 }
 // Only persist preferences. Input, clipboard and file actions belong to the
 // connection on which they were issued and must never be replayed.
@@ -482,6 +670,12 @@ impl Controls {
                 scroll: o.scroll,
                 bands: o.scroll && setting("BANDS") != "0",
                 trace: setting("TRACE") == "1",
+                drag: cfg!(any(
+                    windows,
+                    target_os = "macos",
+                    all(target_os = "linux", feature = "linux-gui")
+                )),
+                upload_drop: false,
                 burst: cfg!(target_os = "macos") && setting("BURST") != "0",
             },
         )?;
@@ -514,6 +708,46 @@ impl Controls {
         }
     }
 }
+type Opened = (Box<dyn Send>, direct::Input, Output, Cmd);
+fn open_ssh(host: &str, ticket: &str, retry: bool, _ui: &Sender<Update>) -> Result<Opened> {
+    #[cfg(not(target_os = "android"))]
+    let (p, r, out) = {
+        let mut cmd = ssh_session(host, retry);
+        if destination(host).1.is_some() {
+            cmd.arg("--bridge");
+        } else {
+            cmd.arg(remote("desklink-video-session"))
+                .args(["open", ticket, "49215"]);
+        }
+        let mut p = Ssh(cmd.spawn()?);
+        let r = p.0.stdout.take().unwrap();
+        let out = output(p.0.stdin.take().unwrap());
+        (p, r, out)
+    };
+    // Android 由应用内 SSH 接管远端命令。每次重连都创建独立的双向管道。
+    #[cfg(target_os = "android")]
+    let (p, r, out) = {
+        let command = match destination(host).1 {
+            Some(bin) => format!("{bin} --bridge"),
+            None => format!(
+                "exec {} open {ticket} 49215",
+                remote("desklink-video-session")
+            ),
+        };
+        crate::android::channel(_ui, command)?
+    };
+    let timeout = if Route::initial(host) == Route::AutoSsh && !retry {
+        5
+    } else {
+        15
+    };
+    let (r, greeting) = greet_with_timeout(r, Duration::from_secs(timeout))?;
+    ensure!(
+        matches!(greeting, Cmd::Hello { .. } | Cmd::Busy(..) | Cmd::Error(_)),
+        "无效 SSH 桌面响应"
+    );
+    Ok((Box::new(p), Box::new(r), out, greeting))
+}
 const RETRY_WINDOW: Duration = Duration::from_secs(90);
 fn connect(
     o: Options,
@@ -530,6 +764,7 @@ fn connect(
     };
     let mut retry: Option<Instant> = None;
     let mut host = String::new();
+    let mut route = Route::Direct;
     let mut attempt = 0;
     loop {
         if let Some(start) = retry {
@@ -557,25 +792,46 @@ fn connect(
             host = targets
                 .next()
                 .context("无法连接，请检查主机地址、端口和共享状态")?;
+            route = Route::initial(&host);
             #[cfg(target_os = "macos")]
             let _ = ui.send(Update::Target(host.clone()));
             #[cfg(not(target_os = "macos"))]
             let _ = ui.send(Update::Info(format!("正在连接 {host}")));
         }
         let ticket = format!("x870.{:08x}", u32::from_be_bytes(random()?));
-        let (p, r, out): (Box<dyn Send>, direct::Input, Output) = if native(&host) {
-            let pipe = direct::dial(&host, &ticket, false, |code| {
+        // 只有首次连接尚未收到协议响应时允许回退。Busy、拒绝和已建立的会话均锁定原通道。
+        let ssh = if route != Route::Direct {
+            match open_ssh(&host, &ticket, retry.is_some(), &ui) {
+                Ok(session) => {
+                    let _ = ui.send(Update::Info("SSH 已连接".into()));
+                    Some(session)
+                }
+                Err(_) if retry.is_some() => continue,
+                Err(_) if route == Route::AutoSsh => {
+                    route = Route::Direct;
+                    eprintln!("SSH unavailable, trying DeskLink direct");
+                    None
+                }
+                Err(_) if !targets.as_slice().is_empty() => continue,
+                Err(e) => return Err(e.context("SSH 连接失败，请检查密钥或远端启动器")),
+            }
+        } else {
+            None
+        };
+        let (p, mut r, out, mut greeting): Opened = if let Some(session) = ssh {
+            session
+        } else {
+            let pipe = direct::dial(&host, &ticket, false, || {
                 if retry.is_some() || state.options.probe > 0 {
-                    return false;
+                    return None;
                 }
                 let (tx, rx) = mpsc::channel();
-                let _ = ui.send(Update::Pair(
-                    format!(
-                        "主机 {host} · 配对码 {code}\n请核对主机显示的配对码，仅在两端一致时允许。"
-                    ),
+                ui.send(Update::Password(
+                    format!("连接 {host} · 请输入 DeskLink 共享密码"),
                     tx,
-                ));
-                rx.recv_timeout(Duration::from_secs(55)).unwrap_or(false)
+                ))
+                .ok()?;
+                rx.recv_timeout(Duration::from_secs(145)).ok().flatten()
             });
             let (guard, reader, writer, platform) = match pipe {
                 Ok(pipe) => pipe,
@@ -606,43 +862,15 @@ fn connect(
             if platform != 1 {
                 state.options.mode = "keep".into();
             }
-            // 每条控制消息末尾都会 flush，将长度、类型和载荷合为一次认证写入。
+            let Ok((reader, greeting)) = greet(reader) else {
+                continue;
+            };
             (
                 Box::new(guard),
                 reader,
                 output(std::io::BufWriter::with_capacity(4096, writer)),
+                greeting,
             )
-        } else {
-            #[cfg(not(target_os = "android"))]
-            let (p, r, out) = {
-                let mut cmd = ssh_session(&host, retry.is_some());
-                if destination(&host).1.is_some() {
-                    cmd.arg("--bridge");
-                } else {
-                    cmd.arg(remote("desklink-video-session"))
-                        .args(["open", &ticket, "49215"]);
-                }
-                let mut p = Ssh(cmd.spawn()?);
-                let r = p.0.stdout.take().unwrap();
-                let out = output(p.0.stdin.take().unwrap());
-                (p, r, out)
-            };
-            // Android 由应用内 SSH 接管远端命令。每次重连都创建独立的双向管道。
-            #[cfg(target_os = "android")]
-            let (p, r, out) = {
-                let command = match destination(&host).1 {
-                    Some(bin) => format!("{bin} --bridge"),
-                    None => format!(
-                        "exec {} open {ticket} 49215",
-                        remote("desklink-video-session")
-                    ),
-                };
-                crate::android::channel(&ui, command)?
-            };
-            (Box::new(p), Box::new(r), out)
-        };
-        let Ok((mut r, mut greeting)) = greet(r) else {
-            continue;
         };
         if let Cmd::Busy(peer, generation) = greeting {
             if retry.is_some() {
@@ -676,12 +904,13 @@ fn connect(
             let _ = ui.send(Update::Info("正在等待原桌面恢复…".into()));
             (r, greeting) = greet(r).context("接管未完成，请重新连接")?;
         }
-        let (key, file_key, port) = match greeting {
+        let (key, file_key, port, _drop_target) = match greeting {
             Cmd::Hello {
                 key,
                 file_key,
                 port,
-            } => (key, file_key, port),
+                drop_target,
+            } => (key, file_key, port, drop_target),
             Cmd::Error(e) if retry.is_some() && e == "桌面服务正在切换或不可用，请稍后重试" => {
                 continue
             }
@@ -703,7 +932,7 @@ fn connect(
         #[cfg(target_os = "android")]
         {
             // 文件授权只属于本次已验证的桌面，每次重连都换新。
-            let cmd = if native(&host) {
+            let cmd = if route == Route::Direct {
                 format!("direct:{ticket}")
             } else {
                 match destination(&host).1 {
@@ -755,12 +984,14 @@ fn connect(
             let host = host.clone();
             scope.spawn(move || {
                 let mut cancel = Arc::new(AtomicBool::new(false));
+                let busy = Arc::new(AtomicBool::new(false));
                 while live.load(Ordering::Relaxed) {
                     let event = match controls.actions.recv_timeout(Duration::from_millis(200)) {
                         Ok(x) => x,
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(_) => Action::Cmd(Cmd::Quit),
                     };
+                    let (event, promise, point) = split_transfer(event, _drop_target);
                     let persistent = controls.remember(&event);
                     if !live.load(Ordering::Acquire) {
                         break;
@@ -779,20 +1010,63 @@ fn connect(
                             }
                             control(&w, &c)
                         }
+                        #[cfg(not(target_os = "android"))]
+                        Action::Agent(batch) => batch.submit(&w),
                         Action::Data(k, data) => send(&w, k, &[], &data),
                         Action::Cancel => {
                             cancel.store(true, Ordering::Relaxed);
                             Ok(())
                         }
+                        #[cfg(any(
+                            windows,
+                            target_os = "macos",
+                            all(target_os = "linux", feature = "linux-gui")
+                        ))]
+                        Action::Fetch(..) => unreachable!(),
+                        #[cfg(any(
+                            windows,
+                            target_os = "macos",
+                            all(target_os = "linux", feature = "linux-gui")
+                        ))]
+                        Action::DropFiles(..) => unreachable!(),
                         Action::Files(paths) => {
-                            cancel.store(true, Ordering::Relaxed);
+                            // 新拖放不能静默取消正在写入的文件。Finder 的多条承诺由专用队列串行提交。
+                            if busy.swap(true, Ordering::AcqRel) {
+                                let _ = u.send(Update::FilesDone(
+                                    "已有文件正在传输，请完成或取消后再拖放".into(),
+                                ));
+                                continue;
+                            }
+                            let working = busy.clone();
                             cancel = Arc::new(AtomicBool::new(false));
                             let (h, t, ui, flag) =
                                 (host.clone(), ticket.clone(), u.clone(), cancel.clone());
                             thread::spawn(move || {
-                                let result = transfer(h, t, file_key, paths, ui.clone(), flag);
+                                let (file, reply) = promise.unzip();
+                                let promised = file.is_some();
+                                let result = transfer(
+                                    (h, route),
+                                    t,
+                                    file_key,
+                                    paths,
+                                    file,
+                                    point,
+                                    ui.clone(),
+                                    flag,
+                                );
+                                working.store(false, Ordering::Release);
+                                if let Some(reply) = reply {
+                                    let _ = reply.send(result.is_ok());
+                                }
                                 let _ = ui.send(Update::FilesDone(match result {
-                                    Ok(()) => "文件已校验，保存至 ~/Downloads/DeskLink".into(),
+                                    Ok(_) if promised => "文件已校验，已保存到拖放位置".into(),
+                                    Ok(3) => "文件已校验，已保存到目标文件夹".into(),
+                                    Ok(1) => "文件已交给 Linux 文件管理器".into(),
+                                    Ok(2) => "文件已校验，已保存到远端桌面".into(),
+                                    Ok(_) if point.is_some() => {
+                                        "目标未接收拖放，已保存到远端 Downloads/DeskLink".into()
+                                    }
+                                    Ok(_) => "文件已校验，保存至 ~/Downloads/DeskLink".into(),
                                     Err(e) => e.to_string(),
                                 }));
                             });
@@ -807,6 +1081,8 @@ fn connect(
                 let _ = tx.send(Incoming::End);
             });
             let result = receive(rx, frames.clone(), ui.clone(), &out, &ready, reconnecting);
+            #[cfg(not(target_os = "android"))]
+            crate::agent::invalidate();
             alive.store(false, Ordering::Release);
             // Closing SSH also releases any writer blocked in a full pipe. Join
             // the old action reader before handing its queue to the new session.
@@ -873,6 +1149,19 @@ fn receive(
                     let _ = ui.send(Update::Mode(c, b, u));
                 }
                 Cmd::Error(s) => bail!("{s}"),
+                #[cfg(any(
+                    windows,
+                    target_os = "macos",
+                    all(target_os = "linux", feature = "linux-gui")
+                ))]
+                Cmd::Drag(token, names)
+                    if (1..=256).contains(&names.len())
+                        && names
+                            .iter()
+                            .all(|n| valid(n.strip_suffix('/').unwrap_or(n))) =>
+                {
+                    let _ = ui.send(Update::Drag(token, names));
+                }
                 Cmd::Status(s) => {
                     let _ = ui.send(Update::Info(s));
                 }
@@ -1099,8 +1388,20 @@ pub fn entry() -> i32 {
         match std::env::args().nth(1).as_deref() {
             #[cfg(target_os = "macos")]
             Some("--capture-vt") => return crate::portable::video::capture_entry(),
-            Some("--server" | "--pair" | "--pair-ui") => {
-                let pair = std::env::args().nth(1).unwrap() != "--server";
+            Some("--set-password") => {
+                use std::io::{BufRead, IsTerminal};
+                ensure!(
+                    !std::io::stdin().is_terminal(),
+                    "请通过标准输入管道提供共享密码，或在共享本机中设置"
+                );
+                let mut password = String::new();
+                std::io::stdin().lock().take(260).read_line(&mut password)?;
+                while password.ends_with(['\r', '\n']) {
+                    password.pop();
+                }
+                return direct::password::host::configure(password);
+            }
+            Some("--server" | "--pair-ui") => {
                 let port = std::env::args()
                     .nth(2)
                     .map(|v| v.parse::<u16>())
@@ -1108,9 +1409,9 @@ pub fn entry() -> i32 {
                     .unwrap_or(direct::PORT);
                 ensure!(port > 0, "端口无效");
                 #[cfg(target_os = "linux")]
-                return direct::serve(port, pair);
+                return direct::serve(port);
                 #[cfg(any(windows, target_os = "macos"))]
-                return crate::portable::serve(port, pair);
+                return crate::portable::serve(port);
             }
             Some(cmd @ ("--devices" | "--allow" | "--revoke")) => {
                 return direct::access::manage(cmd, &std::env::args().skip(2).collect::<Vec<_>>())
@@ -1134,7 +1435,7 @@ pub fn entry() -> i32 {
         }
         #[cfg(windows)]
         {
-            crate::windows::run(o)
+            crate::windows::run(o).inspect_err(crate::windows::show_error)
         }
         #[cfg(all(target_os = "linux", feature = "linux-gui"))]
         {
@@ -1165,7 +1466,7 @@ fn addresses() {
     );
     assert_eq!(
         hosts("host:49215,host:8080,[fd11::7]:1234,fd11::7").unwrap(),
-        ["host", "host:8080", "[fd11::7]:1234", "fd11::7"]
+        ["host:49215", "host:8080", "[fd11::7]:1234", "fd11::7"]
     );
     for s in [
         "host:0",
@@ -1210,7 +1511,29 @@ fn ssh_destinations() {
         assert_eq!(udp_host(h), "host");
         assert!(ssh(h).get_args().any(|v| v == "alice@host"));
     }
+    for (value, endpoint, port) in [
+        ("ssh://Office", "Office", None),
+        ("alice@Office:2222", "alice@Office", Some("2222")),
+        ("ssh://[fd11::7]:49215", "fd11::7", Some("49215")),
+        ("mac://user@[fd11::7]:22", "user@fd11::7", Some("22")),
+        ("win://user@pc:2222", "user@pc", Some("2222")),
+    ] {
+        assert_eq!(hosts(value).unwrap(), [value]);
+        assert!(!bare_address(value));
+        let cmd = ssh(value);
+        let args = cmd
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(args.windows(2).find(|a| a[0] == "--").unwrap()[1], endpoint);
+        assert_eq!(args.windows(2).find(|a| a[0] == "-p").map(|a| a[1]), port);
+    }
     for bad in [
+        "ssh://",
+        "ssh://-o",
+        "ssh://alice@pc:0",
+        "user@box:65536",
+        "ssh://user:pass@box",
         "win://",
         "mac://-o",
         "win://a@b & whoami",
@@ -1293,6 +1616,44 @@ mod tests {
         tx.send(Action::Cmd(Cmd::Quit)).unwrap();
         c.offline(Duration::ZERO);
         assert!(c.quit);
+    }
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn automatic_ssh_only_for_unqualified_names() {
+        if std::env::var_os("DESKLINK_SSH").is_some() {
+            return;
+        }
+        for name in ["Office", "192.0.2.10", "fd11::10", "[fd11::10]"] {
+            let h = hosts(name).unwrap().remove(0);
+            assert_eq!(Route::initial(&h), Route::AutoSsh);
+            let cmd = ssh_session(&h, false);
+            let args = cmd.get_args().collect::<Vec<_>>();
+            for option in [
+                "BatchMode=yes",
+                "StrictHostKeyChecking=yes",
+                "PreferredAuthentications=publickey",
+                "ClearAllForwardings=yes",
+                "ConnectTimeout=2",
+            ] {
+                assert!(args.iter().any(|a| *a == option));
+            }
+            assert_eq!(*args.last().unwrap(), "exec");
+            assert_eq!(args[args.len() - 2], name.trim_matches(['[', ']']));
+        }
+        for name in ["Office:49215", "[fd11::10]:49215", "host:5555"] {
+            assert_eq!(Route::initial(&hosts(name).unwrap()[0]), Route::Direct);
+        }
+        for name in [
+            "ssh://Office",
+            "alice@Office",
+            "mac://Office",
+            "win://Office",
+        ] {
+            assert_eq!(Route::initial(name), Route::Ssh);
+            assert!(!ssh_session(name, false)
+                .get_args()
+                .any(|a| a == "BatchMode=yes"));
+        }
     }
     #[test]
     fn retry_only_on_transport_failure() {

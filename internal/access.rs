@@ -81,7 +81,7 @@ impl Policy {
     }
     // 仅受限会话检查上行命令，视频、音频下行及完整权限会话不经过此解析。
     pub(super) fn forward(self, mut r: impl Read, mut w: impl Write) -> Result<()> {
-        if self.control && self.clipboard && self.audio {
+        if self.control && self.clipboard && self.audio && self.files {
             io::copy(&mut r, &mut w)?;
             return Ok(());
         }
@@ -111,11 +111,18 @@ impl Policy {
                 wire::CONTROL => {
                     let mut cmd: Cmd = serde_json::from_slice(&b)?;
                     match &mut cmd {
-                        Cmd::Start { mode, .. } => {
+                        Cmd::Start {
+                            mode,
+                            drag,
+                            upload_drop,
+                            ..
+                        } => {
+                            *drag &= self.control && self.files;
+                            *upload_drop &= self.control && self.files;
                             if !self.control {
                                 *mode = "keep".into();
-                                b = serde_json::to_vec(&cmd)?;
                             }
+                            b = serde_json::to_vec(&cmd)?;
                             true
                         }
                         Cmd::Key(..) | Cmd::Mouse(..) | Cmd::Rotate(_) => self.control,
@@ -159,6 +166,10 @@ pub(super) fn initial() -> Result<String> {
 }
 
 pub(super) fn audit(event: &str, device: &str, peer: &str) {
+    // 单元测试使用临时设备库，禁止写入真实用户审计文件。
+    if cfg!(test) {
+        return;
+    }
     static LOG: Mutex<()> = Mutex::new(());
     let Ok(_guard) = LOG.lock() else { return };
     let Ok(p) = path() else { return };
@@ -265,9 +276,33 @@ pub(super) fn watch(p: &Path, peer: Key, socket: &TcpStream) -> Result<(Policy, 
     Ok((policy, Watch(tx)))
 }
 
+#[cfg(any(feature = "linux-gui", windows))]
+pub(crate) fn manage_ui(
+    ask: impl FnOnce(&str) -> Option<String>,
+    mut choose: impl FnMut(&str, &[String]) -> Option<usize>,
+) -> String {
+    manage_panel(ask, |devices, choices| {
+        let mut items = devices.to_vec();
+        items.push("设置或修改共享密码…".into());
+        let index = choose("授权设备 · 最近地址 / 设备指纹 / 权限", &items)?;
+        let action = if index == devices.len() {
+            0
+        } else {
+            choose("修改权限会断开该设备的当前连接", choices)?
+        };
+        Some((index, action))
+    })
+}
+
 #[cfg(any(feature = "linux-gui", windows, target_os = "macos"))]
-pub(crate) fn manage_ui(mut choose: impl FnMut(&str, &[String]) -> Option<usize>) -> String {
-    fn run(choose: &mut impl FnMut(&str, &[String]) -> Option<usize>) -> Result<&'static str> {
+pub(crate) fn manage_panel(
+    ask: impl FnOnce(&str) -> Option<String>,
+    choose: impl FnOnce(&[String], &[String]) -> Option<(usize, usize)>,
+) -> String {
+    fn run(
+        ask: impl FnOnce(&str) -> Option<String>,
+        choose: impl FnOnce(&[String], &[String]) -> Option<(usize, usize)>,
+    ) -> Result<&'static str> {
         let p = path()?;
         // 不在等待用户操作时持有设备库锁。提交时再次按指纹核对。
         let d = {
@@ -275,9 +310,6 @@ pub(crate) fn manage_ui(mut choose: impl FnMut(&str, &[String]) -> Option<usize>
             Devices::load(&p)?
         };
         let keys: Vec<_> = d.clients.iter().map(id).collect();
-        if keys.is_empty() {
-            return Ok("暂无授权设备");
-        }
         let log = fs::read_to_string(p.with_file_name("access.log")).unwrap_or_default();
         let items = keys
             .iter()
@@ -298,11 +330,6 @@ pub(crate) fn manage_ui(mut choose: impl FnMut(&str, &[String]) -> Option<usize>
                 )
             })
             .collect::<Vec<_>>();
-        let Some(index) = choose("授权设备 · 最近地址 / 设备指纹 / 权限", &items)
-        else {
-            return Ok("");
-        };
-        let key = keys.get(index).context("设备选择无效")?;
         let choices = [
             "保持不变",
             "仅观看",
@@ -314,10 +341,18 @@ pub(crate) fn manage_ui(mut choose: impl FnMut(&str, &[String]) -> Option<usize>
             "撤销授权",
         ]
         .map(String::from);
-        let Some(i) = choose(&format!("{} · 修改后会断开当前连接", &key[..12]), &choices)
-        else {
+        let Some((index, i)) = choose(&items, &choices) else {
             return Ok("");
         };
+        if index == keys.len() {
+            let Some(value) = ask("设置新共享密码（至少 12 个字符），已授权设备保留")
+            else {
+                return Ok("");
+            };
+            password::host::configure(value)?;
+            return Ok("共享密码已更新");
+        }
+        let key = keys.get(index).context("设备选择无效")?;
         match i {
             0 => return Ok(""),
             7 => manage("--revoke", std::slice::from_ref(key))?,
@@ -340,7 +375,7 @@ pub(crate) fn manage_ui(mut choose: impl FnMut(&str, &[String]) -> Option<usize>
         }
         Ok("已保存设备授权")
     }
-    run(&mut choose)
+    run(ask, choose)
         .map(str::to_owned)
         .unwrap_or_else(|e| e.to_string())
 }
@@ -374,6 +409,8 @@ mod tests {
                 bands: false,
                 trace: false,
                 burst: false,
+                drag: true,
+                upload_drop: true,
             },
             Cmd::Mouse(1, 2, 1, true),
             Cmd::Key(1, true),
@@ -396,6 +433,8 @@ mod tests {
             ("view", 2),
             ("control", 5),
             ("control,clipboard", 10),
+            ("control,clipboard,audio", 11),
+            ("control,files", 5),
             ("view,audio", 3),
         ] {
             let mut result = vec![];
@@ -406,6 +445,16 @@ mod tests {
             let mut count = 0;
             while !r.is_empty() {
                 let (_, body) = wire::read(&mut r).unwrap();
+                if count == 0 {
+                    let Cmd::Start {
+                        drag, upload_drop, ..
+                    } = serde_json::from_slice(&body).unwrap()
+                    else {
+                        panic!("missing start")
+                    };
+                    assert_eq!(drag, policy == "control,files");
+                    assert_eq!(drag, upload_drop);
+                }
                 if count == 0 && policy.starts_with("view") {
                     assert!(
                         matches!(serde_json::from_slice::<Cmd>(&body).unwrap(),Cmd::Start{mode,..} if mode=="keep")
@@ -425,6 +474,7 @@ mod tests {
     #[test]
     fn vault_round_trip() {
         let d = Devices {
+            password: None,
             secret: [4; 32],
             clients: BTreeSet::new(),
             last: None,

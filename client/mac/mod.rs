@@ -7,6 +7,7 @@ macro_rules! ui_log {
 }
 mod controls;
 mod decode;
+mod drag;
 mod keys;
 #[path = "../../host/portable/mac.rs"]
 pub(crate) mod platform;
@@ -59,6 +60,8 @@ struct App {
     board: Clipboard,
     audio: Audio,
     recovering: bool,
+    ocr: bool,
+    ocr_active: bool,
     watch: crate::resume::Watch,
     frames: render::Frames,
     activity: Option<(u32, Instant)>,
@@ -69,6 +72,7 @@ struct App {
     changed: Instant,
     size: Size,
     video: Size,
+    drag: drag::Drag,
     mode: String,
     report: Instant,
     total: u64,
@@ -97,6 +101,25 @@ fn group(bar: Id, title: &str) -> Id {
     say!(menu, "release");
     menu
 }
+fn password(message: &str) -> Option<String> {
+    let panel = Owned(new("NSAlert"));
+    say!(panel.0, "setMessageText:", ns("DeskLink 共享密码"));
+    say!(panel.0, "setInformativeText:", ns(message));
+    let field = Owned(get!(
+        alloc("NSSecureTextField"),
+        "initWithFrame:",
+        rect(380., 26.)
+    ));
+    say!(panel.0, "setAccessoryView:", field.0);
+    say!(
+        get!(panel.0, "window"),
+        "setInitialFirstResponder:",
+        field.0
+    );
+    get!(panel.0, "addButtonWithTitle:", ns("确定"));
+    get!(panel.0, "addButtonWithTitle:", ns("取消"));
+    (get!(panel.0, "runModal") == 1000).then(|| text(get!(field.0, "stringValue")))
+}
 fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
     for (t, a, k) in [
         ("剪切", "cut:", "x"),
@@ -119,7 +142,7 @@ fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
     say!(
         alert,
         "setInformativeText:",
-        ns("输入 IP 或主机名，可带端口，自动识别系统。同一台主机的备用地址用逗号分隔。连上后按 ⌘N 可再开一个窗口。")
+        ns("输入 IP 或主机名。优先使用已有 SSH 密钥，无法使用时自动直连。")
     );
     let field = get!(alloc("NSTextField"), "initWithFrame:", rect(400., 26.));
     say!(
@@ -127,7 +150,7 @@ fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
         "setStringValue:",
         ns(&hosts(&o.addr).unwrap_or_default().join(", "))
     );
-    say!(field, "setPlaceholderString:", ns("desktop.local:49215"));
+    say!(field, "setPlaceholderString:", ns("desktop.local"));
     say!(alert, "setAccessoryView:", field);
     say!(field, "release");
     say!(alert, "setShowsSuppressionButton:", true);
@@ -141,27 +164,59 @@ fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
     activate(app);
     ui_log!("mac_menu phase=chooser running={}", yes!(app, "isRunning"));
     get!(alert, "addButtonWithTitle:", ns("共享本机"));
-    get!(alert, "addButtonWithTitle:", ns("设备授权"));
+    get!(alert, "addButtonWithTitle:", ns("管理本机共享…"));
     loop {
         match get!(alert, "runModal") {
             1000 => (),
             1003 => {
-                let result = crate::direct::access::manage_ui(|title, items| {
+                let result = crate::direct::access::manage_panel(password, |devices, choices| {
                     let panel = Owned(new("NSAlert"));
-                    say!(panel.0, "setMessageText:", ns(title));
-                    let menu = Owned(get!(
-                        alloc("NSPopUpButton"),
-                        "initWithFrame:pullsDown:",
-                        rect(530., 30.),
-                        false
-                    ));
-                    for item in items {
-                        say!(menu.0, "addItemWithTitle:", ns(item));
+                    say!(panel.0, "setMessageText:", ns("管理本机共享"));
+                    if devices.is_empty() {
+                        say!(
+                            panel.0,
+                            "setInformativeText:",
+                            ns("暂无设备连接过这台 Mac。连接其他电脑只需在连接窗口输入地址。")
+                        );
+                        get!(panel.0, "addButtonWithTitle:", ns("完成"));
+                        get!(panel.0, "addButtonWithTitle:", ns("设置共享密码…"));
+                        return (get!(panel.0, "runModal") == 1001).then_some((0, 0));
                     }
-                    say!(panel.0, "setAccessoryView:", menu.0);
-                    get!(panel.0, "addButtonWithTitle:", ns("确定"));
+                    say!(
+                        panel.0,
+                        "setInformativeText:",
+                        ns("选择访问这台 Mac 的设备和权限。更改权限将断开该设备当前的连接。")
+                    );
+                    let form = Owned(get!(alloc("NSView"), "initWithFrame:", rect(540., 66.)));
+                    let popup = |items: &[String], y: f64| {
+                        let mut frame = rect(540., 30.);
+                        frame.origin.y = y;
+                        let menu = Owned(get!(
+                            alloc("NSPopUpButton"),
+                            "initWithFrame:pullsDown:",
+                            frame,
+                            false
+                        ));
+                        for item in items {
+                            say!(menu.0, "addItemWithTitle:", ns(item));
+                        }
+                        say!(form.0, "addSubview:", menu.0);
+                        menu
+                    };
+                    let device = popup(devices, 34.);
+                    let action = popup(choices, 0.);
+                    say!(panel.0, "setAccessoryView:", form.0);
+                    get!(panel.0, "addButtonWithTitle:", ns("保存"));
                     get!(panel.0, "addButtonWithTitle:", ns("取消"));
-                    (get!(panel.0, "runModal") == 1000).then(|| get!(menu.0, "indexOfSelectedItem"))
+                    get!(panel.0, "addButtonWithTitle:", ns("修改共享密码…"));
+                    match get!(panel.0, "runModal") {
+                        1000 => Some((
+                            get!(device.0, "indexOfSelectedItem"),
+                            get!(action.0, "indexOfSelectedItem"),
+                        )),
+                        1002 => Some((devices.len(), 0)),
+                        _ => None,
+                    }
                 });
                 if !result.is_empty() {
                     say!(alert, "setInformativeText:", ns(&result));
@@ -172,13 +227,16 @@ fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
                 let result = (|| -> Result<()> {
                     // 在可见的主进程中请求录屏和辅助功能权限，系统提示不占用子进程监听超时。
                     platform::init()?;
+                    if !crate::direct::password::host::prepare(password)? {
+                        return Ok(());
+                    }
                     let mut child = crate::session::start_sharing()?;
                     let panel = Owned(new("NSAlert"));
                     say!(panel.0, "setMessageText:", ns("共享本机 · TCP 49215"));
                     say!(
                         panel.0,
                         "setInformativeText:",
-                        ns("前 120 秒允许新设备请求配对。请核对两端配对码。")
+                        ns("新设备输入共享密码，已授权设备自动连接。")
                     );
                     get!(panel.0, "addButtonWithTitle:", ns("停止共享"));
                     get!(panel.0, "runModal");
@@ -238,6 +296,7 @@ fn menu(app: Id, view: Id) -> Vec<(usize, Id)> {
     {
         add(desk, t, 2 + i, "")
     }
+    add(desk, "辅助功能 · 本机文字识别", 26, "");
     let files = group(bar, "传输");
     for (t, k, n) in [
         ("自动同步剪贴板", "", 23),
@@ -321,7 +380,9 @@ fn selections(o: &Options, auto: bool) -> [usize; 4] {
 impl App {
     fn refresh_menu(&self) {
         for &(tag, item) in &self.items {
-            let checked = self.selected.contains(&tag) || (tag == 23 && self.board.enabled);
+            let checked = self.selected.contains(&tag)
+                || (tag == 23 && self.board.enabled)
+                || (tag == 26 && self.ocr);
             say!(item, "setState:", checked as isize);
         }
     }
@@ -332,14 +393,23 @@ impl App {
         say!(
             self.win,
             "setTitle:",
-            ns(&format!("DeskLink  ·  {}  ·  {t}", self.host))
+            ns(&format!(
+                "DeskLink  ·  {}{}  ·  {t}",
+                crate::agent::label(),
+                self.host
+            ))
         )
+    }
+    fn file_notice(&mut self, t: &str) {
+        self.notice(t);
+        unsafe { drag::dl_file_notice(self.view, ns(t)) }
     }
     fn notice(&mut self, t: &str) {
         self.until = Instant::now() + Duration::from_millis(1500);
         self.title(t)
     }
     fn release(&mut self) {
+        self.drag = Default::default();
         self.flags = 0;
         self.cmd(Cmd::Release)
     }
@@ -379,6 +449,18 @@ impl App {
                 0.0f64
             ),
             25 => self.quit(),
+            26 => {
+                self.ocr = !self.ocr;
+                self.refresh_menu();
+                if !self.ocr {
+                    self.clear_ocr();
+                }
+                self.notice(if self.ocr {
+                    "本机识别已开启，画面文字将提供给辅助功能"
+                } else {
+                    "本机文字识别已关闭"
+                });
+            }
             2 => say!(self.win, "toggleFullScreen:", 0usize),
             3..=6 => {
                 self.auto = tag == 3;
@@ -448,11 +530,24 @@ impl App {
             _ => (),
         }
     }
+    fn clear_ocr(&mut self) {
+        self.ocr_active = false;
+        let mut s = self.stats.lock().unwrap();
+        s.sample_text = false;
+        s.text_frame = None;
+        drop(s);
+        unsafe {
+            drag::dl_clear_text(self.view);
+        }
+    }
     fn quit(&mut self) {
         if self.closing {
             return;
         }
         self.closing = true;
+        if self.ocr_active {
+            self.clear_ocr();
+        }
         self.release();
         self.cmd(Cmd::Quit);
         self.stats.lock().unwrap().pipeline += 1;
@@ -564,7 +659,8 @@ impl App {
             self.check_video(now);
         }
         let bounds = invoke!(Rect, self.view, "bounds");
-        if bounds.size.w != self.size.w || bounds.size.h != self.size.h {
+        let resized = bounds.size.w != self.size.w || bounds.size.h != self.size.h;
+        if resized {
             self.size = bounds.size;
             self.changed = now;
             let t = class("CATransaction");
@@ -584,7 +680,10 @@ impl App {
             let s = self.stats.lock().unwrap();
             (s.size, s.count, s.bytes, s.skips, s.failures)
         };
-        self.video = shown;
+        let geometry_changed = resized || shown.w != self.video.w || shown.h != self.video.h;
+        if geometry_changed {
+            self.video = shown;
+        }
         if self.menu_probe && total >= (self.probe / 2).max(1) {
             self.menu_probe = false;
             self.probe_menu();
@@ -607,13 +706,8 @@ impl App {
                     self.host = crate::mac_menu::host_label(&host);
                     self.title("正在连接");
                 }
-                Update::Pair(text, reply) => {
-                    let a = Owned(new("NSAlert"));
-                    say!(a.0, "setMessageText:", ns("核对配对码"));
-                    say!(a.0, "setInformativeText:", ns(&text));
-                    get!(a.0, "addButtonWithTitle:", ns("取消"));
-                    get!(a.0, "addButtonWithTitle:", ns("允许"));
-                    let _ = reply.send(get!(a.0, "runModal") == 1001);
+                Update::Password(message, reply) => {
+                    let _ = reply.send(password(&message));
                 }
                 Update::Busy(host, peer, reply) => {
                     let a = new("NSAlert");
@@ -658,6 +752,7 @@ impl App {
                     self.activity = None;
                     self.recovering = waiting;
                     self.started = now;
+                    self.drag = Default::default();
                     self.flags = 0;
                     self.wheel = [0.; 2];
                     self.board.reset();
@@ -676,7 +771,15 @@ impl App {
                     );
                     ui_log!("mode {}", self.mode)
                 }
-                Update::Info(t) | Update::FilesDone(t) => self.notice(&t),
+                Update::Drag(token, names) => {
+                    if self.drag.down && !self.recovering {
+                        self.notice(&format!("拖出画面到 Finder 可复制 {} 个文件", names.len()));
+                        self.drag.offer = Some((token, names));
+                        self.export_drag();
+                    }
+                }
+                Update::Info(t) => self.notice(&t),
+                Update::FilesDone(t) => self.file_notice(&t),
                 Update::Sound(data) => self.audio.play(&data),
                 Update::Clipboard(a, b) => {
                     if self.view == windows::current() && !windows::choosing() && !self.recovering {
@@ -707,6 +810,43 @@ impl App {
         {
             self.quit();
             return;
+        }
+        let reading = self.ocr
+            && !self.closing
+            && !self.recovering
+            && total > 0
+            && yes!(self.win, "isKeyWindow");
+        if self.ocr_active
+            && (!reading
+                || geometry_changed
+                || (total == self.total && self.report.elapsed() >= Duration::from_secs(1)))
+        {
+            self.clear_ocr();
+        }
+        if reading {
+            let mut s = self.stats.lock().unwrap();
+            if !self.ocr_active || self.report.elapsed() >= Duration::from_secs(1) {
+                s.sample_text = true;
+            }
+            self.ocr_active = true;
+            let image = s.text_frame.take();
+            drop(s);
+            if let Some(image) = image {
+                unsafe {
+                    drag::dl_read_text(self.view, image.0);
+                }
+            }
+        }
+        if resized || self.report.elapsed() >= Duration::from_secs(1) {
+            unsafe {
+                drag::dl_accessible(
+                    self.view,
+                    ns(&self.host),
+                    shown.w,
+                    shown.h,
+                    !self.recovering && total > 0,
+                );
+            }
         }
         if self.report.elapsed() >= Duration::from_secs(1) {
             let elapsed = self.report.elapsed().as_secs_f64();
@@ -750,24 +890,63 @@ impl App {
             }
         }
     }
+    fn video_rect(&self) -> Option<[f64; 4]> {
+        crate::mac_menu::video_rect(self.size.w, self.size.h, self.video.w, self.video.h)
+    }
+    // 网络响应可能晚于最后一次移动事件，光标停在窗口外时也能进入原生拖放。
+    fn export_drag(&mut self) -> bool {
+        if self.drag.outside.0 == 0
+            || !self.drag.down
+            || get!(class("NSEvent"), "pressedMouseButtons") & 1 == 0
+        {
+            return false;
+        }
+        let Some((token, names)) = self.drag.offer.take() else {
+            return false;
+        };
+        let event = std::mem::take(&mut self.drag.outside);
+        // 取消 Linux 的原拖拽，避免松手时在主机端移动源文件。
+        self.cmd(Cmd::Key(9, true));
+        self.cmd(Cmd::Key(9, false));
+        self.release();
+        drag::begin(self.view, event.0, self.tx.clone(), token, names);
+        true
+    }
     fn mouse(&mut self, what: &str, e: Id) {
         if self.recovering {
             return;
         }
         let p = invoke!(Point, e, "locationInWindow");
-        let v = self.video;
-        let s = self.size;
-        if v.w <= 0. || v.h <= 0. || s.w <= 0. || s.h <= 0. {
+        let Some([left, bottom, w, h]) = self.video_rect() else {
             return;
-        }
-        let scale = (s.w / v.w).min(s.h / v.h);
-        let x = 0.5 + (p.x - s.w / 2.) / (scale * v.w);
-        let y = 0.5 - (p.y - s.h / 2.) / (scale * v.h);
+        };
+        let x = (p.x - left) / w;
+        let y = 1. - (p.y - bottom) / h;
         if !what.ends_with("Up:")
             && !what.ends_with("Dragged:")
             && (!(0.0..=1.).contains(&x) || !(0.0..=1.).contains(&y))
         {
             return;
+        }
+        match what {
+            "mouseDown:" => {
+                self.drag = drag::Drag {
+                    down: true,
+                    ..Default::default()
+                };
+            }
+            "mouseUp:" => self.drag = Default::default(),
+            "mouseDragged:" if self.drag.down => {
+                if !(0.0..=1.).contains(&x) || !(0.0..=1.).contains(&y) {
+                    self.drag.outside = Owned(get!(e, "retain"));
+                    if self.export_drag() {
+                        return;
+                    }
+                } else {
+                    self.drag.outside = Owned::default();
+                }
+            }
+            _ => (),
         }
         let (x, y) = ((x * 65535.).round() as u16, (y * 65535.).round() as u16);
         if what == "scrollWheel:" {
@@ -802,11 +981,52 @@ impl App {
         }
     }
 }
+// 激活窗口会同步通知其他会话释放按键，调用 AppKit 前先结束视图借用。
+fn focus_on_mouse_down(view: Id) {
+    let Some(dispatcher) = windows::lookup(view) else {
+        return;
+    };
+    let (app, win) = {
+        let Ok(slot) = dispatcher.view.try_borrow() else {
+            return;
+        };
+        let Some(a) = slot.as_ref() else { return };
+        if a.closing || a.recovering || a.probe != 0 {
+            return;
+        }
+        (a.app, a.win)
+    };
+    if windows::choosing() || get!(app, "modalWindow") != 0 || get!(win, "attachedSheet") != 0 {
+        return;
+    }
+    if !yes!(app, "isActive") || !yes!(win, "isKeyWindow") {
+        activate(app);
+        say!(win, "makeKeyAndOrderFront:", 0usize);
+        ui_log!("mac_focus source=down key={}", yes!(win, "isKeyWindow"));
+    }
+    if get!(win, "firstResponder") != view {
+        yes!(win, "makeFirstResponder:", view);
+    }
+}
+
+// 让 AppKit 直接投递首次按下，无需合成或重放鼠标事件。
+extern "C" fn accepts_first_mouse(view: Id, _: Id, _: Id) -> bool {
+    let win = get!(view, "window");
+    win != 0
+        && !windows::choosing()
+        && get!(win, "attachedSheet") == 0
+        && get!(
+            get!(class("NSApplication"), "sharedApplication"),
+            "modalWindow"
+        ) == 0
+}
 extern "C" fn dispatch(target: Id, s: Id, e: Id) {
     let name = unsafe { CStr::from_ptr(sel_getName(s)) }
         .to_str()
         .unwrap_or("");
     match name {
+        // 移过后台窗口不改变层级。首次按下由 acceptsFirstMouse: 直接投递。
+        "mouseDown:" | "rightMouseDown:" | "otherMouseDown:" => focus_on_mouse_down(target),
         "deskRestored:" => {
             ui_log!("mac_menu phase=restored");
             return;
@@ -824,6 +1044,9 @@ extern "C" fn dispatch(target: Id, s: Id, e: Id) {
             return;
         }
         "newDesktop:" => {
+            if !crate::agent::label().is_empty() {
+                return;
+            }
             let app = get!(class("NSApplication"), "sharedApplication");
             if let Err(err) = windows::open_next(app) {
                 let alert = Owned(new("NSAlert"));
@@ -970,6 +1193,13 @@ fn register() -> Id {
         ] {
             class_addMethod(c, sel(name), dispatch as *const (), c"v@:@".as_ptr());
         }
+        class_addMethod(
+            c,
+            sel("acceptsFirstMouse:"),
+            accepts_first_mouse as *const (),
+            c"B@:@".as_ptr(),
+        );
+        drag::dl_register_drop(c);
         tracking::register(c);
         class_addMethod(
             c,
@@ -1129,6 +1359,9 @@ fn start(app: Id, mut o: Options, probe: u64) -> Result<Option<SessionStats>> {
     let content = Owned(get!(alloc("DeskLinkRustView"), "initWithFrame:", dims));
     let view = content.0;
     say!(win, "setContentView:", view);
+    if probe == 0 {
+        unsafe { drag::dl_enable_drop(view) }
+    }
     say!(win, "setDelegate:", view);
     say!(view, "setWantsLayer:", true);
     let layer = new("AVSampleBufferDisplayLayer");
@@ -1192,6 +1425,8 @@ fn start(app: Id, mut o: Options, probe: u64) -> Result<Option<SessionStats>> {
         board,
         audio: Audio::default(),
         recovering: false,
+        ocr: false,
+        ocr_active: false,
         watch: crate::resume::Watch::new(now),
         frames,
         activity: None,
@@ -1202,6 +1437,7 @@ fn start(app: Id, mut o: Options, probe: u64) -> Result<Option<SessionStats>> {
         changed: now,
         size: dims.size,
         video: Size::default(),
+        drag: Default::default(),
         mode: "TCP".into(),
         report: now,
         total: 0,

@@ -1,3 +1,5 @@
+mod drag;
+use desklink::drop_target;
 mod helpers;
 mod input;
 mod stream;
@@ -65,7 +67,8 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
     let mut input = input::Input::open()?;
     let key = random()?;
     let file_key = random()?;
-    helpers::files(path, file_key)?;
+    let offers = drag::Offers::default();
+    helpers::files(path, file_key, offers.clone())?;
     let sock = UdpSocket::bind("[::]:0")
         .or_else(|_| UdpSocket::bind("0.0.0.0:0"))
         .ok();
@@ -84,6 +87,7 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
             port,
             key,
             file_key,
+            drop_target: true,
         },
     )?;
     let (tx, rx) = mpsc::sync_channel(2);
@@ -117,10 +121,21 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
         bands,
         trace,
         burst,
+        drag,
+        upload_drop,
     }) = rx.recv_timeout(Duration::from_secs(12))?
     else {
         bail!("no start")
     };
+    offers.enabled.store(drag || upload_drop, Ordering::Release);
+    if drag {
+        let (output, held) = (out.clone(), input.left.clone());
+        thread::spawn(move || {
+            if let Err(e) = drag::watch(output, held, offers) {
+                eprintln!("drag monitor stopped: {e}")
+            }
+        });
+    }
     link.manual(limit);
     link.trace = trace;
     link.burst = burst;

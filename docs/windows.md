@@ -1,6 +1,12 @@
 # Windows 与 macOS 双端使用说明
 
-新版直接运行 DeskLink.exe 或 DeskLink.app 即可。输入主机名或 IP 直连。Windows 和 Mac 均可点击「共享本机」。直连免 SSH，无需移动到用户目录。两端随包提供 FFmpeg，参见[直连指南](direct.md)。
+新版直接运行 DeskLink.exe 或 DeskLink.app 即可。输入主机名或 IP 后优先使用已配置的 Linux SSH 密钥，无法使用时自动直连。Windows 和 Mac 均可点击「共享本机」。直连免 SSH，无需移动到用户目录。两端随包提供 FFmpeg，参见[直连指南](direct.md)。
+
+## Windows 客户端
+
+- 在「连接」中选择「新建连接」可以同时控制多台主机。按 Ctrl+Alt+Enter 进入或退出全屏。
+- 「视频」默认跟随窗口比例，调整大小后等待 350 毫秒再切换横竖屏。也可固定方向或保持主机方向。「码率上限」可在连接时调整。标题栏显示窗口提交帧率、分辨率、编码和传输方式。
+- 2.8.6 起，Windows 可作为控制端和被控端，与资源管理器、Finder 和 Linux X11 Dolphin 之间支持[文件和文件夹双向拖放](direct.md#文件拖放)。请先打开目标文件夹再拖到空白处。进度和结果在画面底部显示。
 
 ## 旧版 SSH 模式
 
@@ -38,4 +44,4 @@ Mac 客户端同时连接 Linux 和 Windows 时，在第一个远程窗口中按
 
 ## 构建
 
-Windows 原生环境可在仓库根目录执行 `cargo build --release --locked --bin desklink`，配合 client/windows 中的启动脚本运行。Linux 安装 MinGW-w64、Rust 的 x86_64-pc-windows-gnu 目标、Python 3 和 Bash 后执行 `make windows`。Windows 压缩包为 dist/DeskLink-Windows.zip。FFmpeg 作为单独程序提供，未嵌入压缩包。Mac 的正常构建与签名见 docs/technical.md。
+Windows 原生环境可在仓库根目录执行 `cargo build --release --locked --bin desklink`，配合 client/windows 中的启动脚本运行。Linux 安装 MinGW-w64、Rust 的 x86_64-pc-windows-gnu 目标、Python 3 和 Bash 后执行 `make windows`。Windows 压缩包为 dist/DeskLink-Windows.zip。FFmpeg 以独立程序随包提供。Mac 的正常构建与签名见 docs/technical.md。

@@ -30,6 +30,8 @@ pub enum Cmd {
         port: u16,
         key: [u8; 32],
         file_key: [u8; 32],
+        #[serde(default)]
+        drop_target: bool,
     },
     Start {
         mode: String,
@@ -42,6 +44,10 @@ pub enum Cmd {
         trace: bool,
         #[serde(default)]
         burst: bool,
+        #[serde(default)]
+        drag: bool,
+        #[serde(default)]
+        upload_drop: bool,
     },
     Key(u8, bool),
     Mouse(u16, u16, u8, bool),
@@ -60,6 +66,7 @@ pub enum Cmd {
     Missing(u32, Vec<u16>),
     Ack(u32),
     Status(String),
+    Drag(u64, Vec<String>),
     Error(String),
     Mode(String, u8, bool),
     Ping,

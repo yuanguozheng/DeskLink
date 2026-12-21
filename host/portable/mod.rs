@@ -1,6 +1,29 @@
 //! Runs in the logged-in user's interactive session. SSH launches only the
 //! local relay so the capture process never lives in a Windows service session.
 pub(crate) mod video;
+#[cfg(windows)]
+mod windows_drag;
+#[cfg(windows)]
+use windows_drag as drops;
+#[cfg(target_os = "macos")]
+mod mac_drag;
+#[cfg(target_os = "macos")]
+use mac_drag as drops;
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+mod drops {
+    use super::*;
+    #[derive(Default)]
+    pub struct Source;
+    impl Source {
+        pub fn press(&mut self, _: bool) {}
+        pub fn poll(&mut self, _: [u16; 2]) -> Option<Vec<PathBuf>> {
+            None
+        }
+    }
+    pub fn destination(_: [u16; 2]) -> Result<PathBuf> {
+        bail!("unsupported")
+    }
+}
 #[cfg(target_os = "macos")]
 use crate::mac::platform;
 #[cfg(windows)]
@@ -144,11 +167,12 @@ pub fn bridge(files: bool) -> Result<()> {
 struct Owner {
     id: String,
     file_key: [u8; 32],
+    offers: crate::offers::Offers,
     stop: std::sync::atomic::AtomicBool,
 }
 type Slot = Arc<Mutex<Option<Arc<Owner>>>>;
 
-pub fn serve(port: u16, pair: bool) -> Result<()> {
+pub fn serve(port: u16) -> Result<()> {
     platform::init()?;
     ensure!(
         video::ffmpeg()
@@ -180,7 +204,7 @@ pub fn serve(port: u16, pair: bool) -> Result<()> {
     fs::rename(tmp, path)?;
     // 回环中继同时供兼容模式使用，对外监听只接受已加密的 DeskLink 协议。
     thread::spawn(move || {
-        if let Err(e) = crate::direct::serve(port, pair) {
+        if let Err(e) = crate::direct::serve(port) {
             eprintln!("DeskLink: {e}");
             std::process::exit(1);
         }
@@ -208,7 +232,14 @@ pub fn serve(port: u16, pair: bool) -> Result<()> {
     }
     Ok(())
 }
-fn files(mut s: TcpStream, slot: &Slot) -> Result<()> {
+fn files(s: TcpStream, slot: &Slot) -> Result<()> {
+    files_at(s, slot, drops::destination)
+}
+fn files_at(
+    mut s: TcpStream,
+    slot: &Slot,
+    resolve: impl FnOnce([u16; 2]) -> Result<PathBuf>,
+) -> Result<()> {
     let owner = slot.lock().unwrap().clone().context("no desktop")?;
     let mut key = [0; 32];
     s.read_exact(&mut key)?;
@@ -223,6 +254,7 @@ fn files(mut s: TcpStream, slot: &Slot) -> Result<()> {
         );
         Ok(())
     };
+    check(0, 0, 0, 0)?;
     match request[0] {
         1 => {
             receive_files(&mut s, &downloads()?, &mut check)?;
@@ -234,6 +266,34 @@ fn files(mut s: TcpStream, slot: &Slot) -> Result<()> {
             } else {
                 s.write_all(&[0, 0])?
             }
+        }
+        3 if owner
+            .offers
+            .enabled
+            .load(std::sync::atomic::Ordering::Acquire) =>
+        {
+            let mut bytes = [0; 10];
+            s.read_exact(&mut bytes)?;
+            let p = owner.offers.take(
+                u64::from_be_bytes(bytes[..8].try_into()?),
+                be16(&bytes[8..]) as usize,
+            )?;
+            send_files(&mut s, &[p], be32(&request[1..]).min(2500), &mut check)?;
+        }
+        4 if owner
+            .offers
+            .enabled
+            .load(std::sync::atomic::Ordering::Acquire) =>
+        {
+            let mut xy = [0; 4];
+            s.read_exact(&mut xy)?;
+            let point = [be16(&xy[..2]), be16(&xy[2..])];
+            let (dir, code) = match resolve(point) {
+                Ok(dir) => (dir, 3),
+                Err(_) => (downloads()?, 0),
+            };
+            receive_files(&mut s, &dir, &mut check)?;
+            s.write_all(&[b'O', b'K', code])?;
         }
         _ => bail!("bad file action"),
     }
@@ -262,6 +322,7 @@ fn claim(s: &mut TcpStream, slot: &Slot) -> Result<()> {
     let owner = Arc::new(Owner {
         id: format!("{:032x}", u128::from_be_bytes(random()?)),
         file_key: random()?,
+        offers: Default::default(),
         stop: false.into(),
     });
     {
@@ -364,6 +425,7 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
         &Cmd::Hello {
             key,
             file_key: owner.file_key,
+            drop_target: true,
             port,
         },
     )?;
@@ -375,11 +437,19 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
         limit,
         burst,
         trace,
+        drag,
+        upload_drop,
         ..
     } = serde_json::from_slice(&b)?
     else {
         bail!("start")
     };
+    owner
+        .offers
+        .enabled
+        .store(drag || upload_drop, std::sync::atomic::Ordering::Release);
+    let mut source = drag.then(drops::Source::default);
+    let mut offered = false;
     link.manual(limit);
     link.burst = burst;
     link.trace = trace;
@@ -430,6 +500,15 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
             !owner.stop.load(std::sync::atomic::Ordering::Acquire),
             "此会话已结束，桌面已被接管"
         );
+        if input.buttons[1] && !offered {
+            if let Some(paths) = source.as_mut().and_then(|d| d.poll(input.last.into())) {
+                offered = true;
+                match owner.offers.offer(paths) {
+                    Ok(msg) => control(out, &msg)?,
+                    Err(e) => control(out, &Cmd::Status(e.to_string()))?,
+                }
+            }
+        }
         if encoder.is_none() {
             let name = *choices
                 .first()
@@ -454,10 +533,21 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
                     if k > 0 && k < 4 {
                         input.buttons[k as usize] = b;
                     }
+                    if k == 1 {
+                        offered = false;
+                        if let Some(d) = source.as_mut() {
+                            d.press(b);
+                        }
+                    }
                     input.last = (x, y);
                     platform::mouse(x, y, k, b)
                 }
-                Cmd::Release => input = Input::default(),
+                Cmd::Release => {
+                    if let Some(d) = source.as_mut() {
+                        d.press(false);
+                    }
+                    input = Input::default();
+                }
                 Cmd::Rate(n) => {
                     link.manual(n);
                     if !cfg!(target_os = "macos") && link.budget != encoded_rate {
@@ -632,4 +722,68 @@ fn local_relay_checks_both_peers() {
             assert!(server.is_err() && res.is_err());
         }
     }
+}
+
+#[test]
+fn portable_drag_roundtrip() -> Result<()> {
+    let root =
+        std::env::temp_dir().join(format!("dl-drop-{:032x}", u128::from_be_bytes(random()?)));
+    let src = root.join("src/目录");
+    let dest = root.join("dest");
+    fs::create_dir_all(src.join("empty"))?;
+    fs::create_dir_all(&dest)?;
+    fs::write(src.join("file.txt"), b"desklink")?;
+    let owner = Arc::new(Owner {
+        id: "test".into(),
+        file_key: random()?,
+        stop: false.into(),
+        offers: Default::default(),
+    });
+    let slot = Arc::new(Mutex::new(Some(owner.clone())));
+    let run = |req: &[u8]| -> Result<Vec<u8>> {
+        let l = TcpListener::bind("127.0.0.1:0")?;
+        let mut s = TcpStream::connect(l.local_addr()?)?;
+        let (server, _) = l.accept()?;
+        let slot = slot.clone();
+        let dest = dest.clone();
+        let task = thread::spawn(move || {
+            files_at(server, &slot, |xy| {
+                ensure!(xy == [12, 32]);
+                Ok(dest)
+            })
+        });
+        s.write_all(&owner.file_key)?;
+        s.write_all(req)?;
+        s.shutdown(Shutdown::Write)?;
+        let mut data = vec![];
+        let read = s.read_to_end(&mut data);
+        task.join().unwrap()?;
+        read?;
+        Ok(data)
+    };
+    let mut put = vec![4, 0, 0, 0, 0, 0, 12, 0, 32];
+    let mut cb = |_, _, _, _| Ok(());
+    send_files(&mut put, &[src], 0, &mut cb)?;
+    assert!(run(&put).is_err());
+    assert_eq!(dest.read_dir()?.count(), 0);
+    owner
+        .offers
+        .enabled
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(run(&put)?, b"OK\x03");
+    let Cmd::Drag(token, names) = owner.offers.offer(vec![dest.join("目录")])? else {
+        unreachable!()
+    };
+    assert_eq!(names, ["目录/"]);
+    let mut get = vec![3, 0, 0, 0, 0];
+    get.extend(token.to_be_bytes());
+    get.extend([0, 0]);
+    receive_drop(&mut &run(&get)?[..], &root, &names[0], &mut cb)?;
+    assert!(root.join("目录/empty").is_dir());
+    assert_eq!(fs::read(root.join("目录/file.txt"))?, b"desklink");
+    assert!(run(&get).is_err());
+    owner.stop.store(true, std::sync::atomic::Ordering::Release);
+    assert!(run(&put).is_err());
+    fs::remove_dir_all(root)?;
+    Ok(())
 }

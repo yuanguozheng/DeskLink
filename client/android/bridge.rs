@@ -30,6 +30,7 @@ pub fn channel(ui: &Sender<Update>, cmd: String) -> Result<(Guard, UnixStream, O
 struct Session {
     client: Client,
     busy: Option<Sender<bool>>,
+    password: Option<Sender<Option<String>>>,
     event: Vec<u8>,
 }
 
@@ -55,6 +56,7 @@ unsafe extern "C" fn dl_open(addr: *const u8, n: usize, flags: i32, rate: u8) ->
     Box::into_raw(Box::new(Session {
         client,
         busy: None,
+        password: None,
         event: Vec::new(),
     }))
 }
@@ -94,6 +96,16 @@ unsafe extern "C" fn dl_close(s: *mut Session) {
 unsafe extern "C" fn dl_send(s: &mut Session, data: *const u8, n: usize) {
     let bytes = slice::from_raw_parts(data, n);
     match bytes {
+        [b'P', data @ ..] => {
+            if let Some(tx) = s.password.take() {
+                let _ = tx.send(
+                    std::str::from_utf8(data)
+                        .ok()
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned),
+                );
+            }
+        }
         b"yes" | b"no" => {
             if let Some(tx) = s.busy.take() {
                 let _ = tx.send(bytes == b"yes");
@@ -136,8 +148,8 @@ unsafe extern "C" fn dl_poll(s: &mut Session, meta: *mut i32) -> *const u8 {
                 ),
                 Update::Info(v) | Update::FilesDone(v) => (3, v.into_bytes()),
                 Update::Closed(v) => (4, v.into_bytes()),
-                Update::Pair(text, reply) => {
-                    s.busy = Some(reply);
+                Update::Password(text, reply) => {
+                    s.password = Some(reply);
                     (12, text.into_bytes())
                 }
                 Update::Platform(linux) => (13, vec![linux as u8]),
@@ -192,7 +204,7 @@ unsafe extern "C" fn dl_files(spec: *const u8, n: usize) -> i32 {
         let (host, ticket) = std::str::from_utf8(data)?
             .split_once('\n')
             .ok_or_else(|| anyhow::anyhow!("无效文件通道"))?;
-        let (guard, mut r, mut w, _) = crate::direct::dial(host, ticket, true, |_| false)?;
+        let (guard, mut r, mut w, _) = crate::direct::dial(host, ticket, true, || None)?;
         let (mut local, java) = UnixStream::pair()?;
         let mut reader = local.try_clone()?;
         let close = guard.0.try_clone()?;

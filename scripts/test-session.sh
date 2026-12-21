@@ -41,10 +41,14 @@ SH
 chmod 700 "$lab/ssh"
 export DESKLINK_SHARE_TEST=1 DESKLINK_SSH="$lab/ssh"
 if [[ "${1:-}" != --direct ]];then export DBUS_SESSION_BUS_ADDRESS="unix:path=$lab/no-bus";fi
-if [[ "${1:-}" == --viewer ]]; then
+if [[ "${1:-}" == --viewer || "${1:-}" == --mcp || "${1:-}" == --mcp-control ]]; then
     test ! -e /tmp/.X11-unix/X187
     export QT_QPA_PLATFORM=xcb QT_IM_MODULE=compose QT_SCREEN_SCALE_FACTORS=1
     export DESKLINK_VIEWER="$PWD/dist/linux-client/DeskLink/desklink"
+    if [[ "$1" != --viewer ]]; then
+        HOME="$lab" timeout 40 xvfb-run -n 186 -s "-screen 0 1280x720x24 -nolisten tcp -noreset" /usr/bin/python3 client/testdata/linux_agent.py "$1"
+        exit $?
+    fi
     HOME="$lab" timeout 40 xvfb-run -n 186 -s '-screen 0 1280x720x24 -nolisten tcp -noreset' /usr/bin/python3 client/testdata/linux_viewer.py
     exit
 fi

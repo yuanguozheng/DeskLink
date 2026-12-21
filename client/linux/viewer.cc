@@ -1,4 +1,8 @@
 #include <QProcess>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QUrl>
+#include <QFile>
 #include <QInputDialog>
 #include "video.h"
 #include <QActionGroup>
@@ -31,6 +35,7 @@
 #include <deque>
 #include <mutex>
 
+extern "C" void dl_agent_frame(int x, int y, int width, int height, int rw, int rh);
 struct Event {
   const char *name;
   int a = 0, b = 0, c = 0, d = 0;
@@ -48,6 +53,8 @@ static void textEvent(const char *name, QByteArray data) {
 }
 
 class Screen final : public QOpenGLWidget {
+  QSize remoteSize;
+  QRect remoteRect;
   Renderer renderer;
   std::mutex mutex;
   std::unique_ptr<Picture> pending, shown;
@@ -93,6 +100,17 @@ class Screen final : public QOpenGLWidget {
     if (!dirty)
       return;
     dirty = false;
+    auto frame = shown->frame.get();
+    const int x = qRound(r.x() * scale);
+    const int y = qRound((height() - r.y() - r.height()) * scale);
+    const QSize dims(frame->width,frame->height);
+    if (dims!=remoteSize || r!=remoteRect) {
+      remoteSize=dims;
+      remoteRect=r;
+      setAccessibleDescription(QString("Remote desktop %1×%2. Video area in view points: x=%3 y=%4 width=%5 height=%6")
+          .arg(dims.width()).arg(dims.height()).arg(r.x()).arg(r.y()).arg(r.width()).arg(r.height()));
+    }
+    dl_agent_frame(x,y,qRound(r.width()*scale),qRound(r.height()*scale),frame->width,frame->height);
     count++;
     if (count == 1 || timer.elapsed() >= 1000) {
       auto f = shown->frame.get();
@@ -113,7 +131,52 @@ class Screen final : public QOpenGLWidget {
       push({"quit"});
     }
   }
+  bool leftHeld = false, offered = false, exporting = false;
+  void resetDrag() {
+    if (exporting) setCursor(Qt::BlankCursor);
+    leftHeld = offered = exporting = false;
+  }
+  void exportAt(QPoint pt) {
+    if (!leftHeld || !offered || exporting || rect().contains(pt)) return;
+    exporting = true;
+    setCursor(Qt::DragCopyCursor);
+    push({"key", 9, 1});
+    push({"key", 9, 0});
+    push({"release"});
+  }
+  void dragEnterEvent(QDragEnterEvent *e) override {
+    const auto urls = e->mimeData()->urls();
+    if (urls.isEmpty() || urls.size() > 256 || !(e->possibleActions() & Qt::CopyAction)) return;
+    for (const auto &u : urls)
+      if (!u.isLocalFile() || !u.host().isEmpty()) return;
+    e->setDropAction(Qt::CopyAction);
+    e->accept();
+  }
+  void dragMoveEvent(QDragMoveEvent *e) override {
+    if (!area().contains(e->position().toPoint())) {e->ignore(); return;}
+    e->setDropAction(Qt::CopyAction);
+    e->accept();
+  }
+  void dropEvent(QDropEvent *e) override {
+    const QRect r = area();
+    const QPoint pt = e->position().toPoint() - r.topLeft();
+    if (r.width()<2 || r.height()<2 || !r.contains(e->position().toPoint())) return;
+    QByteArray paths;
+    const auto urls = e->mimeData()->urls();
+    if (urls.isEmpty() || urls.size()>256 || !(e->possibleActions() & Qt::CopyAction)) return;
+    for (const auto &u : urls) {
+      if (!u.isLocalFile() || !u.host().isEmpty()) return;
+      const auto path = QFile::encodeName(u.toLocalFile());
+      if (!path.startsWith('/') || path.contains(char(0))) return;
+      if (!paths.isEmpty()) paths.append(char(0));
+      paths.append(path);
+    }
+    push({"drop",int(pt.x()*65535LL/(r.width()-1)),int(pt.y()*65535LL/(r.height()-1)),0,0,paths});
+    e->setDropAction(Qt::CopyAction);
+    e->accept();
+  }
   void key(QKeyEvent *e, bool down) {
+    if (exporting && e->key()==Qt::Key_Escape) {resetDrag();return;}
     if (e->isAutoRepeat())
       return;
     auto k = e->nativeScanCode();
@@ -129,6 +192,7 @@ class Screen final : public QOpenGLWidget {
     return QOpenGLWidget::event(e);
   }
   void focusOutEvent(QFocusEvent *e) override {
+    resetDrag();
     push({"release"});
     wheelX = wheelY = 0;
     QOpenGLWidget::focusOutEvent(e);
@@ -155,12 +219,33 @@ class Screen final : public QOpenGLWidget {
                   : e->button() == Qt::MiddleButton ? 2
                   : e->button() == Qt::RightButton  ? 3
                                                     : 0;
+    if (k==1) {
+      if (down) {
+        resetDrag();
+        leftHeld=area().contains(e->position().toPoint());
+      } else {
+        exportAt(e->position().toPoint());
+        const bool send = exporting;
+        resetDrag();
+        if (send) {
+          const auto pt=e->globalPosition().toPoint();
+          auto *s=QGuiApplication::screenAt(pt);
+          if (s && QGuiApplication::platformName()=="xcb") {
+            const QPoint native=s->geometry().topLeft()+(pt-s->geometry().topLeft())*s->devicePixelRatio();
+            push({"fetch",native.x(),native.y()});
+          } else push({"unsupported_drop"});
+          return;
+        }
+      }
+    }
     if (k)
       pointer(e->position().toPoint(), k, down);
   }
   void mousePressEvent(QMouseEvent *e) override { button(e, true); }
   void mouseReleaseEvent(QMouseEvent *e) override { button(e, false); }
   void mouseMoveEvent(QMouseEvent *e) override {
+    exportAt(e->position().toPoint());
+    if (exporting) return;
     pointer(e->position().toPoint(), 0, false);
   }
   void wheelEvent(QWheelEvent *e) override {
@@ -179,8 +264,18 @@ class Screen final : public QOpenGLWidget {
   }
 
 public:
+  bool acceptOffer(bool enable) {
+    if (!enable) { resetDrag(); return false; }
+    if (!leftHeld || !(QApplication::mouseButtons() & Qt::LeftButton)) return false;
+    offered=true;
+    exportAt(mapFromGlobal(QCursor::pos()));
+    return true;
+  }
   unsigned probe = qEnvironmentVariableIntValue("DESKLINK_UI_PROBE");
   explicit Screen(QWidget *p) : QOpenGLWidget(p) {
+    setObjectName("desklink_remote_desktop");
+    setAccessibleName("Remote desktop");
+    setAcceptDrops(true);
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
     setCursor(Qt::BlankCursor);
@@ -375,6 +470,20 @@ static int argc = 1;
 static char title[] = "DeskLink";
 static char *argv[] = {title, nullptr};
 extern "C" void dl_devices();
+extern "C" bool dl_prepare_share();
+extern "C" bool dl_password(const char *message, unsigned char *output) {
+  bool ok = false;
+  auto data = QInputDialog::getText(QApplication::activeWindow(), "DeskLink", QString::fromUtf8(message),
+      QLineEdit::Password, {}, &ok).toUtf8();
+  if (!ok) return false;
+  if (data.size() > 256) {
+    QMessageBox::warning(QApplication::activeWindow(), "DeskLink", "密码最多 256 字节");
+    return false;
+  }
+  std::copy(data.begin(), data.end(), output);
+  data.fill(0);
+  return true;
+}
 extern "C" int dl_choose_device(const char *title, const char *items) {
   auto entries = QString::fromUtf8(items).split('\n');
   bool ok = false;
@@ -414,7 +523,7 @@ extern "C" const char *dl_init(const char *value, bool ask, int *options) {
     host.setPlaceholderText("IP 或主机名，默认端口 49215");
     host.setClearButtonEnabled(true);
     layout.addWidget(&host);
-    QLabel tip("自动识别平台。可输入 主机:端口 或 [IPv6]:端口。");
+    QLabel tip("输入 IP 或主机名，优先使用 SSH 密钥，失败时自动直连。");
     tip.setWordWrap(true);
     layout.addWidget(&tip);
     QFormLayout form;
@@ -453,6 +562,7 @@ extern "C" const char *dl_init(const char *value, bool ask, int *options) {
     QObject::connect(devices, &QPushButton::clicked, &dialog, [] { dl_devices(); });
     auto share = actions.addButton("共享本机", QDialogButtonBox::ActionRole);
     QObject::connect(share, &QPushButton::clicked, &dialog, [&] {
+      if (!dl_prepare_share()) return;
       QProcess server;
       server.setProcessChannelMode(QProcess::ForwardedErrorChannel);
       server.start(QCoreApplication::applicationFilePath(), {"--pair-ui"});
@@ -464,7 +574,7 @@ extern "C" const char *dl_init(const char *value, bool ask, int *options) {
         return;
       }
       QMessageBox stop(QMessageBox::Information, "DeskLink",
-          "共享本机 · TCP 49215\n前 120 秒允许新设备请求配对，请核对两端配对码。",
+          "共享本机 · TCP 49215\n新设备输入共享密码，已授权设备自动连接。",
           QMessageBox::Close, &dialog);
       stop.button(QMessageBox::Close)->setText("停止共享");
       QObject::connect(&server, &QProcess::finished, &stop, &QDialog::reject);
@@ -498,9 +608,9 @@ extern "C" void dl_error(const char *msg) {
   err.setTextFormat(Qt::PlainText);
   err.exec();
 }
-extern "C" bool dl_busy(const char *peer, bool pair) {
+extern "C" bool dl_busy(const char *peer) {
   QMessageBox q(QMessageBox::Question, "DeskLink",
-                pair ? QString::fromUtf8(peer) : QString("桌面正在由 %1 使用。断开旧连接并接管？")
+                QString("桌面正在由 %1 使用。断开旧连接并接管？")
                     .arg(QString::fromUtf8(peer)),
                 QMessageBox::Yes | QMessageBox::No, win);
   q.setTextFormat(Qt::PlainText);
@@ -508,8 +618,14 @@ extern "C" bool dl_busy(const char *peer, bool pair) {
   QTimer::singleShot(55000, &q, &QDialog::reject);
   return q.exec() == QMessageBox::Yes;
 }
+extern "C" bool dl_offer(bool enable) {return win->screenView->acceptOffer(enable);}
+static QString sessionLabel;
+extern "C" void dl_label(const char *s) {
+  sessionLabel = QString::fromUtf8(s);
+  win->screenView->setAccessibleName("Remote desktop · " + sessionLabel);
+}
 extern "C" void dl_title(const char *s) {
-  win->setWindowTitle("DeskLink · " + QString::fromUtf8(s));
+  win->setWindowTitle("DeskLink · " + sessionLabel + " · " + QString::fromUtf8(s));
 }
 extern "C" void dl_paste(const uint8_t *b, size_t n) { win->paste(b, n); }
 extern "C" const char *dl_next(int *args, const uint8_t **buf, size_t *len) {

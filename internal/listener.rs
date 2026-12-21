@@ -1,75 +1,34 @@
 use super::*;
 use anyhow::bail;
-#[cfg(target_os = "macos")]
-use std::process::Command;
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 use std::{
     net::TcpListener,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
     thread,
-    time::Instant,
 };
 
-fn approve(peer: &str, code: &str) -> bool {
-    let Ok(grant) = access::initial() else {
-        return false;
-    };
-    let text=format!("设备 {peer} 请求连接。权限 {grant}（full 含控制、剪贴板、文件和音频，view 仅观看）。\n请在另一端核对配对码 {code}。\n仅在本人发起且两端一致时授权。");
-    #[cfg(target_os = "linux")]
-    {
-        let r = Command::new("/usr/bin/zenity")
-            .args([
-                "--question",
-                "--default-cancel",
-                "--timeout=55",
-                "--title=DeskLink",
-                "--text",
-                &text,
-            ])
-            .status();
-        r.is_ok_and(|v| v.success())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("/usr/bin/osascript").args(["-e",&format!("display dialog \"{text}\" buttons {{\"拒绝\",\"授权\"}} default button 1 cancel button 1 giving up after 55")]).output().is_ok_and(|v|v.status.success() && String::from_utf8_lossy(&v.stdout).contains("授权"))
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::WindowsAndMessaging::*;
-        let msg: Vec<u16> = text.encode_utf16().chain([0]).collect();
-        unsafe {
-            MessageBoxW(
-                std::ptr::null_mut(),
-                msg.as_ptr(),
-                windows_sys::w!("DeskLink"),
-                MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
-            ) == IDYES
-        }
-    }
-}
-
-// 只有两端核对本次握手的短码并明确同意才写入授权。文件通道不能触发新授权。
-pub(super) fn authorize(
-    s: &mut Session,
-    p: &Path,
-    open: bool,
-    confirm: impl FnOnce(&str) -> bool,
-) -> Result<(bool, String)> {
-    let known = s.trust(p, None, false)?;
+pub(super) fn authorize(s: &mut Session, p: &Path) -> Result<(bool, String)> {
     let mut flags = [0; 2];
     s.r.read_exact(&mut flags)?;
-    let pair = !known || flags[0] != 0;
-    if flags[1] != 0
-        && known
-        && !access::Policy::get(&vault::decode(&fs::read(p)?)?, &s.peer)?.files
-    {
+    ensure!(flags[0] <= 3 && flags[1] <= 1, "无效连接请求");
+    let (known, password) = {
+        let _guard = transaction(p)?;
+        let d = Devices::load(p)?;
+        ensure!(d.secret == s.local, "设备身份已变化");
+        let known = d.clients.contains(&s.peer);
+        if flags[1] != 0
+            && (!known || flags[0] & 1 != 0 || !access::Policy::get(&d, &s.peer)?.files)
+        {
+            s.w.write_all(&[0, 0])?;
+            bail!("未授权文件通道");
+        }
+        (known, d.password)
+    };
+    let enroll = !known || flags[0] & 1 != 0;
+    if enroll && (flags[0] & 2 == 0 || password.is_none()) {
         s.w.write_all(&[0, 0])?;
-        bail!("此设备未授权文件传输");
-    }
-    if pair && (!open || flags[1] != 0) {
-        s.w.write_all(&[0, 0])?;
-        bail!("未开放配对")
+        bail!("未设置密码或客户端版本过旧")
     }
     let platform = if cfg!(windows) {
         2
@@ -78,16 +37,34 @@ pub(super) fn authorize(
     } else {
         1
     };
-    s.w.write_all(&[platform, pair as u8])?;
-    let allow = !pair || confirm(&s.code);
+    s.w.write_all(&[platform, if enroll { 2 } else { 0 }])?;
+    if enroll {
+        s.r.tcp.set_read_timeout(Some(Duration::from_secs(150)))?;
+        password::host::verify(s, password.as_ref().context("未设置密码")?)?;
+        s.r.tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
+    }
     let mut request = [0; 5];
     s.r.read_exact(&mut request)?;
-    if !allow || request[0] != flags[1] || request[0] > 1 {
+    if request[0] != flags[1] || request[0] > 1 {
         s.w.write_all(&[0])?;
         bail!("已拒绝授权")
     }
-    if !known {
-        s.trust(p, None, true)?;
+    if enroll {
+        // 用户输入期间可能发生密码变更、撤销或身份重置，提交前持锁复查。
+        let _guard = transaction(p)?;
+        let mut d = Devices::load(p)?;
+        ensure!(
+            d.secret == s.local
+                && d.password == password
+                && (!known || d.clients.contains(&s.peer)),
+            "授权已变化，请重新连接"
+        );
+        if d.clients.insert(s.peer) {
+            let id = access::id(&s.peer);
+            d.policies.insert(id.clone(), access::initial()?);
+            d.save(p, false)?;
+            access::audit("enrolled", &id, &s.r.tcp.peer_addr()?.ip().to_string());
+        }
     }
     s.w.write_all(&[1])?;
     s.r.tcp
@@ -126,24 +103,13 @@ fn backend(files: bool, ticket: &str, peer: &str) -> Result<Command> {
     cmd.current_dir(&dir).env("SSH_CONNECTION", peer);
     Ok(cmd)
 }
-fn handle(tcp: TcpStream, until: Instant) -> Result<()> {
+fn handle(tcp: TcpStream) -> Result<()> {
     let peer = tcp.peer_addr()?.ip().to_canonical().to_string();
     let p = path()?;
     let mut s = handshake(tcp, false, &identity(&p)?)?;
-    static ASKING: AtomicBool = AtomicBool::new(false);
     let device = access::id(&s.peer);
-    let (files, ticket) = authorize(&mut s, &p, Instant::now() < until, |code| {
-        if ASKING.swap(true, Ordering::AcqRel) {
-            return false;
-        }
-        let yes = approve(&format!("{peer} · {device}"), code);
-        ASKING.store(false, Ordering::Release);
-        if yes {
-            access::audit("confirmed", &device, &peer);
-        }
-        yes
-    })
-    .inspect_err(|_| access::audit("denied", &device, &peer))?;
+    let (files, ticket) =
+        authorize(&mut s, &p).inspect_err(|_| access::audit("denied", &device, &peer))?;
     let (policy, _watch) = access::watch(&p, s.peer, &s.guard.0)?;
     ensure!(!files || policy.files, "文件未授权");
     access::audit(
@@ -200,21 +166,60 @@ fn handle(tcp: TcpStream, until: Instant) -> Result<()> {
     result?;
     Ok(())
 }
-pub fn serve(port: u16, pair: bool) -> Result<()> {
+fn bind_addresses(bind: &str, port: u16) -> Result<Vec<TcpListener>> {
+    let mut addresses = Vec::new();
+    for item in bind.split(',') {
+        let ip = item
+            .trim()
+            .parse::<std::net::IpAddr>()
+            .context("DESKLINK_BIND 需要逗号分隔的 IP 地址")?;
+        if !addresses.contains(&ip) {
+            addresses.push(ip);
+        }
+    }
+    addresses
+        .into_iter()
+        .map(|ip| {
+            let addr = std::net::SocketAddr::new(ip, port);
+            TcpListener::bind(addr).with_context(|| format!("无法监听 {addr}"))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_bind_list() {
+    assert!(bind_addresses("127.0.0.1,", 0).is_err());
+    assert!(bind_addresses("bad", 0).is_err());
+    let v = bind_addresses("127.0.0.1, 127.0.0.1", 0).unwrap();
+    assert_eq!(v.len(), 1);
+    if TcpListener::bind(("::1", 0)).is_ok() {
+        let v = bind_addresses("127.0.0.1, ::1", 0).unwrap();
+        assert_eq!(v.len(), 2);
+        for listener in v {
+            let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            listener.accept().unwrap();
+        }
+    }
+}
+
+pub fn serve(port: u16) -> Result<()> {
     let networks = access::Networks::configured()?;
     access::initial()?;
     let _ = identity(&path()?)?;
-    let listeners = if let Ok(bind) = std::env::var("DESKLINK_BIND") {
-        vec![TcpListener::bind((
-            bind.parse::<std::net::IpAddr>()?,
-            port,
-        ))?]
-    } else {
-        let v6 = TcpListener::bind(("::", port));
-        let v4 = TcpListener::bind(("0.0.0.0", port));
-        [v4, v6].into_iter().flatten().collect()
+    let listeners = match std::env::var("DESKLINK_BIND") {
+        Ok(bind) => bind_addresses(&bind, port)?,
+        Err(std::env::VarError::NotPresent) => {
+            let v6 = TcpListener::bind(("::", port));
+            let v4 = TcpListener::bind(("0.0.0.0", port));
+            [v4, v6].into_iter().flatten().collect()
+        }
+        Err(e) => return Err(e.into()),
     };
     ensure!(!listeners.is_empty(), "无法监听端口 {port}");
+    for listener in &listeners {
+        eprintln!("DeskLink listening {}", listener.local_addr()?);
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--pair-ui")) {
         // 只有监听成功才通知启动窗口。窗口意外退出时管道 EOF，不能遗留无人看管的共享。
         thread::spawn(|| {
@@ -226,15 +231,7 @@ pub fn serve(port: u16, pair: bool) -> Result<()> {
         ready.write_all(b"READY\n")?;
         ready.flush()?;
     }
-    let until = Instant::now() + Duration::from_secs(if pair { 120 } else { 0 });
-    eprintln!(
-        "DeskLink · TCP {port} · {} · 关闭进程停止共享",
-        if pair {
-            "120 秒内允许请求配对"
-        } else {
-            "仅已配对设备"
-        }
-    );
+    eprintln!("DeskLink · TCP {port} · 新设备需共享密码，已授权设备自动连接");
     static ACTIVE: AtomicUsize = AtomicUsize::new(0);
     thread::scope(|scope| {
         for listener in listeners {
@@ -254,7 +251,7 @@ pub fn serve(port: u16, pair: bool) -> Result<()> {
                     }
 
                     thread::spawn(move || {
-                        if let Err(e) = handle(socket, until) {
+                        if let Err(e) = handle(socket) {
                             eprintln!("DeskLink 会话结束 · {e}");
                         }
                         ACTIVE.fetch_sub(1, Ordering::Relaxed);

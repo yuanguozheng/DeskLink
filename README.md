@@ -1,6 +1,7 @@
 # DeskLink
 
-DeskLink 远程操作已登录的桌面，保留当前打开的窗口。Linux、Windows 和 macOS 均可作为主机或客户端。默认使用[设备配对直连](docs/direct.md)，无需 SSH。视频可自动切换到加密 UDP。
+DeskLink 远程操作已登录的桌面，保留当前打开的窗口。Linux、Windows 和 macOS 均可作为主机或客户端。桌面客户端输入 IP 或主机名，优先使用已有 SSH 密钥连接 Linux，无法使用时自动[直连](docs/direct.md)。视频可自动切换到加密 UDP。
+支持[桌面 AI 和 MCP](docs/ai.md)，包括窗口辅助功能、按需截图、局部放大和基于截图的输入。
 
 | 平台 | 主机 | 客户端 |
 | --- | --- | --- |
@@ -9,7 +10,7 @@ DeskLink 远程操作已登录的桌面，保留当前打开的窗口。Linux、
 | Windows x64 | Win32、FFmpeg、SendInput | Win32、FFmpeg |
 | [Android 15+](docs/android.md) | — | ARM64、x86_64，MediaCodec、SurfaceView、AudioTrack、双向文件传输和剪贴板同步 |
 
-运行桌面程序，输入 IP 或主机名连接。Linux 和 Mac 选择「共享本机」，Windows 输入 `/share`。首次在两端核对配对码。终端入口为 `desklink --pair` 和 `desklink --server`。默认 TCP 49215。
+主机点击「共享本机」，首次设置 DeskLink 共享密码。客户端输入主机 IP 或名称，首次直连按提示输入共享密码。显式指定端口（默认 TCP 49215）可跳过 SSH。已授权设备自动重连，无需 SSH 或在主机确认。首次密码登录需双方使用 2.7 或更新版。
 
 Windows 和 Mac 随包提供 FFmpeg，Linux 内置精简编解码库、Qt 6 及相关插件。驱动和系统权限仍需由本机提供。
 
@@ -25,7 +26,11 @@ Windows 和 Mac 随包提供 FFmpeg，Linux 内置精简编解码库、Qt 6 及�
 
 #### Linux 主机
 
-在要远程操作的电脑上编译。编译器会使用本机 CPU 支持的指令，换电脑后建议重新构建。
+登录 KDE X11 桌面，运行完整包中的 `./desklink`，点击「共享本机」并设置密码。已设置密码后也可通过 `./desklink --server` 启动。详见[直连指南](docs/direct.md)。
+
+#### 可选的 Linux SSH 主机
+
+桌面客户端输入 `user@host`、`user@host:2222` 或 `ssh://别名` 即可使用系统 SSH。只有 SSH 模式需要以下安装步骤。Android 自动使用本应用旧版保存的 SSH 设备密钥，缺少配置或 SSH 不可用时自动直连。
 
 ```sh
 make host
@@ -35,7 +40,7 @@ install -m 700 dist/linux/desklink-* "$base/"
 install -m 644 dist/linux/LICENSE dist/linux/NOTICE dist/linux/*.txt dist/linux/*-COPYING dist/linux/*-LICENSE "$base/"
 ```
 
-用当前账号登录 KDE X11 桌面。连接时 DeskLink 会自动启动，无需另设开机启动项。
+用当前账号登录 KDE X11 桌面。SSH 登录成功后，客户端会按需启动采集进程。
 
 ### Mac
 
@@ -50,22 +55,24 @@ make client
 
 ## 从 Mac 第一次连接 Linux
 
-1. 在 Mac 终端运行 `ssh alice@desktop.local`，用你的 Linux 用户名和主机地址替换示例。核对主机指纹，确认能登录后输入 `exit`。直接打开应用时，建议先配置 SSH 密钥或 SSH agent。
-2. 打开 `dist/DeskLink/DeskLink.app`，输入刚才用的 `alice@desktop.local`。也可以填 IPv4、IPv6 地址或 SSH 别名。省略用户名时，默认改用设备配对直连。
+1. 在 Linux 主机上打开「共享本机」，保持共享窗口开启。
+2. 打开 Mac 的 DeskLink，输入 Linux 的 IP 或主机名，例如 `desktop.local`。首次连接时输入主机设置的 DeskLink 共享密码。
 3. 确认是否同步剪贴板，再点击“连接”。如果已有其他客户端连接，选择“断开并接管”会停止对方的操作和文件传输。点击“取消”或 55 秒内不做选择，原连接不受影响。
 
 桌面启动窗口会预填最近认证的直连地址，Android 支持点按最近连接。无需维护地址文件。
 
 ## 从 Mac 同时操作多台电脑
 
-连接第一台主机后，按 `⌘N` 或选择“连接 → 新建连接…”，输入另一台的地址。例如先连 `alice@linux-host`，再连 `win://bob@windows-host`。两台电脑的桌面可并排显示。点击对应窗口后，菜单、键盘和自动剪贴板跟随该窗口。切换时已有的剪贴板内容不会自动转发。按 `⌘W` 关闭当前连接，按 `⌘Q` 退出所有连接。
+连接第一台主机后，按 `⌘N` 或选择“连接 → 新建连接…”，输入另一台的地址。例如先连 `linux-host`，再连 `windows-host`。两台电脑的桌面可并排显示。点击对应窗口后，菜单、键盘和自动剪贴板跟随该窗口。切换时已有的剪贴板内容不会自动转发。按 `⌘W` 关闭当前连接，按 `⌘Q` 退出所有连接。
 
 ## Mac 连接 Linux 的常用操作
 
 | 操作 | 方法 |
 | --- | --- |
 | 复制文字和图片 | 默认自动同步。在 Linux 中按 `Ctrl+C`，切到 Mac 应用按 `⌘V`。反向复制用 `⌘C` 和 `Ctrl+V`。处理敏感内容前，在“传输”菜单里关闭“自动同步剪贴板”。 |
-| 发送或接收文件 | 在“传输”菜单里选择文件。两端都保存到 `~/Downloads/DeskLink`。发送文件夹前请先压缩。 |
+| 拖入远端 | 从 Finder、资源管理器或 Dolphin 拖到远端已打开的本地文件夹空白处，松手直接复制。 |
+| 拖回本机 | 从远端文件管理器按住左键拖出窗口，出现拖放光标后松到本地目标文件夹空白处。两端使用 2.8.6 或更新版，Linux 需要 KDE X11。 |
+| 发送或接收文件 | 在“传输”菜单里选择文件。两端都保存到 `~/Downloads/DeskLink`。文件夹可直接[双向拖放](docs/direct.md#文件拖放)。 |
 | 听到 Linux 的声音 | 在“桌面”菜单里选择“开启或关闭声音”。声音默认关闭。 |
 | 切换横竖屏 | 在“桌面”菜单里选择方向或“跟随窗口比例”。自动旋转只支持一个启用的显示器。多屏请用 `./DeskLink.app/Contents/MacOS/DeskLink keep` 启动。 |
 

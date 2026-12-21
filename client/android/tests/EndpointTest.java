@@ -12,6 +12,25 @@ public final class EndpointTest {
                 "999.0.0.1", "host:-1"}) {
             assert Endpoint.parse(value) == null : value;
         }
-        System.out.println("Endpoint OK");
+        assert Endpoint.parse("fd11::5").input().equals("fd11::5");
+        assert Endpoint.parse("[fd11::5]:49215").explicit();
+        assert Endpoint.migrate("[fd11::5]:49215").equals("fd11::5");
+        assert Endpoint.migrate("box:2222").equals("box:2222");
+        var prefs = new java.util.HashMap<String, Object>();
+        var ep = Endpoint.parse("fd11::10");
+        String id = "login:[fd11::10]:2222/";
+        prefs.put(id + "user", "alice");
+        prefs.put(id + "device", true);
+        assert SshProfile.find(ep, prefs) == null;
+        prefs.put("pin:fd11::10:2222", "SHA256:" + "a".repeat(43));
+        assert SshProfile.find(ep, prefs).port() == 2222;
+        assert SshProfile.find(Endpoint.parse("[fd11::10]:49215"), prefs) == null;
+        assert SshProfile.find(Endpoint.parse("fd11::1"), prefs) == null;
+        prefs.put(id + "device", false);
+        assert SshProfile.find(ep, prefs) == null;
+        prefs.remove(id + "user");
+        prefs.putAll(java.util.Map.of("host","fd11::10","user","old","port","2222","deviceKey",true));
+        assert SshProfile.find(ep,prefs).user().equals("old");
+        System.out.println("Endpoint and saved SSH profiles OK");
     }
 }

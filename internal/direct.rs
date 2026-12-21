@@ -1,5 +1,7 @@
 //! 直连只传桌面和文件协议。使用 Noise XX 双向认证，未授权时绝不启动桌面进程。
 use crate::wire::random;
+#[path = "password.rs"]
+pub(crate) mod password;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -45,6 +47,8 @@ pub fn target(host: &str) -> Result<(String, u16)> {
 
 #[derive(Serialize, Deserialize)]
 struct Devices {
+    #[serde(default)]
+    password: Option<password::Record>,
     secret: Key,
     hosts: BTreeMap<String, Key>,
     clients: BTreeSet<Key>,
@@ -121,6 +125,7 @@ impl Devices {
                     return Ok(d);
                 }
                 let d = Self {
+                    password: None,
                     secret: random()?,
                     hosts: Default::default(),
                     last: None,
@@ -267,7 +272,7 @@ struct Session {
     r: Reader,
     w: Writer,
     peer: Key,
-    code: String,
+    binding: Vec<u8>,
     local: Key,
 }
 fn handshake(mut tcp: TcpStream, initiator: bool, secret: &Key) -> Result<Session> {
@@ -297,10 +302,7 @@ fn handshake(mut tcp: TcpStream, initiator: bool, secret: &Key) -> Result<Sessio
             hs.read_message(&buf[..n], &mut [0; 256])?;
         }
     }
-    let code = hs.get_handshake_hash()[..5]
-        .iter()
-        .map(|b| format!("{b:02X}"))
-        .collect::<String>();
+    let binding = hs.get_handshake_hash().to_vec();
     let peer = hs.get_remote_static().context("缺少设备身份")?.try_into()?;
     let state = Arc::new(Mutex::new(hs.into_transport_mode()?));
     tcp.set_read_timeout(Some(Duration::from_secs(65)))?;
@@ -320,41 +322,29 @@ fn handshake(mut tcp: TcpStream, initiator: bool, secret: &Key) -> Result<Sessio
             buf: vec![0; 65537],
         },
         peer,
-        code,
+        binding,
         local: *secret,
     })
 }
 impl Session {
-    fn trust(&self, path: &Path, host: Option<&str>, add: bool) -> Result<bool> {
+    fn trust_host(&self, path: &Path, addr: &str, add: bool) -> Result<bool> {
         let _lock = transaction(path)?;
         let mut d = Devices::load(path)?;
         ensure!(d.secret == self.local, "设备身份已变化");
-        if let Some(addr) = host {
-            if let Some(old) = d.hosts.get(addr) {
-                ensure!(*old == self.peer, "主机身份已改变，已拒绝连接");
-                if !add || d.last.as_deref() == Some(addr) {
-                    return Ok(true);
-                }
-            }
-            if add {
-                d.last = Some(addr.to_owned());
-                d.hosts.insert(addr.to_owned(), self.peer);
-            }
-        } else {
-            if d.clients.contains(&self.peer) {
+        if let Some(old) = d.hosts.get(addr) {
+            ensure!(*old == self.peer, "主机身份已改变，已拒绝连接");
+            if !add || d.last.as_deref() == Some(addr) {
                 return Ok(true);
             }
-            if add {
-                #[cfg(not(target_os = "android"))]
-                d.policies
-                    .insert(access::id(&self.peer), access::initial()?);
-                d.clients.insert(self.peer);
-            }
         }
-        if add {
-            d.save(path, false)?;
+        // 新地址必须由已经认证的主机密钥证明身份。已有地址的密钥不一致仍直接拒绝。
+        if !add {
+            return Ok(d.hosts.values().any(|key| *key == self.peer));
         }
-        Ok(add)
+        d.last = Some(addr.to_owned());
+        d.hosts.insert(addr.to_owned(), self.peer);
+        d.save(path, false)?;
+        Ok(true)
     }
 }
 pub type Input = Box<dyn Read + Send>;
@@ -368,7 +358,7 @@ pub fn dial(
     host: &str,
     ticket: &str,
     files: bool,
-    confirm: impl FnOnce(&str) -> bool,
+    ask: impl FnOnce() -> Option<String>,
 ) -> Result<Pipe> {
     // 系统可能要求首次解锁钥匙串，不能让远端在此期间等待握手。
     let p = path()?;
@@ -386,7 +376,7 @@ pub fn dial(
                 Err(e) => {
                     why = match e.kind() {
                         io::ErrorKind::ConnectionRefused => {
-                            "连接被拒绝，请在被控机开启「共享本机」并核对端口"
+                            "此地址的端口拒绝连接，请检查主机监听地址和端口，无需重新授权"
                         }
                         io::ErrorKind::TimedOut => "连接超时，请检查网络、VPN 路由和防火墙",
                         io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable => {
@@ -402,7 +392,7 @@ pub fn dial(
     let s = handshake(tcp, true, &key).with_context(|| {
         format!("直连失败 · {host} 握手中断，请核对 DeskLink 版本及主机允许的来源网段")
     })?;
-    client(s, &p, &id, ticket, files, confirm)
+    client(s, &p, &id, ticket, files, ask)
 }
 fn client(
     mut s: Session,
@@ -410,19 +400,24 @@ fn client(
     id: &str,
     ticket: &str,
     files: bool,
-    confirm: impl FnOnce(&str) -> bool,
+    ask: impl FnOnce() -> Option<String>,
 ) -> Result<Pipe> {
-    let known = s.trust(p, Some(id), false)?;
-    s.w.write_all(&[(!known) as u8, files as u8])?;
+    let known = s.trust_host(p, id, false)?;
+    // 版本位与是否已信任主机分开，避免旧配对弹窗被误解为密码验证。
+    s.w.write_all(&[2 | (!known) as u8, files as u8])?;
     let mut hello = [0; 2];
     s.r.read_exact(&mut hello)?;
     if files && hello[0] == 0 {
         anyhow::bail!("主机未授权此设备传输文件");
     }
-    ensure!(matches!(hello[0], 1..=3), "主机未授权，请在主机启用配对");
-    let pairing = !known || hello[1] != 0;
-    if pairing {
-        ensure!(!files && confirm(&s.code), "未确认配对");
+    ensure!(
+        hello[0] != 0,
+        "主机尚未设置共享密码或版本过旧，请使用 DeskLink 2.7 及以上版本"
+    );
+    ensure!(matches!(hello[0], 1..=3), "主机响应无效");
+    if !known || hello[1] != 0 {
+        ensure!(!files && hello[1] == 2, "主机不支持密码登录，请升级主机");
+        password::login(&mut s, ask().context("已取消密码登录")?)?;
     }
     let mut request = [0; 5];
     request[0] = files as u8;
@@ -432,9 +427,9 @@ fn client(
     s.w.write_all(&request)?;
     let mut ok = [0];
     s.r.read_exact(&mut ok)?;
-    ensure!(ok == [1], "主机未确认配对");
-    if !known || (!files && !cfg!(target_os = "android")) {
-        s.trust(p, Some(id), true)?;
+    ensure!(ok == [1], "主机拒绝连接，请检查共享密码或设备权限");
+    if !files {
+        s.trust_host(p, id, true)?;
     }
     s.r.tcp.set_read_timeout(if files {
         Some(Duration::from_secs(120))
@@ -449,7 +444,6 @@ fn client(
 mod listener;
 #[cfg(not(target_os = "android"))]
 pub use listener::serve;
-
 #[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::*;
@@ -464,6 +458,7 @@ mod tests {
             ("[fd11::5]:50001", "[fd11::5]:50001"),
         ] {
             let mut d = Devices {
+                password: None,
                 secret: [1; 32],
                 hosts: BTreeMap::new(),
                 clients: BTreeSet::new(),
@@ -474,6 +469,7 @@ mod tests {
             assert_eq!(recent_address(d).as_deref(), Some(expected));
         }
         let d = Devices {
+            password: None,
             secret: [1; 32],
             hosts: BTreeMap::new(),
             clients: BTreeSet::new(),
@@ -484,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn pair_reconnect_transfer_and_refuse_changed_identity() -> Result<()> {
+    fn password_reconnect_transfer_and_refuse_changed_identity() -> Result<()> {
         let dir = std::env::temp_dir().join(format!(
             "desklink-pair-{:016x}",
             u64::from_be_bytes(random()?)
@@ -494,24 +490,26 @@ mod tests {
         let h = dir.join("host");
         let client_key = identity(&c)?;
         let host_key = identity(&h)?;
-        for (open, files, allow, success) in [
-            (false, false, false, false),
-            (true, true, true, false),
-            (true, false, false, false),
-            (true, false, true, true),
-            (false, false, false, true),
-            (false, true, false, true),
+        let mut d = Devices::load(&h)?;
+        d.password = Some(password::host::register("isolated-test-pass".into())?);
+        d.save(&h, false)?;
+        for (id, files, pass, success) in [
+            ("lab", true, None, false),
+            ("lab", false, None, false),
+            ("lab", false, Some("wrong-password"), false),
+            ("lab", false, Some("isolated-test-pass"), true),
+            ("lab", false, None, true),
+            ("lab", true, None, true),
+            ("vpn", false, None, true),
+            ("vpn", true, None, true),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0")?;
             let addr = listener.local_addr()?;
             let server = h.clone();
-            let (tx, rx) = std::sync::mpsc::channel();
+
             let worker = thread::spawn(move || -> Result<()> {
                 let mut s = handshake(listener.accept()?.0, false, &host_key)?;
-                let (f, t) = listener::authorize(&mut s, &server, open, |code| {
-                    tx.send(code.to_string()).unwrap();
-                    allow
-                })?;
+                let (f, t) = listener::authorize(&mut s, &server)?;
                 assert_eq!(files, f);
                 assert_eq!(t, "x870.01234567");
                 let mut data = vec![0; 155000];
@@ -520,11 +518,11 @@ mod tests {
                 Ok(())
             });
             let s = handshake(TcpStream::connect(addr)?, true, &client_key)?;
-            let pipe = client(s, &c, "lab", "x870.01234567", files, |code| {
-                assert!(open);
-                assert_eq!(code, rx.recv_timeout(Duration::from_secs(2)).unwrap());
-                true
+            let pipe = client(s, &c, id, "x870.01234567", files, || {
+                assert_ne!(id, "vpn");
+                pass.map(str::to_owned)
             });
+            assert_eq!(Devices::load(&c)?.hosts.contains_key(id), success);
             assert_eq!(pipe.is_ok(), success);
             if let Ok((_g, mut r, mut w, _)) = pipe {
                 let data = vec![87; 155000];
@@ -534,6 +532,7 @@ mod tests {
                 assert_eq!(data, echo);
             }
             assert_eq!(worker.join().unwrap().is_ok(), success);
+            assert_eq!(Devices::load(&h)?.clients.len(), usize::from(success));
         }
         let l = TcpListener::bind("127.0.0.1:0")?;
         let addr = l.local_addr()?;
@@ -542,7 +541,7 @@ mod tests {
         });
         let s = handshake(TcpStream::connect(addr)?, true, &client_key)?;
         let _other = worker.join().unwrap();
-        assert!(s.trust(&c, Some("lab"), false).is_err());
+        assert!(s.trust_host(&c, "lab", false).is_err());
         fs::remove_dir_all(dir)?;
         Ok(())
     }

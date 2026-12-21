@@ -6,13 +6,13 @@ RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build" cargo build --locked
 dir=dist/windows/DeskLink
 mkdir -p "$dir"
 install -m 755 "${CARGO_TARGET_DIR:-target}/$target/release/desklink.exe" "$dir/DeskLink.exe"
-install -m 644 docs/direct.md LICENSE NOTICE ThirdPartyNotices.txt docs/windows.md "$dir/"
+install -m 644 docs/direct.md docs/ai.md LICENSE NOTICE ThirdPartyNotices.txt docs/windows.md "$dir/"
 python3 scripts/bundle-ffmpeg.py win "$dir"
 python3 - <<'PY'
 from zipfile import ZipFile,ZIP_DEFLATED
 from pathlib import Path
 with ZipFile('dist/DeskLink-Windows.zip','w',ZIP_DEFLATED) as z:
-    for name in ['DeskLink.exe','ffmpeg.exe','FFmpeg.txt','direct.md','LICENSE','NOTICE','ThirdPartyNotices.txt','windows.md']:
+    for name in ['DeskLink.exe','ffmpeg.exe','FFmpeg.txt','direct.md','ai.md','LICENSE','NOTICE','ThirdPartyNotices.txt','windows.md']:
         p=Path('dist/windows/DeskLink')/name
         z.write(p,'DeskLink/'+name)
 PY

@@ -5,6 +5,42 @@ import json
 import sys
 import os
 import struct
+
+# KDE KIO 的按需拖放接口。只接受本次松手命中的 Dolphin 进程返回的目录。
+# 在独立进程中处理会话总线，不加载 Qt、不访问剪贴板。
+def drop_directory(pid, path):
+    import dbus.service
+    import dbus.mainloop.glib
+    from gi.repository import GLib
+
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    loop = GLib.MainLoop()
+    daemon = dbus.Interface(bus.get_object("org.freedesktop.DBus",
+                            "/org/freedesktop/DBus", introspect=False), "org.freedesktop.DBus")
+
+    class Receiver(dbus.service.Object):
+        @dbus.service.method("org.kde.ark.DndExtract", in_signature="s", out_signature="",
+                             sender_keyword="sender")
+        def extractSelectedFilesTo(self, directory, sender=None):
+            if daemon.GetConnectionUnixProcessID(sender, timeout=1) != pid:
+                raise dbus.exceptions.DBusException("Unexpected drop sender")
+            if not os.path.isabs(directory) or not os.path.isdir(directory):
+                raise dbus.exceptions.DBusException("Local folder required")
+            print(json.dumps(str(directory)), flush=True)
+            GLib.idle_add(loop.quit)
+
+    receiver = Receiver(bus, path)
+    print(bus.get_unique_name(), flush=True)
+    GLib.timeout_add_seconds(4, loop.quit)
+    loop.run()
+    receiver.remove_from_connection()
+
+
+if sys.argv[1:2] == ["drop-directory"]:
+    drop_directory(int(sys.argv[2]), sys.argv[3])
+    sys.exit(0)
+
 from PyQt6.QtCore import QMimeData, QSocketNotifier
 from PyQt6.QtCore import QBuffer, QIODevice, QTimer, QStandardPaths
 from PyQt6.QtGui import QImage

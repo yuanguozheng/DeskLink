@@ -27,7 +27,10 @@ extern "C" {
     fn dl_open(mode: *const c_char, sync: bool);
     fn dl_close();
     fn dl_next(args: *mut i32, buf: *mut *const u8, len: *mut usize) -> *const c_char;
-    fn dl_busy(peer: *const c_char, pair: bool) -> bool;
+    fn dl_password(message: *const c_char, output: *mut u8) -> bool;
+    fn dl_busy(peer: *const c_char) -> bool;
+    fn dl_offer(enable: bool) -> bool;
+    fn dl_label(text: *const c_char);
     fn dl_title(text: *const c_char);
     fn dl_paste(data: *const u8, len: usize);
     fn dl_decoder() -> *mut c_void;
@@ -168,17 +171,45 @@ fn audio() -> SyncSender<Vec<u8>> {
     });
     tx
 }
+fn local_folder(x: i32, y: i32) -> Result<PathBuf> {
+    use crate::drop_target::{locate, resolve_directory, Target};
+    use x11rb::{connection::Connection, protocol::xproto::ConnectionExt};
+    let (c, screen) = x11rb::connect(None)?;
+    let g = c.get_geometry(c.setup().roots[screen].root)?.reply()?;
+    let norm = |n: i32, size: u16| -> Result<u16> {
+        ensure!(size > 1 && n >= 0 && n < size as i32, "无效的桌面坐标");
+        Ok(((n as f64 * 65535.) / (size - 1) as f64).round() as u16)
+    };
+    let pt = [norm(x, g.width)?, norm(y, g.height)?];
+    match locate(pt)? {
+        Some(Target::Desktop(p)) => Ok(p),
+        Some(t @ Target::Folder { dolphin: true, .. }) => {
+            let helper = std::env::current_exe()?
+                .parent()
+                .unwrap()
+                .join("runtime/desklink-share");
+            resolve_directory(&t, pt, &helper)
+        }
+        _ => bail!("请拖到 Dolphin 本地文件夹空白处或 KDE 桌面"),
+    }
+}
 fn events(tx: &Sender<Action>, updates: &Receiver<Update>, mut sync: bool) -> Result<()> {
     let cmd = |v| {
         let _ = tx.send(Action::Cmd(v));
     };
     let mut seq = 0u32;
     let mut recovering = false;
+    let mut offer = None;
+    let (feedback, messages) = mpsc::channel::<String>();
     let mut sound = false;
     let mut sink = None;
     let mut mode = String::new();
     let mut status = Instant::now();
     loop {
+        while let Ok(text) = messages.try_recv() {
+            title(&text);
+            status = Instant::now() + Duration::from_secs(4);
+        }
         let mut args = [0; 4];
         let mut ptr = std::ptr::null();
         let mut len = 0;
@@ -219,7 +250,36 @@ fn events(tx: &Sender<Action>, updates: &Receiver<Update>, mut sync: bool) -> Re
                 b"rate" => cmd(Cmd::Rate(a as u8)),
                 _ if recovering => (),
                 b"refresh" => cmd(Cmd::Refresh),
-                b"mouse" => cmd(Cmd::Mouse(a as u16, b as u16, c as u8, d != 0)),
+                b"mouse" => {
+                    if c == 1 {
+                        offer = None;
+                    }
+                    cmd(Cmd::Mouse(a as u16, b as u16, c as u8, d != 0));
+                }
+                b"drop" => send(Action::DropFiles(
+                    data.split(|b| *b == 0)
+                        .map(|s| PathBuf::from(OsStr::from_bytes(s)))
+                        .collect(),
+                    [a as u16, b as u16],
+                )),
+                b"unsupported_drop" => {
+                    offer = None;
+                    title("拖出需要 KDE X11 桌面");
+                    status = Instant::now() + Duration::from_secs(4);
+                }
+                b"fetch" => {
+                    if let Some((id, names)) = offer.take() {
+                        let (tx, feedback) = (tx.clone(), feedback.clone());
+                        thread::spawn(move || match local_folder(a, b) {
+                            Ok(dir) => {
+                                let _ = crate::session::fetch(&tx, dir, id, names);
+                            }
+                            Err(e) => {
+                                let _ = feedback.send(e.to_string());
+                            }
+                        });
+                    }
+                }
                 b"key" => cmd(Cmd::Key(a as u8, b != 0)),
                 b"clip" if sync && valid_clip(data) => {
                     seq = seq.wrapping_add(1);
@@ -237,11 +297,16 @@ fn events(tx: &Sender<Action>, updates: &Receiver<Update>, mut sync: bool) -> Re
         }
         while let Ok(update) = updates.try_recv() {
             match update {
-                Update::Pair(text, reply) => {
-                    let _ = reply.send(unsafe { dl_busy(string(&text).as_ptr(), true) });
+                Update::Drag(id, names) => {
+                    if !recovering && unsafe { dl_offer(true) } {
+                        offer = Some((id, names));
+                    }
+                }
+                Update::Password(text, reply) => {
+                    let _ = reply.send(password(&text));
                 }
                 Update::Busy(_, peer, reply) => {
-                    let _ = reply.send(unsafe { dl_busy(string(&peer).as_ptr(), false) });
+                    let _ = reply.send(unsafe { dl_busy(string(&peer).as_ptr()) });
                 }
                 Update::Mode(c, n, udp) => {
                     mode = format!(
@@ -263,6 +328,10 @@ fn events(tx: &Sender<Action>, updates: &Receiver<Update>, mut sync: bool) -> Re
                 }
                 Update::Recovering(wait) => {
                     recovering = wait;
+                    offer = None;
+                    unsafe {
+                        dl_offer(false);
+                    }
                     seq = 0;
                     sink = None;
                     title(if wait {
@@ -330,7 +399,18 @@ pub fn run(mut o: Options) -> Result<()> {
     }
     let sync = o.sync && setting("UI_PROBE").is_empty();
     o.sync = sync;
-    unsafe { dl_open(string(&o.mode).as_ptr(), sync) }
+    unsafe {
+        dl_open(string(&o.mode).as_ptr(), sync);
+        dl_label(
+            string(&format!(
+                "{}{}",
+                crate::agent::label(),
+                crate::agent::target(&o.addr)
+            ))
+            .as_ptr(),
+        );
+        dl_title(string("正在连接").as_ptr());
+    }
     let Client {
         tx,
         updates,
@@ -356,7 +436,7 @@ pub fn run(mut o: Options) -> Result<()> {
 
 #[no_mangle]
 extern "C" fn dl_devices() {
-    let result = crate::direct::access::manage_ui(|title, items| unsafe {
+    let result = crate::direct::access::manage_ui(password, |title, items| unsafe {
         dl_choose_device(string(title).as_ptr(), string(&items.join("\n")).as_ptr())
             .try_into()
             .ok()
@@ -364,4 +444,46 @@ extern "C" fn dl_devices() {
     if !result.is_empty() {
         unsafe { dl_error(string(&result).as_ptr()) }
     }
+}
+
+fn password(message: &str) -> Option<String> {
+    let mut data = zeroize::Zeroizing::new([0u8; 257]);
+    if !unsafe { dl_password(string(message).as_ptr(), data.as_mut_ptr()) } {
+        return None;
+    }
+    let n = data.iter().position(|&x| x == 0)?;
+    String::from_utf8(data[..n].to_vec()).ok()
+}
+#[no_mangle]
+extern "C" fn dl_prepare_share() -> bool {
+    crate::direct::password::host::prepare(password).unwrap_or_else(|e| {
+        unsafe { dl_error(string(&e.to_string()).as_ptr()) };
+        false
+    })
+}
+
+// Called only after a successful draw. Read the exact restored GL viewport,
+// not the desktop, window borders, notification or another application's UI.
+#[no_mangle]
+extern "C" fn dl_agent_frame(x: i32, y: i32, w: i32, h: i32, rw: i32, rh: i32) {
+    extern "C" {
+        fn glReadPixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, dst: *mut c_void);
+    }
+    if w < 2 || h < 2 || w as i64 * h as i64 > 40_000_000 {
+        return;
+    }
+    crate::agent::present(w as _, h as _, rw as _, rh as _, || {
+        let stride = w as usize * 4;
+        let mut bytes = vec![0u8; stride * h as usize];
+        unsafe {
+            glReadPixels(x, y, w, h, 0x1908, 0x1401, bytes.as_mut_ptr().cast());
+        }
+        Box::new(move || {
+            for row in 0..h as usize / 2 {
+                let (a, b) = bytes.split_at_mut((h as usize - 1 - row) * stride);
+                a[row * stride..(row + 1) * stride].swap_with_slice(&mut b[..stride]);
+            }
+            Ok(bytes)
+        })
+    });
 }

@@ -28,6 +28,7 @@ final class Transfer extends Thread {
     private final String command;
     private volatile boolean cancelled;
     private volatile ParcelFileDescriptor direct;
+    private volatile com.jcraft.jsch.Session ssh;
 
     private void closeDirect() {
         ParcelFileDescriptor socket = direct;
@@ -53,6 +54,8 @@ final class Transfer extends Thread {
     void cancelJob() {
         cancelled = true;
         interrupt();
+        com.jcraft.jsch.Session active = ssh;
+        if (active != null) new Thread(active::disconnect, "DeskLink-stop-files").start();
         closeDirect();
     }
 
@@ -212,7 +215,19 @@ final class Transfer extends Thread {
                 direct = ParcelFileDescriptor.adoptFd(fd);
                 source = new FileInputStream(direct.getFileDescriptor());
                 sink = new FileOutputStream(direct.getFileDescriptor());
-            } else throw new IOException("文件通道无效");
+            } else {
+                SshTransport transport = owner.sshTransport();
+                ssh = transport.newLink();
+                check();
+                ssh.connect(4000);
+                check();
+                ssh.setConfig("max_input_buffer_size", "2097152");
+                var channel = (com.jcraft.jsch.ChannelExec) ssh.openChannel("exec");
+                channel.setCommand(transport.command(command, true));
+                source = channel.getInputStream();
+                sink = channel.getOutputStream();
+                channel.connect(4000);
+            }
             DataInputStream in = new DataInputStream(new BufferedInputStream(source, 65536));
             DataOutputStream out = new DataOutputStream(new BufferedOutputStream(sink, 65536));
             check();
@@ -237,6 +252,7 @@ final class Transfer extends Thread {
                             : "文件传输失败 · " + (e.getMessage() == null ? "文件通道已关闭" : e.getMessage());
             if (completed > 0) result += "，已保存 " + completed + " 个";
         } finally {
+            if (ssh != null) ssh.disconnect();
             closeDirect();
             Arrays.fill(token, (byte) 0);
         }

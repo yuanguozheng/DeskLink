@@ -1,6 +1,6 @@
 # DeskLink Linux 图形客户端
 
-在已登录的 Linux 图形桌面上运行。需要 libsecret-1.so.0 和已解锁的 Secret Service 密钥环。同一个程序可连接或共享桌面。输入 IP 或主机名直连，默认 TCP 49215。被控机选「共享本机」，两端核对配对码。详见[直连指南](direct.md)。
+在已登录的 Linux 图形桌面上运行。需要 libsecret-1.so.0 和已解锁的 Secret Service 密钥环。同一个程序可连接或共享桌面。输入 IP 或主机名直连，默认 TCP 49215。被控机选「共享本机」，设置共享密码，首次在客户端输入。详见[直连指南](direct.md)。
 
 ## 使用
 
@@ -23,7 +23,8 @@ DESKLINK_CLIPBOARD=0 ./desklink --host alice@workstation.local tcp fast keep
 
 - 默认请求 H.265，网络允许时切到加密 UDP。菜单可切换 H.264、码率、传输方式、全屏和关键帧刷新。
 - Linux 主机单屏时可跟随窗口比例旋转，或手动选方向。多屏请选择“保持主机方向”或命令行加 `keep`。Windows 和 Mac 主机保持主屏方向。
-- 剪贴板默认同步连接后的新内容。Linux 主机支持文字和 PNG，新主机支持文字。传输菜单可随时关闭同步、发送或取回文件、取消传输。文件保存在接收端的 ~/Downloads/DeskLink。
+- 剪贴板默认同步连接后的新内容。Linux 主机支持文字和 PNG，新主机支持文字。传输菜单可随时关闭同步、发送或取回文件、取消传输。菜单传输默认保存在接收端的 ~/Downloads/DeskLink。
+- 2.8.6 起，KDE X11 Dolphin 可与 Windows 资源管理器、Finder 及另一台 Dolphin [双向拖放文件和文件夹](direct.md#文件拖放)。
 - Linux 主机可在传输菜单开启远端声音，默认静音。需要主机上的 pactl、parec 和客户端的 pacat。
 - 窗口失焦时释放远端键鼠，重连期间暂停输入。桌面环境拦截的全局快捷键仍在本机执行。
 

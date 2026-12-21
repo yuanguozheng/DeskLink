@@ -14,6 +14,8 @@ use std::{
 };
 #[derive(Default)]
 pub struct Stats {
+    pub sample_text: bool,
+    pub text_frame: Option<Owned>,
     pub pipeline: u64,
     pub generation: u64,
     pub received: u64,
@@ -249,6 +251,20 @@ pub fn render(rx: Frames, tx: Sender<Action>, stats: Arc<Mutex<Stats>>, layer: I
                 continue;
             }
             say!(output, "enqueueSampleBuffer:", image.0);
+            let (w, h) = (meta.w as usize, meta.h as usize);
+            crate::agent::present(w, h, meta.w, meta.h, || {
+                let retained = Owned(unsafe { CFRetain(image.0) });
+                Box::new(move || {
+                    let _pool = Pool::new();
+                    let mut data = vec![0; w * h * 4];
+                    anyhow::ensure!(
+                        unsafe { dl_frame_rgba(retained.0, w, h, data.as_mut_ptr()) },
+                        "VideoToolbox readback failed"
+                    );
+                    drop(retained);
+                    Ok(data)
+                })
+            });
             let now = Instant::now();
             if trace {
                 let line = format!(
@@ -268,6 +284,10 @@ pub fn render(rx: Frames, tx: Sender<Action>, stats: Arc<Mutex<Stats>>, layer: I
                 w: meta.w as f64,
                 h: meta.h as f64,
             };
+            if s.sample_text {
+                s.sample_text = false;
+                s.text_frame = Some(Owned(unsafe { CFRetain(image.0) }));
+            }
             s.count += 1;
             s.bytes += meta.size as u64;
             s.shifted += shifted as u64;
@@ -350,4 +370,8 @@ fn wait_until(deadline: Instant) {
     while Instant::now() < deadline {
         std::hint::spin_loop();
     }
+}
+
+extern "C" {
+    fn dl_frame_rgba(frame: Id, w: usize, h: usize, data: *mut u8) -> bool;
 }

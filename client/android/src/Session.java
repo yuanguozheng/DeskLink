@@ -64,6 +64,20 @@ final class Session extends Thread {
 
     private final Main ui;
     private final Endpoint ep;
+    private volatile SshTransport ssh;
+
+    SshTransport sshTransport() throws IOException {
+        SshTransport transport = ssh;
+        if (transport == null || stopped) throw new IOException("SSH 会话已结束");
+        return transport;
+    }
+
+    private void closeSsh() {
+        SshTransport transport = ssh;
+        ssh = null;
+        if (transport != null) transport.close();
+    }
+
     private final int flags, rate;
     private final ConcurrentLinkedQueue<byte[]> commands = new ConcurrentLinkedQueue<>();
     private final Decoder decoder;
@@ -99,7 +113,10 @@ final class Session extends Thread {
 
     void pump(long handle) {
         byte[] action;
-        while ((action = commands.poll()) != null) send(handle, action);
+        while ((action = commands.poll()) != null) {
+            send(handle, action);
+            if (action.length != 0 && action[0] == 'P') java.util.Arrays.fill(action, (byte) 0);
+        }
     }
 
     void sendClip(byte[] packet) {
@@ -247,7 +264,15 @@ final class Session extends Thread {
             boolean remembered = false;
             DeviceVault.init(ui);
             directChannel(ui.getNoBackupFilesDir().getAbsolutePath().getBytes(UTF_8), true);
-            handle = open(ep.address().getBytes(UTF_8), flags, rate);
+            try {
+                SshProfile profile = SshProfile.find(ep, ui.prefs.getAll());
+                if (profile != null) ssh = new SshTransport(profile);
+            } catch (Exception | LinkageError ignored) {
+                // 旧版设备密钥不存在或已失效时，仍可以使用独立的直连身份。
+            }
+            if (stopped) return;
+            // Rust 的裸地址优先尝试 SSH；显式端口仅走直连。
+            handle = open((ssh == null ? ep.address() : ep.host()).getBytes(UTF_8), flags, rate);
             if (handle == 0) throw new IOException("无法初始化会话");
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);
             synchronized (inputLock) {
@@ -262,7 +287,7 @@ final class Session extends Thread {
                 if (meta[0] == 8) {
                     if (!remembered && meta[5] != 0) {
                         remembered = true;
-                        post(() -> ui.rememberHost(ep.address()));
+                        post(() -> ui.rememberHost(ep.input()));
                     }
                     decoder.frame(
                             handle,
@@ -286,7 +311,12 @@ final class Session extends Thread {
                     continue;
                 }
                 if (meta[0] == 9) {
-                    android.util.Log.i("DeskLink", "session ready");
+                    boolean viaSsh = ssh != null;
+                    if (viaSsh) {
+                        boolean linux = ssh.linux();
+                        post(() -> ui.viewport.platform(linux));
+                    }
+                    android.util.Log.i("DeskLink", viaSsh ? "session ready ssh" : "session ready direct");
                     if (recovering) status("已连接，等待视频关键帧…");
                     post(() -> access(data));
                     continue;
@@ -299,7 +329,8 @@ final class Session extends Thread {
                 String text = new String(data, UTF_8);
                 switch (meta[0]) {
                     case 1:
-                        throw new IOException("仅支持设备配对直连");
+                        sshTransport().attach(meta[2], text);
+                        break;
                     case 2:
                         post(
                                 () -> {
@@ -323,10 +354,11 @@ final class Session extends Thread {
                                                 yes -> command(yes ? "yes" : "no")));
                         break;
                     case 12:
-                        post(() -> ui.confirm("核对配对码", text, "一致，允许",
-                                yes -> command(yes ? "yes" : "no")));
+                        closeSsh();
+                        post(() -> ui.password(text, value -> command("P" + value)));
                         break;
                     case 13:
+                        closeSsh();
                         post(() -> ui.viewport.platform(data[0] != 0));
                         break;
                     case 11:
@@ -354,6 +386,7 @@ final class Session extends Thread {
             }
             if (tx != 0) closeInput(tx);
             if (handle != 0) close(handle);
+            closeSsh();
             decoder.close();
             if (speaker != null) speaker.release();
             ui.runOnUiThread(

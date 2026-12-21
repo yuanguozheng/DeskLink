@@ -119,6 +119,17 @@ public final class Main extends Activity {
                 });
         setContentView(root);
         prefs = getSharedPreferences("desklink", MODE_PRIVATE);
+        // 旧版历史总会补上默认端口。迁移一次，保留用户之后明确输入的端口。
+        if (!prefs.contains("autoRoute")) {
+            ArrayList<String> recentHosts = new ArrayList<>();
+            for (String item : history()) {
+                String migrated = Endpoint.migrate(item);
+                if (!recentHosts.contains(migrated)) recentHosts.add(migrated);
+            }
+            prefs.edit().putString("recent", String.join(",", recentHosts))
+                    .putString("directAddress", Endpoint.migrate(prefs.getString("directAddress", "")))
+                    .putBoolean("autoRoute", true).apply();
+        }
         form = new ScrollView(this);
         LinearLayout box = column();
         box.setPadding(dp(24), dp(24), dp(24), dp(32));
@@ -135,7 +146,7 @@ public final class Main extends Activity {
         int plain = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
         add(box, label("IP 或主机名 · 直连默认端口 49215", 14, MUTED), 16);
         String initial = prefs.getString("directAddress", "");
-        address = field("主机名:端口 或 [IPv6]:端口", initial,
+        address = field("IP 或主机名", initial,
                 plain | InputType.TYPE_TEXT_VARIATION_URI);
         add(box, address, 8);
         add(box, button("连接桌面", true, this::connect), 16);
@@ -171,7 +182,7 @@ public final class Main extends Activity {
         sync.setText("自动同步剪贴板 · 文本和 PNG");
         sync.setChecked(false);
         add(settings, sync, 6);
-        add(box, label("首次连接请在主机选择「共享本机」，核对两端配对码。之后可直接连接。", 13, MUTED), 15);
+        add(box, label("优先使用已保存的 SSH 密钥，无法使用时自动直连。", 13, MUTED), 15);
         form.addView(box);
         root.addView(form, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER_HORIZONTAL));
         root.addOnLayoutChangeListener(
@@ -309,6 +320,24 @@ public final class Main extends Activity {
         add(desktop, bar, 0);
         root.addView(desktop);
         session.start();
+    }
+
+    void password(String message, Consumer<String> reply) {
+        EditText field = new EditText(this);
+        field.setSingleLine(true);
+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        dialog = new AlertDialog.Builder(this).setTitle("DeskLink 共享密码")
+                .setMessage(message).setView(field)
+                .setPositiveButton("连接", (d,i) -> {
+                    reply.accept(field.getText().toString());
+                    field.getText().clear();
+                })
+                .setNegativeButton("取消", (d,i) -> reply.accept(""))
+                .setOnCancelListener(d -> reply.accept("")).show();
+        field.requestFocus();
+        if (dialog.getWindow() != null)
+            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
     }
 
     void confirm(String title, String message, String accept, Consumer<Boolean> result) {

@@ -1,5 +1,9 @@
 use anyhow::{ensure, Result};
 use desklink::wire::Cmd;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 type Display = *mut libc::c_void;
 #[link(name = "X11")]
 extern "C" {
@@ -18,6 +22,7 @@ pub struct Input {
     d: Display,
     held: [bool; 256],
     buttons: [bool; 8],
+    pub left: Arc<AtomicBool>,
     pub size: (u16, u16),
 }
 impl Input {
@@ -28,6 +33,7 @@ impl Input {
             d,
             held: [false; 256],
             buttons: [false; 8],
+            left: Default::default(),
             size: (0, 0),
         })
     }
@@ -54,6 +60,9 @@ impl Input {
                         pos(y, self.size.1),
                         0,
                     );
+                    if k == 1 {
+                        self.left.store(b, Ordering::Release);
+                    }
                     if k > 0 {
                         XTestFakeButtonEvent(self.d, k as u32, b as i32, 0);
                         self.buttons[k as usize] = b;
@@ -64,6 +73,7 @@ impl Input {
                     }
                 }
                 Cmd::Release => {
+                    self.left.store(false, Ordering::Release);
                     for (i, v) in self.held.iter_mut().enumerate() {
                         if *v {
                             XTestFakeKeyEvent(self.d, i as u32, 0, 0);

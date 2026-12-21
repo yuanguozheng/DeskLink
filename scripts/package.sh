@@ -16,7 +16,7 @@ git ls-files -z | tar -cf - --null -T - | tar -xf - -C "$stage/src"
     zip -qr ../desklink-source.zip .
     mkdir -p DeskLink/DeskLink.app/Contents
     cp client/macos/DeskLink.app/Contents/Info.plist DeskLink/DeskLink.app/Contents/
-    cp docs/direct.md DeskLink/
+    cp docs/direct.md docs/ai.md DeskLink/
     install -m 644 LICENSE NOTICE ThirdPartyNotices.txt DeskLink/
 )
 install -Dm755 dist/DeskLink/DeskLink.app/Contents/MacOS/DeskLink "$stage/src/DeskLink/DeskLink.app/Contents/MacOS/DeskLink"

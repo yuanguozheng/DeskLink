@@ -1,7 +1,12 @@
+#[cfg(not(target_os = "android"))]
+pub(crate) mod agent;
 #[cfg(target_os = "android")]
 #[path = "../client/android/bridge.rs"]
 mod android;
 mod direct;
+#[cfg(target_os = "linux")]
+#[path = "../host/server/drop_target.rs"]
+pub mod drop_target;
 pub mod files;
 pub mod link;
 #[cfg(all(target_os = "linux", feature = "linux-gui"))]
@@ -13,6 +18,7 @@ pub mod mac;
 #[cfg(any(target_os = "macos", test))]
 #[path = "../client/mac/menu.rs"]
 mod mac_menu;
+pub mod offers;
 #[cfg(any(windows, target_os = "macos", test))]
 #[cfg_attr(all(test, target_os = "linux"), allow(dead_code))]
 #[path = "../host/portable/mod.rs"]

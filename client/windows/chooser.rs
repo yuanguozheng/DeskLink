@@ -5,14 +5,14 @@ const ADDRESS: i32 = 101;
 const SHARE: i32 = 102;
 const MANAGE: i32 = 103;
 
-fn template(pick: bool) -> Vec<u32> {
+fn template(pick: bool, secret: bool) -> Vec<u32> {
     let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | (DS_CENTER | DS_SETFONT) as u32;
     let mut words = vec![
         style as u16,
         (style >> 16) as u16,
         0,
         0,
-        if pick { 4 } else { 7 },
+        if pick || secret { 4 } else { 7 },
         0,
         0,
         if pick { 398 } else { 278 },
@@ -38,7 +38,7 @@ fn template(pick: bool) -> Vec<u32> {
             0x82,
             0,
             [14, 51, 250, 22],
-            "输入 IP 或主机名，可带端口。默认 49215，自动识别系统。",
+            "输入 IP 或主机名即可连接，首次直连时输入共享密码。",
         ),
         (
             IDOK,
@@ -48,7 +48,7 @@ fn template(pick: bool) -> Vec<u32> {
             "连接",
         ),
         (SHARE, 0x80, WS_TABSTOP, [14, 80, 58, 20], "共享本机"),
-        (MANAGE, 0x80, WS_TABSTOP, [77, 80, 58, 20], "设备授权"),
+        (MANAGE, 0x80, WS_TABSTOP, [77, 80, 61, 20], "管理共享"),
         (IDCANCEL, 0x80, WS_TABSTOP, [208, 80, 56, 20], "取消"),
     ];
     let choices = [
@@ -69,7 +69,27 @@ fn template(pick: bool) -> Vec<u32> {
         ),
         (IDCANCEL, 0x80, WS_TABSTOP, [328, 80, 56, 20], "取消"),
     ];
-    let controls = if pick {
+    let masked = [
+        (104, 0x82, 0, [14, 10, 250, 32], ""),
+        (
+            ADDRESS,
+            0x81,
+            WS_BORDER | WS_TABSTOP | ES_PASSWORD as u32 | ES_AUTOHSCROLL as u32,
+            [14, 46, 250, 18],
+            "",
+        ),
+        (
+            IDOK,
+            0x80,
+            WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+            [145, 80, 56, 20],
+            "确定",
+        ),
+        (IDCANCEL, 0x80, WS_TABSTOP, [208, 80, 56, 20], "取消"),
+    ];
+    let controls = if secret {
+        masked.as_slice()
+    } else if pick {
         choices.as_slice()
     } else {
         main.as_slice()
@@ -155,8 +175,8 @@ unsafe extern "system" fn picker(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     0
 }
 fn manage() {
-    let layout = template(true);
-    let result = crate::direct::access::manage_ui(|title, items| {
+    let layout = template(true, false);
+    let result = crate::direct::access::manage_ui(password, |title, items| {
         let args = (title, items);
         unsafe {
             DialogBoxIndirectParamW(
@@ -177,10 +197,56 @@ fn manage() {
     }
 }
 
+unsafe extern "system" fn masked_dialog(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    if message == WM_INITDIALOG {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, lp);
+        SetDlgItemTextW(hwnd, 104, wide(&*(lp as *const String)).as_ptr());
+        return 1;
+    }
+    if message != WM_COMMAND {
+        return 0;
+    }
+    let id = (wp & 0xffff) as i32;
+    if id == IDOK {
+        let mut data = zeroize::Zeroizing::new([0u16; 258]);
+        let n = GetDlgItemTextW(hwnd, ADDRESS, data.as_mut_ptr(), 258) as usize;
+        if n > 256 {
+            MessageBoxW(hwnd, w!("密码过长"), w!("DeskLink"), MB_ICONWARNING);
+            return 1;
+        }
+        let result = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut String;
+        if result.is_null() {
+            return 0;
+        }
+        *result = String::from_utf16_lossy(&data[..n]);
+    } else if id != IDCANCEL {
+        return 0;
+    }
+    EndDialog(hwnd, id as isize);
+    1
+}
+pub(super) fn password(message: &str) -> Option<String> {
+    let layout = template(false, true);
+    let mut result = message.to_owned();
+    let id = unsafe {
+        DialogBoxIndirectParamW(
+            GetModuleHandleW(null()),
+            layout.as_ptr().cast(),
+            null_mut(),
+            Some(masked_dialog),
+            &mut result as *mut String as isize,
+        )
+    };
+    (id == IDOK as isize).then_some(result)
+}
 fn share() -> Result<()> {
+    if !crate::direct::password::host::prepare(password)? {
+        return Ok(());
+    }
+
     let mut server = crate::session::start_sharing()?;
     unsafe {
-        MessageBoxW(null_mut(), w!("正在共享本机 · TCP 49215\n前 120 秒内可配对，请核对两端配对码。\n点击确定或关闭窗口停止共享。"), w!("DeskLink · 共享本机"), MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(null_mut(), w!("正在共享本机 · TCP 49215\n新设备输入共享密码，已授权设备自动连接。\n点击确定或关闭窗口停止共享。"), w!("DeskLink · 共享本机"), MB_OK | MB_ICONINFORMATION);
     }
     let _ = server.kill();
     server.wait()?;
@@ -188,7 +254,7 @@ fn share() -> Result<()> {
 }
 
 pub(super) fn choose(addr: &mut String) -> Result<bool> {
-    let layout = template(false);
+    let layout = template(false, false);
     loop {
         let action = unsafe {
             DialogBoxIndirectParamW(
