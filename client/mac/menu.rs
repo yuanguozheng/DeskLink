@@ -97,15 +97,6 @@ pub fn host_label(host: &str) -> String {
     )
 }
 
-pub fn selection(tag: usize) -> Option<std::ops::RangeInclusive<usize>> {
-    match tag {
-        3..=6 => Some(3..=6),
-        10..=13 => Some(10..=13),
-        14..=15 => Some(14..=15),
-        1008..=1160 => Some(1008..=1160),
-        _ => None,
-    }
-}
 // 两次采样只记录上屏结果，不干预原生菜单跟踪。
 // 每次打开都换定时器，即使快速重开同一组也不会误用旧采样。
 #[derive(Default)]
@@ -249,15 +240,6 @@ mod tests {
         assert_eq!(w.observe(2, true, Some(true)), Keep);
     }
     use super::*;
-    #[test]
-    fn only_exclusive_settings_are_grouped() {
-        for tag in [1, 2, 7, 8, 9, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25] {
-            assert!(selection(tag).is_none());
-        }
-        for tag in [4, 12, 14, 1075] {
-            assert!(selection(tag).unwrap().contains(&tag));
-        }
-    }
     fn click(v: &mut Vec<usize>, tag: usize) {
         v.push(tag);
     }

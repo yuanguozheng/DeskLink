@@ -88,16 +88,27 @@ def ask_before_replacing():
                 if not reply or not expected.startswith(reply):
                     sys.exit(0)
                 expected = expected[len(reply):]
-            if active() != owner:
+            current = active()
+            if current is None:
+                # The old owner exited while the user was deciding.
+                return
+            if current != owner:
                 refuse("原连接已变化，未中断其他会话，请重新连接")
+            deadline = time.monotonic() + 10
             signal.pidfd_send_signal(fd, signal.SIGTERM)
+            # A confirmed takeover must also work against a wedged older host.
+            # Only signal the original pidfd, never a successor or the unit.
+            if not select.select([fd], [], [], 3)[0] and active() == owner:
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         finally:
             os.close(fd)
     except (OSError, AttributeError):
         refuse("无法核对或结束原连接，请重新连接")
     # ExecStopPost restores the previous rotation before the next owner starts.
-    until = time.monotonic() + 10
-    while time.monotonic() < until:
+    while time.monotonic() < deadline:
         if not state.parent.exists():
             return
         time.sleep(.08)

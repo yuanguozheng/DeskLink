@@ -22,8 +22,8 @@ public final class Main extends Activity {
     private FrameLayout root;
     private ScrollView form;
     private EditText address;
-    private LinearLayout settings, recent;
-    private CheckBox avc, tcp, sync;
+    private LinearLayout recent;
+    private CheckBox sync;
     private TextView progress;
     TextView recovery;
     private Session picking;
@@ -162,26 +162,10 @@ public final class Main extends Activity {
             connect();
             return true;
         });
-        add(box, button("画质、网络与剪贴板", false, () -> settings.setVisibility(
-                settings.isShown() ? View.GONE : View.VISIBLE)), 8);
-        settings = column();
-        settings.setVisibility(View.GONE);
-        add(box, settings, 4);
-        LinearLayout options = new LinearLayout(this);
-        avc = new CheckBox(this);
-        avc.setText("使用 H.264");
-        avc.setChecked(prefs.getBoolean("avc", false));
-        tcp = new CheckBox(this);
-        tcp.setText("仅 TCP");
-        tcp.setChecked(prefs.getBoolean("tcp", false));
-        row(options, avc, 1, 0);
-        row(options, tcp, 1, 0);
-        add(settings, options, 12);
-        add(settings, label("默认 H.265 · 自动切换 UDP / TCP", 13, MUTED), 4);
         sync = new CheckBox(this);
         sync.setText("自动同步剪贴板 · 文本和 PNG");
         sync.setChecked(false);
-        add(settings, sync, 6);
+        add(box, sync, 6);
         add(box, label("优先使用已保存的 SSH 密钥，无法使用时自动直连。", 13, MUTED), 15);
         form.addView(box);
         root.addView(form, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER_HORIZONTAL));
@@ -263,13 +247,9 @@ public final class Main extends Activity {
         }
         getSystemService(android.view.inputmethod.InputMethodManager.class)
                 .hideSoftInputFromWindow(address.getWindowToken(), 0);
-        prefs.edit().putBoolean("avc", avc.isChecked()).putBoolean("tcp", tcp.isChecked()).apply();
         boolean portrait = root.getHeight() > root.getWidth();
         session = new Session(this, selected,
-                        (avc.isChecked() ? 1 : 0)
-                                | (tcp.isChecked() ? 2 : 0)
-                                | (sync.isChecked() ? 4 : 0)
-                                | (portrait ? 8 : 16),
+                        (sync.isChecked() ? 4 : 0) | (portrait ? 8 : 16),
                         35);
         form.setVisibility(View.GONE);
         LinearLayout desktop = column();
@@ -460,81 +440,29 @@ public final class Main extends Activity {
             "刷新画面",
             "远端横屏",
             "远端竖屏",
-            "H.265",
-            "H.264",
-            "码率上限",
-            "自动 UDP / TCP",
-            "仅 TCP",
+            viewport.follow ? "方向跟随窗口 · 已开启" : "方向跟随窗口 · 已关闭",
             "还原本地缩放",
-            session.clipboard.enabled() ? "关闭自动剪贴板同步" : "开启自动剪贴板同步",
-            "解码器",
             viewport.fill ? "等比显示完整桌面" : "等比铺满窗口（裁边）",
-            viewport.follow ? "方向跟随窗口 · 已开启" : "方向跟随窗口 · 已关闭"
+            session.clipboard.enabled() ? "关闭自动剪贴板同步" : "开启自动剪贴板同步"
         };
-        String[] commands = {
-            "{\"Copy\":false}",
-            "",
-            "\"Refresh\"",
-            "{\"Rotate\":\"landscape\"}",
-            "{\"Rotate\":\"portrait\"}",
-            "{\"Codec\":\"hevc\"}",
-            "{\"Codec\":\"fast\"}",
-            "",
-            "{\"Auto\":true}",
-            "{\"Auto\":false}"
-        };
-        dialog =
-                new AlertDialog.Builder(this)
-                        .setTitle("桌面控制")
-                        .setItems(
-                                names,
-                                (d, i) -> {
-                                    if (i == 14) {
-                                        viewport.followWindow();
-                                    } else if (i == 13) {
-                                        viewport.toggleFill();
-                                    } else if (i == 3 || i == 4) {
-                                        viewport.manual(i == 4);
-                                    } else if (i == 12) {
-                                        Session target = session;
-                                        dialog =
-                                                new AlertDialog.Builder(this)
-                                                        .setTitle("本次会话的解码器")
-                                                        .setSingleChoiceItems(
-                                                                new String[] {
-                                                                    "自动 · 硬解优先，积压时对比",
-                                                                    "硬件优先",
-                                                                    "软件优先 · 更耗电"
-                                                                },
-                                                                target.decodePreference,
-                                                                (a, j) -> {
-                                                                    target.decodePreference = j;
-                                                                    a.dismiss();
-                                                                })
-                                                        .show();
-                                    } else if (i == 11) {
-                                        session.clipboard.toggle();
-                                    } else if (i == 10) {
-                                        viewport.resetZoom();
-                                    } else if (i == 1) {
-                                        session.sound = !session.sound;
-                                        session.command("{\"Audio\":" + session.sound + "}");
-                                    } else if (i == 7) {
-                                        String[] rates = {"12", "20", "35", "50", "75", "100"};
-                                        dialog =
-                                                new AlertDialog.Builder(this)
-                                                        .setTitle("码率上限 · Mbps")
-                                                        .setItems(
-                                                                rates,
-                                                                (a, j) ->
-                                                                        session.command(
-                                                                                "{\"Rate\":"
-                                                                                        + rates[j]
-                                                                                        + "}"))
-                                                        .show();
-                                    } else session.command(commands[i]);
-                                })
-                        .show();
+        dialog = new AlertDialog.Builder(this)
+                .setTitle("桌面控制")
+                .setItems(names, (d, i) -> {
+                    switch (i) {
+                        case 0: session.command("{\"Copy\":false}"); break;
+                        case 1:
+                            session.sound = !session.sound;
+                            session.command("{\"Audio\":" + session.sound + "}");
+                            break;
+                        case 2: session.command("\"Refresh\""); break;
+                        case 3: case 4: viewport.manual(i == 4); break;
+                        case 5: viewport.followWindow(); break;
+                        case 6: viewport.resetZoom(); break;
+                        case 7: viewport.toggleFill(); break;
+                        case 8: session.clipboard.toggle(); break;
+                    }
+                })
+                .show();
     }
 
     void disconnect(String message) {
@@ -553,7 +481,6 @@ public final class Main extends Activity {
         recovery = null;
         form.setVisibility(View.VISIBLE);
         refreshRecent();
-        settings.setVisibility(View.GONE);
         error.setText(message);
         error.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
         if (!message.isEmpty()) form.post(() -> form.fullScroll(View.FOCUS_UP));

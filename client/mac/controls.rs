@@ -11,7 +11,7 @@ fn frame(x: f64, top: f64, w: f64) -> Rect {
     Rect {
         origin: Point {
             x,
-            y: 600. - top - 28.,
+            y: 380. - top - 28.,
         },
         size: Size { w, h: 28. },
     }
@@ -35,7 +35,7 @@ impl Controls {
 
         let popover = Owned(new("NSPopover"));
         let controller = new("NSViewController");
-        let content = get!(alloc("NSView"), "initWithFrame:", rect(592., 600.));
+        let content = get!(alloc("NSView"), "initWithFrame:", rect(592., 380.));
         say!(controller, "setView:", content);
         say!(popover.0, "setContentViewController:", controller);
         say!(popover.0, "setBehavior:", 1isize); // NSPopoverBehaviorTransient
@@ -45,7 +45,7 @@ impl Controls {
 
         // 从实际菜单取标题、分组和动作，避免两套入口各自维护功能列表。
         let mut buttons = Vec::new();
-        for (column, groups) in [[2, 10, 14], [23, 1012, 1]].iter().enumerate() {
+        for (column, groups) in [[2, 24], [23, 1]].iter().enumerate() {
             let x = 12. + column as f64 * 288.;
             let mut y = 6.;
             for first in groups {
@@ -61,9 +61,6 @@ impl Controls {
                 say!(label, "setFrame:", frame(x + 6., y, 268.));
                 say!(content, "addSubview:", label);
                 y += 26.;
-                let cols = if *first == 1012 { 3 } else { 1 };
-                let width = 280. / cols as f64;
-                let mut count = 0usize;
                 for &(tag, it) in items.iter().filter(|(_, it)| get!(*it, "menu") == menu) {
                     let b = get!(
                         class("NSButton"),
@@ -73,20 +70,12 @@ impl Controls {
                         sel("deskAction:")
                     );
                     say!(b, "setTag:", tag);
-                    say!(
-                        b,
-                        "setFrame:",
-                        frame(
-                            x + (count % cols) as f64 * width,
-                            y + (count / cols) as f64 * 30.,
-                            width
-                        )
-                    );
+                    say!(b, "setFrame:", frame(x, y, 280.));
                     say!(content, "addSubview:", b);
                     buttons.push((it, b));
-                    count += 1;
+                    y += 30.;
                 }
-                y += count.div_ceil(cols) as f64 * 30. + 6.;
+                y += 6.;
             }
         }
         Self {

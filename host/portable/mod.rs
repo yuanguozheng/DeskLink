@@ -435,6 +435,7 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
     let Cmd::Start {
         codec,
         limit,
+        dynamic,
         burst,
         trace,
         drag,
@@ -450,7 +451,7 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
         .store(drag || upload_drop, std::sync::atomic::Ordering::Release);
     let mut source = drag.then(drops::Source::default);
     let mut offered = false;
-    link.manual(limit);
+    link.configure(limit, dynamic);
     link.burst = burst;
     link.trace = trace;
     let (tx, rx) = mpsc::sync_channel(6);
@@ -500,6 +501,11 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
             !owner.stop.load(std::sync::atomic::Ordering::Acquire),
             "此会话已结束，桌面已被接管"
         );
+        if link.feedback_expired(Instant::now()) {
+            // Clean EOF keeps the client's transport recovery path available.
+            eprintln!("session_close reason=no_video_ack timeout_ms=8000");
+            break;
+        }
         if input.buttons[1] && !offered {
             if let Some(paths) = source.as_mut().and_then(|d| d.poll(input.last.into())) {
                 offered = true;

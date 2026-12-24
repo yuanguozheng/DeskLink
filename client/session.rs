@@ -132,6 +132,7 @@ pub struct Options {
     pub mode: String,
     pub codec: String,
     pub limit: u8,
+    pub dynamic: bool,
     pub tcp: bool,
     pub sync: bool,
     pub direct: bool,
@@ -153,6 +154,7 @@ impl Options {
             mode: "auto".into(),
             codec: "hevc".into(),
             limit,
+            dynamic: rate.is_empty(),
             tcp: false,
             sync: setting("CLIPBOARD") != "0",
             direct,
@@ -640,7 +642,10 @@ impl Controls {
             let o = &mut self.options;
             match c {
                 Cmd::Rotate(d) => o.mode.clone_from(d),
-                Cmd::Rate(n) => o.limit = *n,
+                Cmd::Rate(n) => {
+                    o.limit = *n;
+                    o.dynamic = false;
+                }
                 Cmd::Codec(c) => o.codec.clone_from(c),
                 Cmd::NoScroll => o.scroll = false,
                 Cmd::Sync(v) => o.sync = *v,
@@ -667,6 +672,7 @@ impl Controls {
                 mode,
                 codec: o.codec.clone(),
                 limit: o.limit,
+                dynamic: o.dynamic,
                 scroll: o.scroll,
                 bands: o.scroll && setting("BANDS") != "0",
                 trace: setting("TRACE") == "1",
@@ -1570,6 +1576,7 @@ mod tests {
                 mode: "landscape".into(),
                 codec: "fast".into(),
                 limit: 75,
+                dynamic: true,
                 tcp: false,
                 sync: true,
                 direct: true,
@@ -1611,7 +1618,7 @@ mod tests {
             })
             .collect();
         assert!(
-            matches!(&sent[..], [Cmd::Start {mode,codec,limit:35,..},Cmd::Auto(false),Cmd::Audio(true)] if mode=="portrait" && codec=="hevc")
+            matches!(&sent[..], [Cmd::Start {mode,codec,limit:35,dynamic:false,..},Cmd::Auto(false),Cmd::Audio(true)] if mode=="portrait" && codec=="hevc")
         );
         tx.send(Action::Cmd(Cmd::Quit)).unwrap();
         c.offline(Duration::ZERO);

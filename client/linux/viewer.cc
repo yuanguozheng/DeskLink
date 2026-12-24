@@ -10,11 +10,9 @@
 #include <QCheckBox>
 #include <QClipboard>
 #include <QCloseEvent>
-#include <QComboBox>
 #include <QDialogButtonBox>
 #include <QElapsedTimer>
 #include <QFileDialog>
-#include <QFormLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMainWindow>
@@ -25,7 +23,6 @@
 #include <QOpenGLWidget>
 #include <QPushButton>
 #include <QScreen>
-#include <QSpinBox>
 #include <QStatusBar>
 #include <QThread>
 #include <QTimer>
@@ -349,15 +346,8 @@ public:
     auto full = video->addAction("切换全屏");
     connect(full, &QAction::triggered, this,
             [this] { isFullScreen() ? showNormal() : showFullScreen(); });
-    add(video, "刷新关键帧", "refresh");
-    add(video, "H.265", "codec", 1);
-    add(video, "H.264", "codec", 0);
-    auto rate = video->addMenu("码率上限");
-    for (int n : {15, 30, 45, 60, 75, 100, 120, 160})
-      add(rate, QString("%1 Mbps").arg(n), "rate", n);
-    add(video, "自动选择 UDP / TCP", "auto", 1);
-    add(video, "仅 TCP", "auto", 0);
-    auto rotate = menuBar()->addMenu("方向");
+    add(video, "刷新画面", "refresh");
+    auto rotate = video->addMenu("方向");
     auto group = new QActionGroup(this);
     for (auto [title, value] : {std::pair{"跟随窗口", "auto"},
                                 {"横屏", "landscape"},
@@ -526,24 +516,8 @@ extern "C" const char *dl_init(const char *value, bool ask, int *options) {
     QLabel tip("输入 IP 或主机名，优先使用 SSH 密钥，失败时自动直连。");
     tip.setWordWrap(true);
     layout.addWidget(&tip);
-    QFormLayout form;
-    form.setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-    QComboBox mode, codec;
-    mode.addItems({"跟随窗口", "保持主机方向", "横屏", "竖屏"});
-    mode.setCurrentIndex(options[0]);
-    codec.addItems(
-        {"H.265", "H.264", "H.264 CPU", "H.264 VA-API（主机需开启）"});
-    codec.setCurrentIndex(options[1]);
-    QSpinBox rate;
-    rate.setRange(8, 160);
-    rate.setValue(options[2]);
-    rate.setSuffix(" Mbps");
-    form.addRow("方向", &mode);
-    form.addRow("编码", &codec);
-    form.addRow("码率上限", &rate);
-    layout.addLayout(&form);
     QCheckBox sync("连接期间自动同步剪贴板");
-    sync.setChecked(options[3]);
+    sync.setChecked(options[0]);
     layout.addWidget(&sync);
     QDialogButtonBox actions(QDialogButtonBox::Cancel | QDialogButtonBox::Ok);
     actions.button(QDialogButtonBox::Cancel)->setText("取消");
@@ -588,10 +562,7 @@ extern "C" const char *dl_init(const char *value, bool ask, int *options) {
     if (dialog.exec() != QDialog::Accepted)
       return nullptr;
     address = host.text().trimmed().toUtf8();
-    options[0] = mode.currentIndex();
-    options[1] = codec.currentIndex();
-    options[2] = rate.value();
-    options[3] = sync.isChecked();
+    options[0] = sync.isChecked();
   }
   return address.constData();
 }

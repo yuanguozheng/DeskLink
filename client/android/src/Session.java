@@ -92,7 +92,6 @@ final class Session extends Thread {
     volatile boolean sound;
     volatile Surface surface;
     volatile Preview.Target previewTarget;
-    volatile int decodePreference;
     final PowerManager power;
 
     Session(Main ui, Endpoint ep, int flags, int rate) {

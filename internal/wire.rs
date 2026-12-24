@@ -37,6 +37,8 @@ pub enum Cmd {
         mode: String,
         codec: String,
         limit: u8,
+        #[serde(default)]
+        dynamic: bool,
         scroll: bool,
         #[serde(default)]
         bands: bool,
@@ -252,6 +254,7 @@ fn legacy_start_defaults_to_conservative_transport() {
         start,
         Cmd::Start {
             bands: false,
+            dynamic: false,
             trace: false,
             burst: false,
             ..

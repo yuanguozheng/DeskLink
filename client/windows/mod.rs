@@ -465,33 +465,18 @@ unsafe fn window() -> Result<HWND> {
         (
             "连接",
             &[
-                (1, "自动 UDP"),
-                (2, "固定 TCP"),
-                (3, "刷新关键帧"),
+                (3, "刷新画面"),
                 (14, "全屏切换\tCtrl+Alt+Enter"),
                 (15, "新建连接…"),
             ][..],
         ),
         (
-            "视频",
+            "方向",
             &[
-                (4, "H.265"),
-                (5, "H.264"),
                 (12, "跟随窗口比例"),
                 (6, "横屏"),
                 (7, "竖屏"),
                 (13, "保持主机方向"),
-            ][..],
-        ),
-        (
-            "码率上限",
-            &[
-                (1016, "16 Mbps"),
-                (1030, "30 Mbps"),
-                (1050, "50 Mbps"),
-                (1075, "75 Mbps"),
-                (1100, "100 Mbps"),
-                (1160, "160 Mbps"),
             ][..],
         ),
         (
@@ -693,9 +678,6 @@ pub fn run(mut o: Options) -> Result<()> {
     let mut changed = Instant::now();
     unsafe {
         check(hwnd, 8, sync);
-        check(hwnd, if o.tcp { 2 } else { 1 }, true);
-        check(hwnd, if o.codec == "hevc" { 4 } else { 5 }, true);
-        check(hwnd, 1000 + o.limit as u32, true);
         check(
             hwnd,
             match o.mode.as_str() {
@@ -917,21 +899,7 @@ pub fn run(mut o: Options) -> Result<()> {
                 }
             };
             match m.wParam {
-                1 | 2 => {
-                    choose(&[1, 2]);
-                    cmd(Cmd::Auto(m.wParam == 1))
-                }
-                1008..=1160 => {
-                    choose(&[1016, 1030, 1050, 1075, 1100, 1160]);
-                    cmd(Cmd::Rate((m.wParam - 1000) as u8));
-                }
                 3 => cmd(Cmd::Refresh),
-                4 | 5 => {
-                    choose(&[4, 5]);
-                    cmd(Cmd::Codec(
-                        if m.wParam == 4 { "hevc" } else { "fast" }.into(),
-                    ));
-                }
                 6 | 7 | 12 | 13 => {
                     choose(&[6, 7, 12, 13]);
                     auto_rotate = m.wParam == 12;

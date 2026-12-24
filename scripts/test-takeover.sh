@@ -26,4 +26,4 @@ SH
 chmod 700 "$lab/ssh"
 export DESKLINK_SSH="$lab/ssh" DESKLINK_TEST_UNIT="$unit"
 unset DESKLINK_UI_PROBE X870_UI_PROBE
-timeout 45 xvfb-run -n 187 -s '-screen 0 1280x720x24 -extension GLX -extension DRI2 -extension DRI3 -nolisten tcp -noreset' cargo test --locked --test takeover -- --ignored
+timeout 45 xvfb-run -n 187 -s '-screen 0 1280x720x24 -extension GLX -extension DRI2 -extension DRI3 -nolisten tcp -noreset' cargo test --locked --test takeover -- --ignored --nocapture

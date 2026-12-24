@@ -405,6 +405,7 @@ mod tests {
                 mode: "portrait".into(),
                 codec: "hevc".into(),
                 limit: 35,
+                dynamic: true,
                 scroll: false,
                 bands: false,
                 trace: false,

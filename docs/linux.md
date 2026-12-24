@@ -21,7 +21,7 @@
 DESKLINK_CLIPBOARD=0 ./desklink --host alice@workstation.local tcp fast keep
 ```
 
-- 默认请求 H.265，网络允许时切到加密 UDP。菜单可切换 H.264、码率、传输方式、全屏和关键帧刷新。
+- 默认请求 H.265，网络允许时切到加密 UDP。码率和传输方式自动调整。「画面」菜单提供全屏、方向和刷新操作。
 - Linux 主机单屏时可跟随窗口比例旋转，或手动选方向。多屏请选择“保持主机方向”或命令行加 `keep`。Windows 和 Mac 主机保持主屏方向。
 - 剪贴板默认同步连接后的新内容。Linux 主机支持文字和 PNG，新主机支持文字。传输菜单可随时关闭同步、发送或取回文件、取消传输。菜单传输默认保存在接收端的 ~/Downloads/DeskLink。
 - 2.8.6 起，KDE X11 Dolphin 可与 Windows 资源管理器、Finder 及另一台 Dolphin [双向拖放文件和文件夹](direct.md#文件拖放)。

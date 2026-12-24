@@ -53,7 +53,7 @@ struct App {
     layer: Id,
     timer: Id,
     host: String,
-    selected: [usize; 4],
+    direction: usize,
     tx: Sender<Action>,
     updates: Receiver<Update>,
     stats: Arc<Mutex<Stats>>,
@@ -302,8 +302,6 @@ fn menu(app: Id, view: Id) -> Vec<(usize, Id)> {
         ("自动同步剪贴板", "", 23),
         ("复制主机选中内容到 Mac", "c", 17),
         ("粘贴 Mac 内容到主机", "v", 18),
-        ("读取主机剪贴板", "", 8),
-        ("发送 Mac 剪贴板", "", 9),
         ("发送 Mac 文件…", "", 19),
         ("接收主机文件…", "", 20),
         ("打开 Mac 接收目录", "", 21),
@@ -311,28 +309,10 @@ fn menu(app: Id, view: Id) -> Vec<(usize, Id)> {
     ] {
         add(files, t, n, k)
     }
-    let video = group(bar, "视频");
-    for (i, t) in [
-        "H.264 · 低延迟",
-        "H.264 · CPU 极速",
-        "H.264 · VA-API（需主机开启）",
-        "H.265 · 自适应（默认）",
-    ]
-    .iter()
-    .enumerate()
-    {
-        add(video, t, i + 10, "")
-    }
-    let rates = group(bar, "码率上限");
-    for rate in [12, 20, 25, 35, 55, 75, 100, 130, 160] {
-        add(rates, &format!("{rate} Mbps"), 1000 + rate, "")
-    }
     let link = group(bar, "连接");
     add(link, "新建连接…", 24, "n");
     add(link, "关闭当前连接", 25, "w");
-    add(link, "自动 · 优先 UDP", 14, "");
-    add(link, "固定 TCP", 15, "");
-    add(link, "刷新关键帧", 16, "");
+    add(link, "刷新画面", 16, "");
     for i in 0..get!(bar, "numberOfItems") {
         let root = get!(bar, "itemAtIndex:", i);
         say!(get!(root, "submenu"), "setDelegate:", view);
@@ -356,31 +336,19 @@ fn direction(s: Size, prev: &str) -> String {
     }
     .into()
 }
-fn selections(o: &Options, auto: bool) -> [usize; 4] {
-    let direction = match o.mode.as_str() {
-        _ if auto => 3,
+fn direction_tag(mode: &str) -> usize {
+    match mode {
+        "auto" => 3,
         "landscape" => 4,
         "portrait" => 5,
         _ => 6,
-    };
-    let codec = match o.codec.as_str() {
-        "fast" => 10,
-        "cpu" => 11,
-        "va" => 12,
-        _ => 13,
-    };
-    [
-        direction,
-        codec,
-        if o.tcp { 15 } else { 14 },
-        1000 + o.limit as usize,
-    ]
+    }
 }
 
 impl App {
     fn refresh_menu(&self) {
         for &(tag, item) in &self.items {
-            let checked = self.selected.contains(&tag)
+            let checked = self.direction == tag
                 || (tag == 23 && self.board.enabled)
                 || (tag == 26 && self.ocr);
             say!(item, "setState:", checked as isize);
@@ -427,15 +395,13 @@ impl App {
     }
     fn perform(&mut self, tag: usize) {
         self.release();
-        if let Some(group) = crate::mac_menu::selection(tag) {
-            if let Some(value) = self.selected.iter_mut().find(|v| group.contains(v)) {
-                *value = tag;
-            }
+        if (3..=6).contains(&tag) {
+            self.direction = tag;
             if self.view == windows::current() {
                 self.refresh_menu()
             }
         }
-        if self.recovering && matches!(tag, 8 | 9 | 17..=20) {
+        if self.recovering && matches!(tag, 17..=20) {
             self.notice("正在重连，恢复后请重新操作");
             return;
         }
@@ -481,14 +447,12 @@ impl App {
                 self.cmd(Cmd::Audio(v));
                 self.notice(if v { "声音已开" } else { "声音已关" })
             }
-            8 | 17 => self.cmd(Cmd::Copy(tag == 17)),
-            9 | 18 => {
-                if !self.board.send(&self.tx, tag == 18) {
+            17 => self.cmd(Cmd::Copy(true)),
+            18 => {
+                if !self.board.send(&self.tx, true) {
                     self.notice("请先复制文本或图片")
                 }
             }
-            10..=13 => self.cmd(Cmd::Codec(["fast", "cpu", "va", "hevc"][tag - 10].into())),
-            14 | 15 => self.cmd(Cmd::Auto(tag == 14)),
             16 => {
                 self.reset_video("manual");
                 self.notice("已请求刷新关键帧");
@@ -526,7 +490,6 @@ impl App {
                 }
                 self.cmd(Cmd::Sync(self.board.enabled))
             }
-            1008..=1160 => self.cmd(Cmd::Rate((tag - 1000) as u8)),
             _ => (),
         }
     }
@@ -762,12 +725,11 @@ impl App {
                         "桌面已重新连接"
                     });
                 }
-                Update::Mode(c, b, udp) => {
+                Update::Mode(c, _, udp) => {
                     self.mode = format!(
-                        "{} · {} · {} Mbps",
+                        "{} · {}",
                         if c == "hevc" { "H.265" } else { "H.264" },
-                        if udp { "UDP" } else { "TCP" },
-                        b
+                        if udp { "UDP" } else { "TCP" }
                     );
                     ui_log!("mode {}", self.mode)
                 }
@@ -1319,7 +1281,7 @@ fn start(app: Id, mut o: Options, probe: u64) -> Result<Option<SessionStats>> {
     if !o.direct && !windows::choose(app, get!(app, "mainMenu"), &mut o) {
         return Ok(None);
     }
-    let selected = selections(&o, o.mode == "auto");
+    let selected_direction = direction_tag(&o.mode);
     let host = crate::mac_menu::host_label(&hosts(&o.addr)?[0]);
     let screen = get!(class("NSScreen"), "mainScreen");
     let area = invoke!(Rect, screen, "visibleFrame").size;
@@ -1414,7 +1376,7 @@ fn start(app: Id, mut o: Options, probe: u64) -> Result<Option<SessionStats>> {
     let a = App {
         timer,
         host,
-        selected,
+        direction: selected_direction,
         app,
         win,
         view,

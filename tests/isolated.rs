@@ -71,6 +71,7 @@ fn session() {
         mode: if server.is_some() { "portrait" } else { "keep" }.into(),
         codec: "hevc".into(),
         limit: 75,
+        dynamic: false,
         tcp: false,
         sync: true,
         direct: true,

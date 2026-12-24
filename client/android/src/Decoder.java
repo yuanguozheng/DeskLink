@@ -390,8 +390,8 @@ final class Decoder {
         if (s == null || !s.isValid() || (fallback && h265)) return;
         if (!h265) fallback = false;
         boolean formatChanged = width != w || height != h || hevc != h265;
-        if (formatChanged || owner.decodePreference != policy.preference) {
-            policy = new DecodePolicy(owner.decodePreference);
+        if (formatChanged) {
+            policy = new DecodePolicy(DecodePolicy.AUTO);
             if (!formatChanged && active != null) requestSwitch();
         }
         if (formatChanged || (switching && key) || (active != null && active.output != s)) {

@@ -48,6 +48,7 @@ unsafe extern "C" fn dl_open(addr: *const u8, n: usize, flags: i32, rate: u8) ->
         codec: if flags & 1 == 0 { "hevc" } else { "fast" }.into(),
         tcp: flags & 2 != 0,
         limit: rate,
+        dynamic: true,
         sync: flags & 4 != 0,
         direct: false,
         probe: 0,

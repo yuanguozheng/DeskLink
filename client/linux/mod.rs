@@ -245,9 +245,6 @@ fn events(tx: &Sender<Action>, updates: &Receiver<Update>, mut sync: bool) -> Re
                     cmd(Cmd::Audio(on));
                 }
                 b"rotate" => cmd(Cmd::Rotate(String::from_utf8_lossy(data).into_owned())),
-                b"codec" => cmd(Cmd::Codec(if on { "hevc" } else { "fast" }.into())),
-                b"auto" => cmd(Cmd::Auto(on)),
-                b"rate" => cmd(Cmd::Rate(a as u8)),
                 _ if recovering => (),
                 b"refresh" => cmd(Cmd::Refresh),
                 b"mouse" => {
@@ -372,24 +369,14 @@ pub fn run(mut o: Options) -> Result<()> {
     } else {
         hosts(&o.addr).unwrap_or_default().join(",")
     };
-    let modes = ["auto", "keep", "landscape", "portrait"];
-    let codecs = ["hevc", "fast", "cpu", "va"];
-    let mut options = [
-        modes.iter().position(|v| *v == o.mode).unwrap_or(0) as i32,
-        codecs.iter().position(|v| *v == o.codec).unwrap_or(0) as i32,
-        o.limit.into(),
-        o.sync.into(),
-    ];
+    let mut options = [o.sync.into()];
     let address = unsafe { dl_init(string(&initial).as_ptr(), !o.direct, options.as_mut_ptr()) };
     let _ui = Ui;
     if address.is_null() {
         return Ok(());
     }
     o.addr = unsafe { CStr::from_ptr(address) }.to_str()?.to_owned();
-    o.mode = modes[options[0] as usize].into();
-    o.codec = codecs[options[1] as usize].into();
-    o.limit = options[2] as u8;
-    o.sync = options[3] != 0;
+    o.sync = options[0] != 0;
     let interactive = !o.direct;
     if let Err(e) = hosts(&o.addr) {
         if interactive {

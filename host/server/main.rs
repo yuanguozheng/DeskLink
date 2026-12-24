@@ -8,9 +8,9 @@ use desklink::{video::Frame, wire::*};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     env,
-    io::Write,
+    io::{self, Write},
     net::UdpSocket,
-    os::fd::FromRawFd,
+    os::fd::{AsRawFd, FromRawFd},
     path::Path,
     process::{Command, Stdio},
     sync::mpsc,
@@ -23,6 +23,76 @@ static TERMINATING: AtomicBool = AtomicBool::new(false);
 extern "C" fn terminate(_: libc::c_int) {
     TERMINATING.store(true, Ordering::Relaxed);
 }
+// systemd-run --pipe can keep both ends open after the SSH peer disappears.
+// Never leave the session owner blocked in write(2) while a takeover waits.
+struct SessionOutput {
+    pipe: std::fs::File,
+    failed: bool,
+}
+
+impl SessionOutput {
+    fn open(pipe: std::fs::File) -> io::Result<Self> {
+        let fd = pipe.as_raw_fd();
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(Self {
+            pipe,
+            failed: false,
+        })
+    }
+
+    fn send(&mut self, data: &[u8]) -> io::Result<usize> {
+        let mut wait = libc::pollfd {
+            fd: self.pipe.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let mut blocked = None;
+        loop {
+            match self.pipe.write(data) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+            if TERMINATING.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            if blocked.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(6) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "桌面输出阻塞超过 6 秒",
+                ));
+            }
+            if unsafe { libc::poll(&mut wait, 1, 100) } < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+impl Write for SessionOutput {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        // A partial wire frame cannot be followed by a new error frame.
+        if self.failed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let result = self.send(data);
+        self.failed = result.is_err();
+        result
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 enum Event {
     Control(Cmd),
     Input(Cmd, Instant),
@@ -113,17 +183,33 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
         }
         let _ = sender.send(Event::End);
     });
+    // A client can disappear between Hello and Start. Keep the same handshake
+    // deadline but allow a confirmed takeover to interrupt that wait.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let start = loop {
+        if TERMINATING.load(Ordering::Relaxed) {
+            bail!("此会话已结束，桌面可能已被其他客户端接管");
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        ensure!(!left.is_zero(), "等待启动桌面超时");
+        match rx.recv_timeout(left.min(Duration::from_millis(100))) {
+            Ok(event) => break event,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
     let Event::Control(Cmd::Start {
         mode,
         codec: name,
         limit,
+        dynamic,
         mut scroll,
         bands,
         trace,
         burst,
         drag,
         upload_drop,
-    }) = rx.recv_timeout(Duration::from_secs(12))?
+    }) = start
     else {
         bail!("no start")
     };
@@ -136,7 +222,7 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
             }
         });
     }
-    link.manual(limit);
+    link.configure(limit, dynamic);
     link.trace = trace;
     link.burst = burst;
     let mut name = codec(name);
@@ -161,6 +247,11 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
             input.handle(Cmd::Release);
             drop(cap.take());
             bail!("此会话已结束，桌面可能已被其他客户端接管");
+        }
+        if link.feedback_expired(Instant::now()) {
+            // Clean EOF keeps the client's transport recovery path available.
+            eprintln!("session_close reason=no_video_ack timeout_ms=8000");
+            break;
         }
         let mut restart = false;
         let event = match deferred.pop_front() {
@@ -324,7 +415,9 @@ pub fn main() -> Result<()> {
             "SIGTERM handler"
         );
     }
-    let out = output(unsafe { std::fs::File::from_raw_fd(1) });
+    let out = output(SessionOutput::open(unsafe {
+        std::fs::File::from_raw_fd(1)
+    })?);
     let result = run(&out, Path::new(&a[1]), &a[2]);
     if let Err(e) = &result {
         let _ = control(&out, &Cmd::Error(e.to_string()));

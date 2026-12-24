@@ -108,7 +108,11 @@ impl Burst {
 }
 pub struct Link {
     pub budget: u8,
-    pub limit: u8,
+    limit: u8,
+    dynamic: bool,
+    sample_start: Instant,
+    sample_bytes: usize,
+    sample_frames: u32,
     pub auto: bool,
     pub udp: bool,
     socket: Option<UdpSocket>,
@@ -126,6 +130,7 @@ pub struct Link {
     pub burst: bool,
     pacer: Burst,
     last_ack: u32,
+    awaiting_ack: Option<Instant>,
     delay: f64,
     losses: u32,
     traffic: crate::traffic::Traffic,
@@ -136,6 +141,10 @@ impl Link {
         Self {
             budget: 75,
             limit: 75,
+            dynamic: false,
+            sample_start: now,
+            sample_bytes: 0,
+            sample_frames: 0,
             auto: true,
             udp: false,
             socket: s,
@@ -153,21 +162,65 @@ impl Link {
             burst: false,
             pacer: Burst::new(now),
             last_ack: 0,
+            awaiting_ack: None,
             delay: 0.,
             losses: 0,
             traffic: crate::traffic::Traffic::new("media_tx_mbps"),
         }
     }
     pub fn manual(&mut self, rate: u8) {
-        self.pacer = Burst::new(Instant::now());
-        self.limit = rate.clamp(8, 160);
-        self.budget = self.limit;
-        self.changed = Instant::now();
-        self.good = self.changed;
+        self.configure(rate, false);
+    }
+    pub fn configure(&mut self, initial: u8, dynamic: bool) {
+        let now = Instant::now();
+        self.pacer = Burst::new(now);
+        self.budget = initial.clamp(8, 160);
+        self.dynamic = dynamic;
+        self.limit = if dynamic { 160 } else { self.budget };
+        self.changed = now;
+        self.good = now;
+        self.reset_sample(now);
+    }
+    fn reset_sample(&mut self, at: Instant) {
+        self.sample_start = at;
+        self.sample_bytes = 0;
+        self.sample_frames = 0;
+    }
+    // Count delivered video, not the instantaneous UDP burst speed. Bound each
+    // frame's contribution so one large IDR cannot drive the next increase.
+    fn delivered(&mut self, at: Instant, size: usize, target_mbps: u8) {
+        let elapsed = at.saturating_duration_since(self.sample_start);
+        if elapsed > Duration::from_secs(2) {
+            self.reset_sample(at);
+            return;
+        }
+        self.sample_bytes += size.min(target_mbps as usize * 5000);
+        self.sample_frames += 1;
+        if elapsed < Duration::from_millis(800) {
+            return;
+        }
+        // A busy encoder can saturate its byte target while missing frames.
+        // Require at least 55 complete acknowledgements/s on the 60 Hz stream.
+        let us = elapsed.as_micros() as u64;
+        let busy = self.sample_frames as u64 * 1_000_000 >= us * 55
+            && self.sample_bytes as u64 * 80 >= us * target_mbps as u64 * 7;
+        self.reset_sample(at);
+        if at.saturating_duration_since(self.good) >= Duration::from_secs(2)
+            && at.saturating_duration_since(self.changed) >= Duration::from_millis(600)
+            && self.delay < 30.
+        {
+            self.backoff = 2;
+            self.losses = 0;
+            if self.budget < self.limit && (!self.dynamic || busy) {
+                self.budget = (self.budget + (self.budget / 8).max(2)).min(self.limit);
+                self.changed = at;
+            }
+        }
     }
     pub fn loss(&mut self) {
         let t = Instant::now();
         self.good = t;
+        self.reset_sample(t);
         self.pacer.pause(t);
         if self.changed.elapsed() > Duration::from_millis(220) {
             self.budget = ((self.budget as u16 * 3 / 4) as u8).max(8);
@@ -193,11 +246,18 @@ impl Link {
             self.probe = Some(Instant::now())
         }
     }
+    // A relay can keep draining the pipe after the client disappears. Only
+    // progress on complete frames proves that the return path still works.
+    pub fn feedback_expired(&self, now: Instant) -> bool {
+        self.awaiting_ack
+            .is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_secs(8))
+    }
     pub fn ack(&mut self, id: u32, at: Instant) {
         if id <= self.last_ack || id > self.id {
             return;
         }
         self.last_ack = id;
+        self.awaiting_ack = (id < self.id).then_some(at);
         if let Some((f, sent, done)) = self.history.iter().find(|(f, _, _)| f.m.id == id) {
             if self.burst && self.udp {
                 self.pacer.feedback(at, at.duration_since(*done));
@@ -220,18 +280,18 @@ impl Link {
             };
             if self.delay > 45. || self.id - id >= 4 {
                 self.loss()
+            } else {
+                // Linux HEVC encodes at 60% of the transport budget.
+                let goal = if cfg!(target_os = "linux") && f.m.hevc {
+                    target("hevc", self.budget)
+                } else {
+                    self.budget
+                };
+                self.delivered(at, f.m.size, goal);
             }
-        }
-        if self.good.elapsed() > Duration::from_secs(2)
-            && self.changed.elapsed() > Duration::from_millis(600)
-            && self.delay < 30.
-        {
-            self.backoff = 2;
-            self.losses = 0;
-            if self.budget < self.limit {
-                self.budget = (self.budget + (self.budget / 8).max(2)).min(self.limit);
-                self.changed = Instant::now()
-            }
+        } else if self.id - id >= 8 {
+            // ACK already evicted from the repair queue: never treat it as fast.
+            self.loss();
         }
     }
     pub fn repair(&mut self, out: &Output, id: u32, indices: Vec<u16>) -> Result<()> {
@@ -249,6 +309,10 @@ impl Link {
                     send(out, REPAIR, &h, &rest[..n])?;
                     self.traffic.add(n + 11);
                 }
+            }
+            if self.dynamic {
+                self.good = Instant::now();
+                self.reset_sample(self.good);
             }
             if self.losses >= 3 {
                 self.fallback()
@@ -341,7 +405,9 @@ impl Link {
             send(out, VIDEO, &h, &f.data)?;
             self.traffic.add(f.data.len() + h.len() + 5);
         }
-        self.history.push_back((f, now, Instant::now()));
+        let done = Instant::now();
+        self.awaiting_ack.get_or_insert(done);
+        self.history.push_back((f, now, done));
         if self.history.len() > 8 {
             self.history.pop_front();
         }
@@ -438,4 +504,74 @@ fn short_residual_is_required_for_the_highest_rate() {
     b.pause(now);
     now += Duration::from_millis(18);
     assert_eq!(b.rate(now, 100_000, 75, 82), 82);
+}
+
+#[test]
+fn dynamic_budget_tracks_demand_and_respects_congestion() {
+    fn window(l: &mut Link, bytes: usize) {
+        let start = l.sample_start;
+        for n in 1..=50 {
+            l.delivered(
+                start + Duration::from_millis(n * 16),
+                if n == 1 { 1_000_000 } else { bytes },
+                l.budget,
+            );
+        }
+    }
+    let mut l = Link::new(None, &[0; 32]);
+    l.configure(75, true);
+    for _ in 0..5 {
+        window(&mut l, 1000);
+    }
+    assert_eq!(l.budget, 75);
+    // High byte rate, but only 40 fps. Do not increase encoder pressure.
+    let start = l.sample_start;
+    for n in 1..=32 {
+        l.delivered(start + Duration::from_millis(n * 25), 250000, 75);
+    }
+    assert_eq!(l.budget, 75);
+    l.delay = 35.;
+    window(&mut l, 160000);
+    assert_eq!(l.budget, 75);
+    l.delay = 8.;
+    window(&mut l, 160000);
+    assert!(l.budget > 75);
+    for _ in 0..12 {
+        window(&mut l, 350000);
+    }
+    assert_eq!(l.budget, 160);
+    l.changed = Instant::now() - Duration::from_secs(1);
+    l.loss();
+    assert_eq!(l.budget, 120);
+    window(&mut l, 350000);
+    assert_eq!(l.budget, 120);
+    for _ in 0..3 {
+        window(&mut l, 350000);
+    }
+    assert!(l.budget > 120);
+    l.manual(35);
+    for _ in 0..5 {
+        window(&mut l, 150000);
+    }
+    assert_eq!(l.budget, 35);
+}
+
+#[test]
+fn only_new_valid_video_acks_extend_session() {
+    let start = Instant::now();
+    let later = start + Duration::from_secs(8);
+    let mut link = Link::new(None, &[0; 32]);
+    assert!(!link.feedback_expired(later));
+    link.id = 3;
+    link.awaiting_ack = Some(start);
+    link.ack(1, start);
+    link.ack(1, later);
+    link.ack(4, later);
+    link.probe_reset();
+    assert!(link.feedback_expired(later));
+    link.ack(2, later);
+    assert!(!link.feedback_expired(later + Duration::from_secs(7)));
+    assert!(link.feedback_expired(later + Duration::from_secs(8)));
+    link.ack(3, later);
+    assert!(!link.feedback_expired(later + Duration::from_secs(60)));
 }
