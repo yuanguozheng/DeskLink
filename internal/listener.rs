@@ -25,6 +25,11 @@ pub(super) fn authorize(s: &mut Session, p: &Path) -> Result<(bool, String)> {
         }
         (known, d.password)
     };
+    #[cfg(windows)]
+    if crate::service::active() && (!known || flags[0] & 1 != 0) {
+        s.w.write_all(&[0, 0])?;
+        bail!("系统服务只允许管理员已授权的设备")
+    }
     let enroll = !known || flags[0] & 1 != 0;
     if enroll && (flags[0] & 2 == 0 || password.is_none()) {
         s.w.write_all(&[0, 0])?;
@@ -131,6 +136,26 @@ fn handle(tcp: TcpStream) -> Result<()> {
     #[cfg(any(windows, target_os = "macos"))]
     let (mut input, mut output) = {
         let _ = ticket;
+        #[cfg(windows)]
+        let socket = if crate::service::active() {
+            match crate::service::connect(files) {
+                Ok(socket) => socket,
+                Err(_) if !files => {
+                    let out = crate::wire::output(s.w);
+                    out.lock().unwrap().write_all(crate::wire::MAGIC)?;
+                    return crate::wire::control(
+                        &out,
+                        &crate::wire::Cmd::Error(
+                            "桌面服务正在切换或不可用，请稍后重试".into(),
+                        ),
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            crate::portable::local_stream(files)?
+        };
+        #[cfg(target_os = "macos")]
         let socket = crate::portable::local_stream(files)?;
         (socket.try_clone()?, socket)
     };
@@ -217,6 +242,8 @@ pub fn serve(port: u16) -> Result<()> {
         Err(e) => return Err(e.into()),
     };
     ensure!(!listeners.is_empty(), "无法监听端口 {port}");
+    #[cfg(windows)]
+    crate::service::ready();
     for listener in &listeners {
         eprintln!("DeskLink listening {}", listener.local_addr()?);
     }

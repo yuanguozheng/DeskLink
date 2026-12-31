@@ -1,3 +1,7 @@
+#include <chrono>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QSysInfo>
 #include <QProcess>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -54,11 +58,27 @@ class Screen final : public QOpenGLWidget {
   QRect remoteRect;
   Renderer renderer;
   std::mutex mutex;
-  std::unique_ptr<Picture> pending, shown;
+  std::deque<std::unique_ptr<Picture>> pending;
+  std::unique_ptr<Picture> shown;
+  bool wakeQueued = false, swapPending = false, paintedPending = false;
   bool ready = false, dirty = false;
   int wheelX = 0, wheelY = 0;
   QElapsedTimer timer;
   uint64_t count = 0, last = 0;
+  int64_t paintedReceived = 0;
+  bool takePending(bool newest = false) {
+    std::lock_guard<std::mutex> lock(mutex);
+    using namespace std::chrono;
+    const auto now = duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+    // 仅保留很短的抖动余量；后台恢复时直接取新图像，避免播放积压画面。
+    while (pending.size() > 1 && (newest || now - pending.front()->received > 25000))
+      pending.pop_front();
+    if (pending.empty()) return false;
+    shown = std::move(pending.front());
+    pending.pop_front();
+    dirty = swapPending = true;
+    return true;
+  }
   QRect area() const {
     if (!shown)
       return {};
@@ -85,6 +105,10 @@ class Screen final : public QOpenGLWidget {
   void paintGL() override {
     if (!ready || !shown)
       return;
+    using namespace std::chrono;
+    const auto now = duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+    if (swapPending && now - shown->received > 32000)
+      takePending(true);
     auto r = area();
     const auto scale = devicePixelRatioF();
     if (!renderer.draw(*shown, qRound(r.x() * scale),
@@ -97,6 +121,8 @@ class Screen final : public QOpenGLWidget {
     if (!dirty)
       return;
     dirty = false;
+    paintedPending = true;
+    paintedReceived = shown->received;
     auto frame = shown->frame.get();
     const int x = qRound(r.x() * scale);
     const int y = qRound((height() - r.y() - r.height()) * scale);
@@ -109,6 +135,14 @@ class Screen final : public QOpenGLWidget {
     }
     dl_agent_frame(x,y,qRound(r.width()*scale),qRound(r.height()*scale),frame->width,frame->height);
     count++;
+    if (probe) {
+      using namespace std::chrono;
+      auto submitted = duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+      auto wall = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+      std::fprintf(stderr,"linux_path n=%lu wall=%lld submitted=%lld received=%lld bytes=%d hevc=%d w=%d h=%d\n",
+          count, (long long)wall, (long long)submitted, (long long)shown->received,
+          shown->bytes, shown->hevc, frame->width, frame->height);
+    }
     if (count == 1 || timer.elapsed() >= 1000) {
       auto f = shown->frame.get();
       auto fps = 1000. * (count - last) / std::max<qint64>(1, timer.elapsed());
@@ -270,6 +304,14 @@ public:
   }
   unsigned probe = qEnvironmentVariableIntValue("DESKLINK_UI_PROBE");
   explicit Screen(QWidget *p) : QOpenGLWidget(p) {
+    connect(this, &QOpenGLWidget::frameSwapped, this, [this] {
+      renderer.swapped(paintedReceived);
+    });
+    connect(this, &QOpenGLWidget::frameSwapped, this, [this] {
+      if (!paintedPending) return;
+      paintedPending = swapPending = false;
+      if (takePending()) update();
+    });
     setObjectName("desklink_remote_desktop");
     setAccessibleName("Remote desktop");
     setAcceptDrops(true);
@@ -283,22 +325,32 @@ public:
       disconnect(context(), nullptr, this, nullptr);
     clean();
   }
-  // One queued wakeup and one replaceable surface. Never enqueue unbounded
-  // AVFrame references while minimized or while the compositor is stalled.
+  // 等待交换完成后再消费下一张图像，避免一次突发到帧被合并成最后一张。
+  // 至多两张待显示图像；不补帧，隐藏时不保留历史画面。
   void submit(std::unique_ptr<Picture> pic) {
-    std::lock_guard<std::mutex> lock(mutex);
-    bool notify = !pending;
-    pending = std::move(pic);
+    bool notify;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!pending.empty()) {
+        auto a = pending.back()->frame.get(), b = pic->frame.get();
+        if (a->width != b->width || a->height != b->height || a->format != b->format ||
+            pending.back()->hevc != pic->hevc) pending.clear();
+      }
+      pending.push_back(std::move(pic));
+      while (pending.size() > 2) pending.pop_front();
+      notify = !wakeQueued;
+      wakeQueued = true;
+    }
     if (notify)
       QMetaObject::invokeMethod(
           this,
           [this] {
             {
               std::lock_guard<std::mutex> lock(mutex);
-              shown = std::move(pending);
+              wakeQueued = false;
             }
-            dirty = true;
-            update();
+            const bool hidden = !isVisible() || window()->isMinimized();
+            if ((!swapPending || hidden) && takePending(hidden)) update();
           },
           Qt::QueuedConnection);
   }
@@ -499,68 +551,114 @@ extern "C" const char *dl_init(const char *value, bool ask, int *options) {
   if (ask) {
     QDialog dialog;
     dialog.setWindowTitle("DeskLink");
-    dialog.setMinimumWidth(480);
-    QVBoxLayout layout(&dialog);
-    layout.setContentsMargins(26, 24, 26, 22);
-    layout.setSpacing(14);
-    QLabel heading("连接远程桌面");
-    auto font = heading.font();
-    font.setPointSizeF(font.pointSizeF() * 1.35);
-    font.setBold(true);
-    heading.setFont(font);
+    dialog.setWindowFlag(Qt::WindowMinimizeButtonHint);
+    dialog.setMinimumWidth(710);
+    dialog.setStyleSheet(R"(
+        QGroupBox { font-size: 17px; font-weight: bold; border: 1px solid palette(mid);
+                    border-radius: 10px; margin-top: 12px; padding-top: 10px; }
+        QGroupBox::title { subcontrol-origin: margin; left: 14px; padding: 0 5px; }
+        QLineEdit { padding: 7px; border: 1px solid palette(mid); border-radius: 5px; }
+        QLineEdit:focus { border: 1px solid palette(highlight); }
+        QPushButton { min-height: 29px; min-width: 92px; }
+        QPushButton:default:enabled { background-color: palette(highlight);
+            color: palette(highlighted-text); border-radius: 5px; }
+        QPushButton:default:pressed { background-color: palette(dark); }
+    )");
+    QHBoxLayout columns(&dialog);
+    columns.setContentsMargins(22,22,22,22);
+    columns.setSpacing(16);
+    QGroupBox local("本机共享"), remote("连接远程桌面");
+    columns.addWidget(&local, 4);
+    columns.addWidget(&remote, 5);
+    QVBoxLayout panel(&local), layout(&remote);
+    for(auto column : {&panel,&layout}){
+      column->setContentsMargins(18,24,18,18);
+      column->setSpacing(12);
+    }
+    QLabel name("本机名称"), heading("IP 或主机名");
+    panel.addWidget(&name);
+    QLineEdit machine(QSysInfo::machineHostName());
+    machine.setReadOnly(true);
+    panel.addWidget(&machine);
+    QLabel status("未共享 · TCP 49215");
+    status.setTextFormat(Qt::PlainText);
+    status.setWordWrap(true);
+    panel.addWidget(&status);
+    panel.addStretch();
+    QHBoxLayout controls;
+    QPushButton share("开启共享"), devices("管理访问");
+    controls.addWidget(&share);
+    controls.addWidget(&devices);
+    panel.addLayout(&controls);
     layout.addWidget(&heading);
     QLineEdit host(QString::fromUtf8(value));
     host.setPlaceholderText("IP 或主机名，默认端口 49215");
     host.setClearButtonEnabled(true);
     layout.addWidget(&host);
-    QLabel tip("输入 IP 或主机名，优先使用 SSH 密钥，失败时自动直连。");
-    tip.setWordWrap(true);
-    layout.addWidget(&tip);
-    QCheckBox sync("连接期间自动同步剪贴板");
+    QCheckBox sync("自动同步剪贴板");
     sync.setChecked(options[0]);
     layout.addWidget(&sync);
-    QDialogButtonBox actions(QDialogButtonBox::Cancel | QDialogButtonBox::Ok);
-    actions.button(QDialogButtonBox::Cancel)->setText("取消");
-    auto ok = actions.button(QDialogButtonBox::Ok);
-    ok->setText("连接");
-    ok->setDefault(true);
-    ok->setEnabled(!host.text().trimmed().isEmpty());
-    QObject::connect(
-        &host, &QLineEdit::textChanged, ok,
-        [ok](const QString &s) { ok->setEnabled(!s.trimmed().isEmpty()); });
-    QObject::connect(&actions, &QDialogButtonBox::accepted, &dialog,
-                     &QDialog::accept);
-    QObject::connect(&actions, &QDialogButtonBox::rejected, &dialog,
-                     &QDialog::reject);
-    auto devices = actions.addButton("设备授权", QDialogButtonBox::ActionRole);
-    QObject::connect(devices, &QPushButton::clicked, &dialog, [] { dl_devices(); });
-    auto share = actions.addButton("共享本机", QDialogButtonBox::ActionRole);
-    QObject::connect(share, &QPushButton::clicked, &dialog, [&] {
-      if (!dl_prepare_share()) return;
-      QProcess server;
-      server.setProcessChannelMode(QProcess::ForwardedErrorChannel);
-      server.start(QCoreApplication::applicationFilePath(), {"--pair-ui"});
-      if (!server.waitForStarted(3000) || !server.waitForReadyRead(6000) ||
-          server.readLine() != "READY\n") {
-        server.kill();
-        server.waitForFinished(1000);
-        QMessageBox::warning(&dialog, "DeskLink", "启动共享失败，请检查密钥环是否已解锁，以及端口和运行环境。");
-        return;
-      }
-      QMessageBox stop(QMessageBox::Information, "DeskLink",
-          "共享本机 · TCP 49215\n新设备输入共享密码，已授权设备自动连接。",
-          QMessageBox::Close, &dialog);
-      stop.button(QMessageBox::Close)->setText("停止共享");
-      QObject::connect(&server, &QProcess::finished, &stop, &QDialog::reject);
-      stop.exec();
-      server.terminate();
-      if (!server.waitForFinished(2000)) server.kill();
+    QLabel tip("优先使用 SSH 密钥，失败时自动直连。");
+    tip.setWordWrap(true);
+    layout.addWidget(&tip);
+    layout.addStretch();
+    QPushButton ok("连接");
+    ok.setDefault(true);
+    layout.addWidget(&ok,0,Qt::AlignRight);
+    ok.setEnabled(!host.text().trimmed().isEmpty());
+    QObject::connect(&host,&QLineEdit::textChanged,&ok,
+       [&](const QString &s){ ok.setEnabled(!s.trimmed().isEmpty()); });
+    QProcess server;
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    server.setProcessChannelMode(QProcess::ForwardedErrorChannel);
+    QObject::connect(&devices,&QPushButton::clicked,&dialog,[]{dl_devices();});
+    auto reset=[&]{
+      timeout.stop();
+      share.setText("开启共享");
+      share.setEnabled(true);
+      status.setText("未共享 · TCP 49215");
+    };
+    QObject::connect(&server,&QProcess::finished,&dialog,[&]{
+      bool failed=timeout.isActive();
+      reset();
+      if(failed)status.setText("启动失败，请检查密钥环和端口 49215。");
     });
-    layout.addWidget(&actions);
+    QObject::connect(&server,&QProcess::errorOccurred,&dialog,[&](QProcess::ProcessError e){
+      if(e==QProcess::FailedToStart){reset();status.setText(server.errorString());}
+    });
+    QObject::connect(&server,&QProcess::readyReadStandardOutput,&dialog,[&]{
+      if(server.canReadLine() && server.readLine()=="READY\n"){
+        timeout.stop();
+        status.setText("正在共享 · TCP 49215\n可最小化窗口，关闭窗口将停止共享。");
+        share.setText("停止共享");
+        share.setEnabled(true);
+      }
+    });
+    QObject::connect(&timeout,&QTimer::timeout,&dialog,[&]{server.kill();});
+    QObject::connect(&share,&QPushButton::clicked,&dialog,[&]{
+      if(server.state()!=QProcess::NotRunning){server.kill();return;}
+      if(!dl_prepare_share())return;
+      share.setEnabled(false);
+      status.setText("正在启动共享服务");
+      timeout.start(8000);
+      server.start(QCoreApplication::applicationFilePath(),{"--pair-ui"});
+    });
+    QObject::connect(&ok,&QPushButton::clicked,&dialog,[&]{
+      if(server.state()==QProcess::NotRunning){dialog.accept();return;}
+      QProcess viewer;
+      auto env=QProcessEnvironment::systemEnvironment();
+      env.insert("DESKLINK_CLIPBOARD",sync.isChecked()?"1":"0");
+      viewer.setProcessEnvironment(env);
+      viewer.setProgram(QCoreApplication::applicationFilePath());
+      viewer.setArguments({"--host",host.text().trimmed()});
+      tip.setText(viewer.startDetached()?"已打开连接窗口":"连接窗口启动失败");
+    });
     host.setFocus();
     host.selectAll();
-    if (dialog.exec() != QDialog::Accepted)
-      return nullptr;
+    int result=dialog.exec();
+    if(server.state()!=QProcess::NotRunning){server.kill();server.waitForFinished(2000);}
+    if(result!=QDialog::Accepted)return nullptr;
     address = host.text().trimmed().toUtf8();
     options[0] = sync.isChecked();
   }
@@ -620,6 +718,10 @@ extern "C" bool dl_decode(Decoder *decoder, const uint8_t *data, int len, int w,
                           int h, bool hevc, bool key, bool reset,
                           const int *rows) {
   auto pic = std::make_unique<Picture>();
+  pic->bytes = len;
+  pic->hevc = hevc;
+  pic->received = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
   pic->frame = decoder->decode(data, len, w, h, hevc, key, reset);
   if (!pic->frame)
     return false;

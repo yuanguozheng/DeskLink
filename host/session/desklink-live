@@ -92,7 +92,166 @@ def write_state(ticket, original, expected):
     tmp.replace(STATE)
 
 
-def apply(ticket, mode):
+
+# Only use a DRM VKMS connector already exposed by this X server. Never
+# invent a physical connector or send a custom timing to a real monitor.
+VIRTUAL = STATE.with_name("virtual.json")
+DL_MODE = "3840x2160_DL120"
+TIMING = "1097.76 3840 3888 3920 4000 2160 2163 2168 2287 +hsync -vsync".split()
+DISPLAY_ERRORS = (RuntimeError, OSError, subprocess.SubprocessError)
+
+
+def randr(*args):
+    result = subprocess.run(["/usr/bin/xrandr", *args], capture_output=True, text=True,
+                            timeout=3, env={**os.environ, "LC_ALL": "C"})
+    if result.returncode:
+        raise RuntimeError("RandR " + result.stderr[:140])
+    return result.stdout
+
+
+def vkms_output(text):
+    ids = set()
+    for connector in Path("/sys/class/drm").glob("card*-Virtual-*"):
+        driver = connector.parent / connector.name.split("-")[0] / "device/driver"
+        if driver.resolve().name == "vkms":
+            ids.add((connector / "connector_id").read_text().strip())
+    if not ids:
+        return None
+    matches = []
+    for block in re.split(r"(?m)(?=^\S)", text):
+        m = re.match(r"(Virtual[-\d]+) connected \(", block, re.I)
+        if m:
+            cid = re.search(r"CONNECTOR_ID:\s*(\d+)", block)
+            if (cid and cid[1] in ids) or (not cid and len(ids) == 1):
+                matches.append(m[1])
+    return matches[0] if len(matches) == 1 else None
+
+
+def active_mode(text, name):
+    block = re.search(r"(?m)^" + re.escape(name) + r" connected [^\n]*(?:\n[ \t]+[^\n]*)*", text)
+    if block:
+        for line in block[0].splitlines()[1:]:
+            for token in line.split()[1:]:
+                if re.fullmatch(r"[\d.]+\*\+?", token):
+                    return line.split()[0], float(token.split("*")[0])
+    return None
+
+
+def verify_mode(name, mode, rate):
+    for delay in (.08, .18, .32):
+        time.sleep(delay)
+        current = active_mode(randr("--current"), name)
+        if current and current[0] == mode and abs(current[1] - rate) < .2:
+            return
+    raise RuntimeError("输出模式未生效 " + name)
+
+
+def restore_virtual():
+    # This journal is independent of rotation.json. ExecStopPost can recover
+    # even if the server died between the two halves of the switch.
+    data = json.loads(VIRTUAL.read_text())
+    name, _, _, rotation = original = tuple(data["original"])
+    output, mode, hz = data["output"], data["mode"], data["hz"]
+    primary = "--primary" if data["primary"] else "--noprimary"
+    physical = ["--output", name, "--mode", mode, "--rate", str(hz),
+                "--rotate", rotation, "--pos", "0x0", primary]
+    if active_mode(randr("--current"), name) is None:
+        # First re-light the physical display. Keep the remote screen alive
+        # until the original output has an active CRTC again.
+        try:
+            randr(*physical)
+        except DISPLAY_ERRORS:
+            randr(*physical, "--output", output, "--off")
+    verify_mode(name, mode, hz)
+    if active_mode(randr("--current"), output):
+        randr(*physical, "--output", output, "--off")
+    if query() != original:
+        raise RuntimeError("原显示布局未恢复")
+    verify_mode(name, mode, hz)
+    for args in [("--delmode", output, DL_MODE), ("--rmmode", DL_MODE)]:
+        try:
+            randr(*args)
+        except DISPLAY_ERRORS:
+            pass
+    VIRTUAL.unlink()
+    log(f"virtual=restored output={name} hz={hz}")
+    return original
+
+
+def activate_virtual(ticket, original, mode):
+    name, _, _, _ = original
+    text = randr("--current")
+    current = active_mode(text, name)
+    if not current or current[1] >= 119 or mode == "keep":
+        return False
+    output = vkms_output(randr("--current", "--prop"))
+    if not output:
+        log("virtual=unavailable reason=no_idle_vkms")
+        return False
+    # If a previous user owns this mode, leave it untouched.
+    randr("--newmode", DL_MODE, *TIMING)
+    data = dict(original=original, output=output, mode=current[0], hz=current[1],
+                primary=bool(re.search(r"(?m)^" + re.escape(name) + " connected primary ", text)))
+    tmp = VIRTUAL.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(VIRTUAL)
+    try:
+        randr("--addmode", output, DL_MODE)
+        # Use a native-sized unrotated 4K mode, then rotate the virtual CRTC.
+        after = target((output, 3840, 2160, "normal"), mode)
+        virtual = ["--output", output, "--mode", DL_MODE, "--pos", "0x0",
+                   "--rotate", after[3]]
+        randr(*virtual)
+        verify_mode(output, DL_MODE, 120)
+        randr(*virtual, "--primary", "--output", name, "--off")
+        verify_mode(output, DL_MODE, 120)
+        time.sleep(.3)
+        if query() != after:
+            raise RuntimeError("虚拟屏幕未成为唯一活动输出")
+        verify_mode(output, DL_MODE, 120)
+        write_state(ticket, original, after)
+        log(f"virtual=active output={output} size={after[1]}x{after[2]} hz=120")
+        return True
+    except DISPLAY_ERRORS:
+        restore_virtual()
+        raise
+
+
+def switch(ticket, mode, high):
+    with lock():
+        owner, original, expected = json.loads(STATE.read_text())
+        if ticket != owner:
+            raise RuntimeError("会话已变化")
+        current = query()
+        if expected and current != tuple(expected):
+            raise RuntimeError("显示布局已变化")
+        original = tuple(original) if original else current
+        if high and not VIRTUAL.exists() and mode != "keep":
+            try:
+                if activate_virtual(ticket, current, mode):
+                    # A hot switch can start after a physical rotation. Preserve
+                    # the pre-session orientation independently of that rotation.
+                    write_state(ticket, original, query())
+                    return
+            except DISPLAY_ERRORS as error:
+                if VIRTUAL.exists():
+                    raise
+                log(f"virtual=fallback reason={error}")
+        if VIRTUAL.exists() and not high:
+            current = restore_virtual()
+        base = current if VIRTUAL.exists() else original
+        after = target(base, mode)
+        write_state(ticket, original, after)
+        if current != after:
+            try:
+                rotate(after)
+            except DISPLAY_ERRORS:
+                if query() == current:
+                    write_state(ticket, original, current)
+                raise
+
+
+def apply(ticket, mode, high=False):
     with lock():
         if mode == "keep":
             write_state(ticket, None, None)
@@ -104,6 +263,14 @@ def apply(ticket, mode):
             log(f"orientation=keep reason={type(error).__name__}")
             write_state(ticket, None, None)
             return
+        if high:
+            try:
+                if activate_virtual(ticket, original, mode):
+                    return
+            except DISPLAY_ERRORS as error:
+                if VIRTUAL.exists():
+                    raise
+                log(f"virtual=fallback reason={error}")
         after = target(original, mode)
         log(f"request={mode} from={original[3]} to={after[3]}")
         write_state(ticket, original, after)
@@ -120,14 +287,26 @@ def apply(ticket, mode):
 
 def restore():
     with lock():
+        restored = None
+        if VIRTUAL.exists():
+            for attempt in range(2):
+                try:
+                    restored = restore_virtual()
+                    break
+                except DISPLAY_ERRORS:
+                    if attempt:
+                        raise
+                    time.sleep(.3)
         if not STATE.is_file():
             return
         _, original, expected = json.loads(STATE.read_text())
         STATE.unlink()
-        if not original or original == expected:
+        if not original or (not restored and original == expected):
             return
         current = query()
-        if current == tuple(expected):
+        if current == tuple(original):
+            return
+        if current == restored or current == tuple(expected):
             log(f"restoring output={original[0]} rotation={original[3]}")
             rotate(tuple(original))
         elif current != tuple(original):

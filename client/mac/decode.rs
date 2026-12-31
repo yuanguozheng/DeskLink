@@ -344,6 +344,7 @@ impl Metal {
 }
 #[derive(Default)]
 pub struct Decoder {
+    pts120: i64,
     params: [Vec<u8>; 3],
     session: Owned,
     format: Owned,
@@ -403,7 +404,9 @@ impl Decoder {
         }
     }
     unsafe fn open(&mut self, p: &Parser) -> Result<()> {
+        let pts = self.pts120;
         *self = Self::default();
+        self.pts120 = pts;
         let v = &p.params[if p.hevc { 0 } else { 1 }..];
         let ptr: Vec<_> = v.iter().map(|e| e.as_ptr()).collect();
         let sizes: Vec<_> = v.iter().map(|e| e.len()).collect();
@@ -474,16 +477,19 @@ impl Decoder {
                 0,
                 &mut block.0,
             ))?;
+            // Changing time scales on an absolute frame ID would make PTS
+            // jump backwards when moving the window onto a ProMotion screen.
+            self.pts120 += 120 / i64::from(f.m.fps());
             let timing = Timing(
                 Time {
                     value: 1,
-                    scale: 60,
+                    scale: f.m.fps(),
                     flags: 1,
                     epoch: 0,
                 },
                 Time {
-                    value: f.m.id as i64,
-                    scale: 60,
+                    value: self.pts120,
+                    scale: 120,
                     flags: 1,
                     epoch: 0,
                 },

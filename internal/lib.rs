@@ -1,3 +1,6 @@
+#[cfg(any(windows, test))]
+#[path = "../host/login/console.rs"]
+mod console;
 #[cfg(not(target_os = "android"))]
 pub(crate) mod agent;
 #[cfg(target_os = "android")]
@@ -26,6 +29,9 @@ pub mod portable;
 #[cfg(any(target_os = "macos", test))]
 #[path = "../client/mac/resume.rs"]
 mod resume;
+#[cfg(windows)]
+#[path = "../host/login/service.rs"]
+mod service;
 #[path = "../client/session.rs"]
 pub mod session;
 pub mod traffic;

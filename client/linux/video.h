@@ -13,6 +13,9 @@ struct FrameDelete {
 using Frame = std::unique_ptr<AVFrame, FrameDelete>;
 struct Picture {
   Frame frame;
+  int bytes = 0;
+  bool hevc = false;
+  int64_t received = 0;
   std::array<int, 6> rows{}; // left, top, right, bottom, vertical offset, split
                              // into five bands
 };
@@ -42,11 +45,25 @@ class Renderer {
   };
   std::array<Use, 3> uses;
   unsigned slot = 0;
+  struct Probe {
+    unsigned buffer = 0;
+    struct __GLsync *fence = nullptr;
+    uint64_t serial = 0;
+    int width = 0;
+    int64_t at = 0, wall = 0, received = 0;
+  };
+  std::array<Probe, 4> probes;
+  unsigned probeSlot = 0, probeMissed = 0;
+  uint64_t probeSerial = 0;
+  int drawnProbe = -1, lastMarker = -1;
+  void pollProbes();
+  void probeDraw(int, int, int, int, int, int);
   void retire(Use &);
   bool import(AVFrame *);
   bool upload(AVFrame *);
 
 public:
+  void swapped(int64_t received);
   bool init();
   bool draw(const Picture &, int x, int y, int w, int h);
   void release();

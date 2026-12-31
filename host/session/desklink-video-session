@@ -140,20 +140,10 @@ if action=="open":
          '--property=TimeoutStopSec=20s',str(BASE/'desklink-media'),str(socket),ticket,value]
     os.execv(cmd[0],cmd)
 if value not in v['MODES'] or not socket.is_socket():sys.exit(2)
+high = os.environ.get("DESKLINK_HIGH_REFRESH") == "1"
 if action=='init':
     if v['connected']():sys.exit('请先断开旧的远程连接')
-    v['apply'](ticket,value)
+    v['apply'](ticket,value,high)
 elif action=='rotate' and value!='keep':
-    with v['lock']():
-        owner,original,expected=json.loads(state.read_text())
-        current=v['query']()
-        if ticket!=owner or (expected and current!=tuple(expected)):sys.exit('显示布局已变化')
-        original=tuple(original) if original else current
-        after=v['target'](original,value)
-        v['write_state'](ticket,original,after)
-        if current!=after:
-            try:v['rotate'](after)
-            except Exception:
-                if v['query']()==current:v['write_state'](ticket,original,current)
-                raise
+    v['switch'](ticket,value,high)
 else:sys.exit(2)

@@ -85,6 +85,9 @@ struct App {
     items: Vec<(usize, Id)>,
     closing: bool,
     tick_at: Instant,
+    high_refresh: bool,
+    refresh_check: Instant,
+    refresh_changed: Instant,
 }
 fn group(bar: Id, title: &str) -> Id {
     let it = get!(
@@ -120,6 +123,12 @@ fn password(message: &str) -> Option<String> {
     get!(panel.0, "addButtonWithTitle:", ns("取消"));
     (get!(panel.0, "runModal") == 1000).then(|| text(get!(field.0, "stringValue")))
 }
+// The modal AppKit timer is invalidated before runHome returns. The
+// Sharing object stays on this stack and is only polled on the main thread.
+#[no_mangle]
+unsafe extern "C" fn dl_home_running(handle: *mut crate::session::Sharing) -> i32 {
+    matches!((*handle).0.try_wait(), Ok(None)) as i32
+}
 fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
     for (t, a, k) in [
         ("剪切", "cut:", "x"),
@@ -135,38 +144,26 @@ fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
             ns(k)
         );
     }
-    let owner = Owned(new("NSAlert"));
+    let owner = Owned(new("DLHome"));
     let alert = owner.0;
-    say!(get!(alert, "window"), "setRestorable:", false);
-    say!(alert, "setMessageText:", ns("连接 DeskLink 桌面"));
-    say!(
-        alert,
-        "setInformativeText:",
-        ns("输入 IP 或主机名。优先使用已有 SSH 密钥，无法使用时自动直连。")
-    );
-    let field = get!(alloc("NSTextField"), "initWithFrame:", rect(400., 26.));
+    let field = get!(alert, "field");
+    let check = get!(alert, "check");
     say!(
         field,
         "setStringValue:",
         ns(&hosts(&o.addr).unwrap_or_default().join(", "))
     );
-    say!(field, "setPlaceholderString:", ns("desktop.local"));
-    say!(alert, "setAccessoryView:", field);
-    say!(field, "release");
-    say!(alert, "setShowsSuppressionButton:", true);
-    let check = get!(alert, "suppressionButton");
-    say!(check, "setTitle:", ns("连接期间双向同步新复制的文本和图片"));
     say!(check, "setState:", o.sync as isize);
-    get!(alert, "addButtonWithTitle:", ns("连接"));
-    let cancel = get!(alert, "addButtonWithTitle:", ns("取消"));
-    say!(cancel, "setKeyEquivalent:", ns("\x1b"));
-    say!(get!(alert, "window"), "setInitialFirstResponder:", field);
     activate(app);
-    ui_log!("mac_menu phase=chooser running={}", yes!(app, "isRunning"));
-    get!(alert, "addButtonWithTitle:", ns("共享本机"));
-    get!(alert, "addButtonWithTitle:", ns("管理本机共享…"));
+    let mut sharing: Option<crate::session::Sharing> = None;
     loop {
-        match get!(alert, "runModal") {
+        let handle = sharing.as_mut().map_or(0, |s| s as *mut _ as usize);
+        match get!(alert, "runHome:", handle) {
+            1004 => {
+                sharing = None;
+                say!(alert, "setInformativeText:", ns("共享已中断"));
+                continue;
+            }
             1000 => (),
             1003 => {
                 let result = crate::direct::access::manage_panel(password, |devices, choices| {
@@ -224,24 +221,14 @@ fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
                 continue;
             }
             1002 => {
+                if sharing.take().is_some() {
+                    continue;
+                }
                 let result = (|| -> Result<()> {
-                    // 在可见的主进程中请求录屏和辅助功能权限，系统提示不占用子进程监听超时。
                     platform::init()?;
-                    if !crate::direct::password::host::prepare(password)? {
-                        return Ok(());
+                    if crate::direct::password::host::prepare(password)? {
+                        sharing = Some(crate::session::Sharing(crate::session::start_sharing()?));
                     }
-                    let mut child = crate::session::start_sharing()?;
-                    let panel = Owned(new("NSAlert"));
-                    say!(panel.0, "setMessageText:", ns("共享本机 · TCP 49215"));
-                    say!(
-                        panel.0,
-                        "setInformativeText:",
-                        ns("新设备输入共享密码，已授权设备自动连接。")
-                    );
-                    get!(panel.0, "addButtonWithTitle:", ns("停止共享"));
-                    get!(panel.0, "runModal");
-                    let _ = child.kill();
-                    let _ = child.wait();
                     Ok(())
                 })();
                 if let Err(e) = result {
@@ -253,6 +240,14 @@ fn chooser(app: Id, edit: Id, o: &mut Options) -> bool {
         }
         o.addr = text(get!(field, "stringValue"));
         o.sync = get!(check, "state") == 1;
+        if sharing.is_some() {
+            let message = crate::session::open_remote(&o.addr, o.sync)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "已打开连接窗口".into());
+            say!(alert, "setInformativeText:", ns(&message));
+            continue;
+        }
         match hosts(&o.addr) {
             Ok(_) => return true,
             Err(e) => say!(alert, "setInformativeText:", ns(&e.to_string())),
@@ -609,6 +604,18 @@ impl App {
         let now = Instant::now();
         let gap = now.saturating_duration_since(self.tick_at);
         self.tick_at = now;
+        if now.duration_since(self.refresh_check) >= Duration::from_millis(250) {
+            self.refresh_check = now;
+            let screen = get!(self.win, "screen");
+            let high = high_refresh_screen(screen);
+            if screen == 0 || high == self.high_refresh {
+                self.refresh_changed = now;
+            } else if now.duration_since(self.refresh_changed) >= Duration::from_millis(900) {
+                self.high_refresh = high;
+                self.refresh_changed = now;
+                self.cmd(Cmd::HighRefresh(high));
+            }
+        }
         if gap >= Duration::from_millis(500) {
             ui_log!(
                 "mac_ui phase=tick_gap ms={} active={} key={} modal={}",
@@ -725,13 +732,17 @@ impl App {
                         "桌面已重新连接"
                     });
                 }
-                Update::Mode(c, _, udp) => {
+                Update::Mode(c, budget, udp) => {
                     self.mode = format!(
                         "{} · {}",
                         if c == "hevc" { "H.265" } else { "H.264" },
                         if udp { "UDP" } else { "TCP" }
                     );
-                    ui_log!("mode {}", self.mode)
+                    ui_log!(
+                        "video_mode {} budget_mbps={budget} window={}",
+                        self.mode,
+                        get!(self.win, "windowNumber")
+                    )
                 }
                 Update::Drag(token, names) => {
                     if self.drag.down && !self.recovering {
@@ -763,7 +774,7 @@ impl App {
         if self.probe > 0
             && (total >= self.probe
                 || self.started.elapsed()
-                    > Duration::from_secs(20)
+                    > Duration::from_secs(20 + self.probe.div_ceil(60))
                         + if self.recovering {
                             Duration::from_secs(100)
                         } else {
@@ -1276,6 +1287,12 @@ pub fn run(mut o: Options) -> Result<()> {
 
 type SessionStats = Arc<Mutex<Stats>>;
 
+fn high_refresh_screen(screen: Id) -> bool {
+    screen != 0
+        && yes!(screen, "respondsToSelector:", sel("maximumFramesPerSecond"))
+        && get!(screen, "maximumFramesPerSecond") >= 120
+}
+
 fn start(app: Id, mut o: Options, probe: u64) -> Result<Option<SessionStats>> {
     let menu_probe = probe > 0 && setting("MENU_PROBE") == "1";
     if !o.direct && !windows::choose(app, get!(app, "mainMenu"), &mut o) {
@@ -1348,13 +1365,22 @@ fn start(app: Id, mut o: Options, probe: u64) -> Result<Option<SessionStats>> {
         }
     }
     yes!(win, "makeFirstResponder:", view);
+    let high_refresh = high_refresh_screen(screen);
+    o.high_refresh = high_refresh;
     let board = Clipboard::new(o.sync, probe > 0);
     let Client {
         tx,
         updates,
         frames,
     } = Client::open(o);
-    let stats = Arc::new(Mutex::new(Stats::default()));
+    let stats = Arc::new(Mutex::new(Stats {
+        gap_limit: if probe > 0 {
+            probe.min(216_000) as usize
+        } else {
+            3600
+        },
+        ..Stats::default()
+    }));
     let frames = Arc::new(Mutex::new(frames));
     render::render(frames.clone(), tx.clone(), stats.clone(), layer);
     let now = Instant::now();
@@ -1411,6 +1437,9 @@ fn start(app: Id, mut o: Options, probe: u64) -> Result<Option<SessionStats>> {
         controls,
         closing: false,
         tick_at: now,
+        high_refresh,
+        refresh_check: now,
+        refresh_changed: now,
         menu_probe,
     };
     a.title("正在连接");

@@ -190,12 +190,13 @@ int main() {
   ScrollBudget control;
   for (int n = 0; n < 3; n++)
     assert(control.target(45, true) == 45);
-  assert(control.target(45, true) == 26);
-  assert(control.target(16, true) == 16);
-  assert(control.target(45, true) == 26);
+  for (int expected : {43, 41, 39, 37, 35, 35})
+    assert(control.target(45, true) == expected);
   for (int n = 0; n < 14; n++)
-    assert(control.target(45, false) == 26);
-  assert(control.target(45, false) == 45);
+    assert(control.target(45, false) == 35);
+  for (int expected : {37, 39, 41, 43, 45})
+    assert(control.target(45, false) == expected);
+  assert(control.target(16, true) == 16);
   for (int budget = 5; budget < 100; budget++) {
     for (int n = 0; n < 7; n++) {
       auto r = control.target(budget, true);

@@ -27,6 +27,7 @@ pub struct Stats {
     pub failures: u64,
     pub shifted: u64,
     pub gaps: Vec<u64>,
+    pub gap_limit: usize,
 }
 struct Ready {
     generation: u64,
@@ -50,7 +51,9 @@ pub type Frames = Arc<Mutex<Receiver<Frame>>>;
 pub fn render(rx: Frames, tx: Sender<Action>, stats: Arc<Mutex<Stats>>, layer: Id) {
     // The VT callback is synchronous. Hand off only the independently retained
     // CMSampleBuffer, never a borrowed block or a Metal command in flight.
-    let (images, display) = sync_channel::<Ready>(1);
+    // Leave room for two decoded pictures when the capture device
+    // delivers a short burst. The stale-picture deadline still applies.
+    let (images, display) = sync_channel::<Ready>(2);
     let counters = stats.clone();
     let pipeline = stats.lock().unwrap().pipeline;
     thread::spawn(move || {
@@ -110,6 +113,14 @@ pub fn render(rx: Frames, tx: Sender<Action>, stats: Arc<Mutex<Stats>>, layer: I
             let (image, vt) = match result {
                 Ok(img) => img,
                 Err(e) => {
+                    ui_log!(
+                        "video_decode frame={} hevc={} key={} shift={} pipeline={} error=1",
+                        f.m.id,
+                        f.m.hevc,
+                        f.m.key,
+                        shifted,
+                        pipeline
+                    );
                     ui_log!("decode frame={} {e}", f.m.id);
                     counters.lock().unwrap().failures += 1;
                     wait_key = true;
@@ -149,7 +160,19 @@ pub fn render(rx: Frames, tx: Sender<Action>, stats: Arc<Mutex<Stats>>, layer: I
                 shifted,
                 reset: wait_key,
             };
-            if images.send(frame).is_err() {
+            // Under load retain decoder continuity but allow obsolete decoded
+            // pictures to be superseded. Never discard a pipeline reset.
+            if !wait_key && ready.saturating_duration_since(f.arrived) >= Duration::from_millis(16)
+            {
+                match images.try_send(frame) {
+                    Ok(()) => (),
+                    Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                        counters.lock().unwrap().skips += 1;
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            } else if images.send(frame).is_err() {
                 break;
             }
             wait_key = false;
@@ -172,11 +195,10 @@ pub fn render(rx: Frames, tx: Sender<Action>, stats: Arc<Mutex<Stats>>, layer: I
         );
         let mut cadence = Cadence::default();
         let trace = setting("TRACE") == "1";
+        let measure = trace && !setting("UI_PROBE").is_empty();
         let epoch = Instant::now();
         let paced = setting("PACING") != "0";
-        if paced {
-            presentation_policy();
-        }
+        let mut policy_fps = 0;
         let mut busy = 0;
         let mut last_id = 0;
         let mut last = None;
@@ -196,6 +218,12 @@ pub fn render(rx: Frames, tx: Sender<Action>, stats: Arc<Mutex<Stats>>, layer: I
             let _pool = Pool::new();
             let discontinuity = reset || last_id + 1 != meta.id;
             let deadline = if paced {
+                if policy_fps != meta.fps() {
+                    policy_fps = meta.fps();
+                    cadence.set_refresh(meta.high_refresh);
+                    presentation_policy(policy_fps);
+                    ui_log!("presentation target_fps={policy_fps}");
+                }
                 cadence.deadline(arrived, ready, discontinuity)
             } else {
                 ready
@@ -226,6 +254,15 @@ pub fn render(rx: Frames, tx: Sender<Action>, stats: Arc<Mutex<Stats>>, layer: I
                     );
                 }
                 say!(output, "flush")
+            }
+            // A surface can still be in use on the previous refresh.
+            // Retry only on the presentation worker and never past the
+            // age bound. Avoid losing a full tick for a transient busy flag.
+            if !yes!(output, "isReadyForMoreMediaData") {
+                let until = (late + Duration::from_millis(2)).min(arrived + Duration::from_millis(32));
+                while Instant::now() < until && !yes!(output, "isReadyForMoreMediaData") {
+                    wait_until((Instant::now() + Duration::from_micros(400)).min(until));
+                }
             }
             if !yes!(output, "isReadyForMoreMediaData") {
                 busy += 1;
@@ -274,7 +311,12 @@ pub fn render(rx: Frames, tx: Sender<Action>, stats: Arc<Mutex<Stats>>, layer: I
                     vt.duration_since(begin).as_micros(), ready.duration_since(vt).as_micros(),
                     now.duration_since(ready).as_micros(), now.duration_since(arrived).as_micros(),
                     late.duration_since(deadline).as_micros());
-                println!("{line}");
+                if measure {
+                    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+                    println!("{line} wall_ms={stamp} width={} height={} budget={} bytes={}",meta.w,meta.h,meta.rate,meta.size);
+                } else {
+                    println!("{line}");
+                }
             }
             let mut s = stats.lock().unwrap();
             if s.pipeline != pipeline {
@@ -293,7 +335,7 @@ pub fn render(rx: Frames, tx: Sender<Action>, stats: Arc<Mutex<Stats>>, layer: I
             s.shifted += shifted as u64;
             if let Some(t) = last.replace(now) {
                 let gap = now.duration_since(t).as_micros() as u64;
-                if s.gaps.len() < 3600 {
+                if s.gaps.len() < s.gap_limit {
                     s.gaps.push(gap)
                 }
                 recent.push(gap);
@@ -327,7 +369,7 @@ extern "C" {
 }
 // Apply a short, preemptible reservation only to the presentation thread.
 // Decoding and Metal work stay on the ordinary interactive QoS thread.
-fn presentation_policy() {
+fn presentation_policy(fps: i32) {
     extern "C" {
         fn pthread_mach_thread_np(thread: libc::pthread_t) -> u32;
         fn thread_policy_set(thread: u32, policy: u32, data: *const u32, count: u32) -> i32;
@@ -341,7 +383,12 @@ fn presentation_policy() {
             return;
         }
         let ticks = |ns: u64| (ns * tb.denom as u64 / tb.numer as u64) as u32;
-        let policy = [ticks(16_666_667), ticks(500_000), ticks(2_000_000), 1];
+        let policy = [
+            ticks(1_000_000_000 / fps as u64),
+            ticks(500_000),
+            ticks(2_000_000),
+            1,
+        ];
         let thread = pthread_mach_thread_np(libc::pthread_self());
         let status = thread_policy_set(thread, 2, policy.as_ptr(), 4);
         if status != 0 {

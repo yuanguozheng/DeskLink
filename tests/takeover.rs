@@ -54,6 +54,7 @@ fn stalled() -> (Child, desklink::wire::Output) {
             burst: false,
             drag: false,
             upload_drop: false,
+            high_refresh: false,
         },
     )
     .unwrap();
@@ -64,6 +65,7 @@ fn stalled() -> (Child, desklink::wire::Output) {
 
 fn connect(probe: u32) -> Client {
     Client::open(Options {
+        high_refresh: false,
         addr: "127.0.0.1".into(),
         mode: "keep".into(),
         codec: "fast".into(),

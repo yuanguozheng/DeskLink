@@ -107,7 +107,7 @@ impl Event {
         !matches!(self, Event::Ack(..) | Event::Control(Cmd::Probe))
     }
 }
-fn rotate(ticket: &str, mode: &str, init: bool) -> Result<()> {
+fn rotate(ticket: &str, mode: &str, init: bool, high: bool) -> Result<()> {
     ensure!(
         matches!(mode, "keep" | "landscape" | "portrait"),
         "invalid orientation"
@@ -117,6 +117,7 @@ fn rotate(ticket: &str, mode: &str, init: bool) -> Result<()> {
     }
     ensure!(
         Command::new("./desklink-video-session")
+            .env("DESKLINK_HIGH_REFRESH", if high { "1" } else { "0" })
             .args([if init { "init" } else { "rotate" }, ticket, mode])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -125,6 +126,26 @@ fn rotate(ticket: &str, mode: &str, init: bool) -> Result<()> {
         "屏幕方向切换失败"
     );
     Ok(())
+}
+fn active_high_refresh(modes: &str) -> bool {
+    let mut active = modes.lines().filter_map(|line| {
+        line.split_whitespace()
+            .find(|token| token.contains('*'))?
+            .split('*')
+            .next()?
+            .parse::<f64>()
+            .ok()
+    });
+    active.next().is_some_and(|hz| hz >= 119.) && active.all(|hz| hz >= 119.)
+}
+fn high_refresh_available() -> bool {
+    Command::new("xrandr")
+        .arg("--current")
+        .env("LC_ALL", "C")
+        .output()
+        .is_ok_and(|o| {
+            o.status.success() && active_high_refresh(&String::from_utf8_lossy(&o.stdout))
+        })
 }
 fn codec(s: String) -> String {
     match s.as_str() {
@@ -158,6 +179,7 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
             key,
             file_key,
             drop_target: true,
+            refresh_switch: true,
         },
     )?;
     let (tx, rx) = mpsc::sync_channel(2);
@@ -209,6 +231,7 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
         burst,
         drag,
         upload_drop,
+        high_refresh,
     }) = start
     else {
         bail!("no start")
@@ -226,13 +249,19 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
     link.trace = trace;
     link.burst = burst;
     let mut name = codec(name);
-    rotate(ticket, &mode, true)?;
+    let mut mode = mode;
+    rotate(ticket, &mode, true, high_refresh)?;
+    let mut speed_fallback = false;
+    let mut requested_high = high_refresh;
+    let mut eligible = requested_high && high_refresh_available();
+    let mut high = eligible;
     let mut epoch = 1;
     let mut cap = Some(Capture::start(
         &name,
         link.budget,
         scroll,
         bands,
+        high,
         epoch,
         tx.clone(),
     )?);
@@ -240,6 +269,14 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
     let mut last = Instant::now();
     let mut first = true;
     let mut previous = (String::new(), 0, false);
+    // SSH stdout/stderr disappear on Finder launches. Keep only aggregate
+    // video metrics, and never let a slow journal block the media loop.
+    let journal = std::os::unix::net::UnixDatagram::unbound()
+        .ok()
+        .filter(|s| s.set_nonblocking(true).is_ok());
+    let mut report = Instant::now();
+    let (mut frames, mut bytes, mut keys, mut repairs, mut losses, mut changes) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut deferred = std::collections::VecDeque::with_capacity(4);
     let mut refresh = Instant::now() - Duration::from_secs(1);
     loop {
@@ -266,14 +303,27 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
                 Cmd::Rotate(m) => {
                     input.handle(Cmd::Release);
                     drop(cap.take());
-                    if let Err(e) = rotate(ticket, &m, false) {
+                    if let Err(e) = rotate(ticket, &m, false, requested_high) {
                         control(out, &Cmd::Status(e.to_string()))?
+                    } else {
+                        mode = m;
                     }
+                    eligible = requested_high && high_refresh_available();
                     restart = true
                 }
                 Cmd::Codec(c) => {
+                    speed_fallback = false;
                     name = codec(c);
                     restart = true
+                }
+                Cmd::HighRefresh(request) if request != requested_high => {
+                    requested_high = request;
+                    if mode != "keep" {
+                        drop(cap.take());
+                        rotate(ticket, &mode, false, request)?;
+                        restart = true;
+                    }
+                    eligible = request && high_refresh_available();
                 }
                 Cmd::Rate(n) => link.manual(n),
                 Cmd::Refresh if refresh.elapsed() > Duration::from_millis(180) => {
@@ -284,8 +334,12 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
                     scroll = false;
                     cap.as_mut().unwrap().command(2)
                 }
-                Cmd::Missing(id, v) => link.repair(out, id, v)?,
+                Cmd::Missing(id, v) => {
+                    repairs += 1;
+                    link.repair(out, id, v)?
+                }
                 Cmd::Loss => {
+                    losses += 1;
                     link.fallback();
                     cap.as_mut().unwrap().command(1)
                 }
@@ -325,6 +379,9 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
             }
             Ok(Event::Frame(e, f)) if epoch == e => {
                 input.size = (f.m.w, f.m.h);
+                frames += 1;
+                bytes += f.m.size as u64;
+                keys += u64::from(f.m.key);
                 first = false;
                 // ACKs and probe replies do not change input state. Preserve
                 // ordering with all other commands, including paste and rotate.
@@ -349,23 +406,65 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
                 let state = (name.clone(), link.budget, link.udp);
                 if state != previous {
                     if previous.1 != state.1 {
+                        changes += 1;
                         cap.as_mut().unwrap().command(target(&name, link.budget))
                     }
                     control(out, &Cmd::Mode(name.clone(), link.budget, link.udp))?;
                     previous = state
                 }
+                let dt = report.elapsed().as_secs_f64();
+                if dt >= 5. {
+                    if let Some(s) = &journal {
+                        let (peak_lag, peak_ms, cuts) = link.take_pressure_stats();
+                        let msg = format!("<14>desklink-video: codec={name} high_refresh={high} size={}x{} udp={} budget={} changes={changes} fps={:.1} mbps={:.2} ack_ms={:.1} peak_ack_ms={peak_ms:.1} peak_lag={peak_lag} pressure_cuts={cuts} repair_frames={repairs} loss={losses} keys={keys}",input.size.0,input.size.1,link.udp,link.budget,frames as f64/dt,bytes as f64*8e-6/dt,link.ack_delay_ms());
+                        let _ = s.send_to(msg.as_bytes(), "/dev/log");
+                    }
+                    // On 4K, prefer the lower-latency encoder if x265 cannot
+                    // sustain the high-refresh timeline on a healthy link.
+                    if high
+                        && name == "hevc"
+                        && input.size.0 as u64 * input.size.1 as u64 >= 3840 * 2160
+                        && frames as f64 / dt < 110.
+                        && losses == 0
+                        && link.ack_delay_ms() < 15.
+                    {
+                        speed_fallback = true;
+                        name = "fast".into();
+                        restart = true;
+                        eprintln!("capture_retry fps=120 codec=fast reason=throughput");
+                    }
+                    report = Instant::now();
+                    (frames, bytes, keys, repairs, losses, changes) = (0, 0, 0, 0, 0, 0);
+                }
             }
             Ok(Event::Failed(e, why)) if epoch == e => {
-                if name == "fast" {
-                    bail!("采集器已退出 {why}")
+                if high {
+                    eligible = false;
+                    restart = true;
+                    eprintln!("capture_retry fps=60 reason={why}");
+                } else {
+                    if name == "fast" {
+                        bail!("采集器已退出 {why}")
+                    }
+                    name = "fast".into();
+                    restart = true;
+                    control(out, &Cmd::Status("采集异常，切换到 H.264".into()))?
                 }
-                name = "fast".into();
-                restart = true;
-                control(out, &Cmd::Status("采集异常，切换到 H.264".into()))?
             }
             _ => (),
         }
+        let next_high = eligible && link.refresh_allowed(Instant::now());
+        if next_high != high {
+            high = next_high;
+            restart = true;
+        }
         if restart {
+            if !high && speed_fallback {
+                speed_fallback = false;
+                name = "hevc".into();
+            }
+            report = Instant::now();
+            (frames, bytes, keys, repairs, losses, changes) = (0, 0, 0, 0, 0, 0);
             drop(cap.take());
             epoch += 1;
             cap = Some(Capture::start(
@@ -373,6 +472,7 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
                 link.budget,
                 scroll,
                 bands,
+                high,
                 epoch,
                 tx.clone(),
             )?);
@@ -437,4 +537,14 @@ fn input_barriers_preserve_control_order() {
     ] {
         assert!(event.blocks_input());
     }
+}
+
+#[test]
+fn refresh_only_uses_active_modes() {
+    assert!(active_high_refresh("  2560x1440  144.00 119.88*+ 60.00"));
+    assert!(!active_high_refresh("  3840x2160 120.00 60.00*+"));
+    assert!(!active_high_refresh(
+        "  3840x2160 120.00*\n  1920x1080 60.00*"
+    ));
+    assert!(!active_high_refresh(""));
 }

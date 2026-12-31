@@ -9,16 +9,24 @@ pub struct Meta {
     pub h: u16,
     pub key: bool,
     pub hevc: bool,
+    pub high_refresh: bool,
     pub rate: u8,
 }
 impl Meta {
+    pub fn fps(&self) -> i32 {
+        if self.high_refresh {
+            120
+        } else {
+            60
+        }
+    }
     pub fn pack(&self) -> [u8; 14] {
         let mut h = [0; 14];
         h[..4].copy_from_slice(&self.id.to_be_bytes());
         h[4..8].copy_from_slice(&(self.size as u32).to_be_bytes());
         h[8..10].copy_from_slice(&self.w.to_be_bytes());
         h[10..12].copy_from_slice(&self.h.to_be_bytes());
-        h[12] = self.key as u8 | ((self.hevc as u8) << 1);
+        h[12] = self.key as u8 | ((self.hevc as u8) << 1) | ((self.high_refresh as u8) << 2);
         h[13] = self.rate;
         h
     }
@@ -30,6 +38,7 @@ impl Meta {
             w: be16(&h[8..]),
             h: be16(&h[10..]),
             key: h[12] & 1 != 0,
+            high_refresh: h[12] & 4 != 0,
             hevc: h[12] & 2 != 0,
             rate: h[13],
         };
@@ -252,6 +261,7 @@ impl Parser {
     }
 }
 pub struct Cadence {
+    period: Duration,
     last: Option<Instant>,
     base: Option<Instant>,
     phase: [i64; 96],
@@ -261,6 +271,7 @@ pub struct Cadence {
 impl Default for Cadence {
     fn default() -> Self {
         Self {
+            period: Self::PERIOD,
             last: None,
             base: None,
             phase: [0; 96],
@@ -272,17 +283,31 @@ impl Default for Cadence {
 impl Cadence {
     const PERIOD: Duration = Duration::from_nanos(16_666_667);
 
-    // Keep the 60 Hz timeline independent of wake-up and enqueue jitter.
+    pub fn set_refresh(&mut self, high: bool) {
+        let period = if high {
+            Duration::from_nanos(8_333_333)
+        } else {
+            Self::PERIOD
+        };
+        if self.period != period {
+            *self = Self {
+                period,
+                ..Self::default()
+            };
+        }
+    }
+
+    // Keep the presentation timeline independent of wake-up and enqueue jitter.
     // The phase samples are completion times, never the previous presentation.
     pub fn deadline(&mut self, arrived: Instant, ready: Instant, reset: bool) -> Instant {
         let last = self.last.replace(arrived);
-        let base = self.base.map_or(ready, |t| t + Self::PERIOD);
+        let base = self.base.map_or(ready, |t| t + self.period);
         let phase = ready.saturating_duration_since(base).as_micros() as i64
             - base.saturating_duration_since(ready).as_micros() as i64;
         if reset
-            || last.is_none_or(|t| arrived.duration_since(t) > Self::PERIOD * 3)
+            || last.is_none_or(|t| arrived.duration_since(t) > self.period * 3)
             || (phase - self.offset).abs() > 40_000
-            || ready.duration_since(arrived) > Self::PERIOD * 2
+            || ready.duration_since(arrived) > self.period * 2
         {
             self.base = Some(ready);
             self.n = 0;
@@ -308,16 +333,25 @@ impl Cadence {
             baseline
         };
         let median = baseline.max(recent);
-        let target = (a[a.len() - 1] + 1200).min(median + 15_000);
+        // A pair of nearly one-tick delays in the rolling window signals
+        // batched delivery. Keep the existing hard age limit and don't
+        // increase the steady-state hold for one isolated late frame.
+        let batched = a.len() >= 24 && a[a.len() - 2] - median > 11_500;
+        let cap = if self.period == Self::PERIOD {
+            if batched { 18_000 } else { 15_000 }
+        } else {
+            7_500
+        };
+        let target = (a[a.len() - 1] + 1200).min(median + cap);
         if self.n == 1 {
             self.offset = phase;
             return ready;
         }
         self.offset = (self.offset + (target - self.offset).clamp(-150, 85))
             .max(phase)
-            .min(median + 16_000);
+            .min(median + cap + 1000);
         // Recover promptly when a previously expensive scene gets cheaper.
-        let limit = recent + 15_000;
+        let limit = recent + cap;
         if self.n >= 8 && self.offset > limit {
             self.offset = limit.max(self.offset - 900);
         }
@@ -326,12 +360,13 @@ impl Cadence {
         } else {
             base - Duration::from_micros(self.offset.unsigned_abs())
         };
-        deadline.min(arrived + Duration::from_millis(32)).max(ready)
+        deadline.min(arrived + self.period * 192 / 100).max(ready)
     }
 }
 #[test]
 fn reorder() {
     let mut a = Assembly::new(Meta {
+        high_refresh: false,
         id: 3,
         size: CHUNK + 1,
         w: 100,
@@ -375,6 +410,7 @@ fn both_codecs() {
         }
         let f = Frame {
             m: Meta {
+                high_refresh: false,
                 id: 1,
                 size: data.len(),
                 key: true,
@@ -480,4 +516,59 @@ fn recover_from_two_missing_capture_ticks() {
         }
         last = due;
     }
+}
+
+#[test]
+fn negotiated_refresh_carries_through_video_header_and_pacer() {
+    let mut clock = Cadence::default();
+    let mut at = Instant::now();
+    for high in [false, true, false] {
+        let m = Meta {
+            id: 1,
+            size: 123,
+            w: 3840,
+            h: 2160,
+            key: true,
+            hevc: true,
+            rate: 75,
+            high_refresh: high,
+        };
+        let parsed = Meta::parse(&m.pack()).unwrap();
+        assert_eq!(parsed.high_refresh, high);
+        assert!(parsed.key && parsed.hevc);
+        let interval = Duration::from_nanos(if high { 8_333_333 } else { 16_666_667 });
+        let mut previous = None;
+        for i in 0..240 {
+            clock.set_refresh(parsed.high_refresh);
+            let due = clock.deadline(at, at, false);
+            if let Some(last) = previous {
+                if i > 30 {
+                    assert!(due.duration_since(last).abs_diff(interval) < Duration::from_micros(2));
+                }
+            } else {
+                assert_eq!(due, at);
+            }
+            previous = Some(due);
+            at += interval;
+        }
+    }
+}
+
+#[test]
+fn cadence_smooths_batched_delivery_and_releases_extra_hold() {
+    let origin = Instant::now();
+    let mut clock = Cadence::default();
+    let mut prev = origin;
+    for i in 0..600 {
+        let delay = if i < 360 && i % 20 == 12 { 16500 } else { 0 };
+        let arrived = origin + Cadence::PERIOD * i + Duration::from_micros(delay);
+        let ready = arrived + Duration::from_millis(3);
+        let due = clock.deadline(arrived, ready, i == 0);
+        assert!(due >= ready && due <= arrived + Duration::from_millis(32));
+        if (120..360).contains(&i) {
+            assert!(due.duration_since(prev).abs_diff(Cadence::PERIOD) <= Duration::from_micros(100));
+        }
+        prev = due;
+    }
+    assert!(prev.duration_since(origin + Cadence::PERIOD * 599) < Duration::from_millis(6));
 }

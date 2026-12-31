@@ -657,7 +657,7 @@ fn fullscreen_key(m: &MSG) -> bool {
 
 pub fn run(mut o: Options) -> Result<()> {
     platform::init()?;
-    if !o.direct && !chooser::choose(&mut o.addr)? {
+    if !o.direct && !chooser::choose(&mut o.addr, &mut o.sync)? {
         return Ok(());
     }
     hosts(&o.addr)?;

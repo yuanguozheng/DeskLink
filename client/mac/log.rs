@@ -11,7 +11,7 @@ use std::{
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
-// Finder 启动时没有终端。只保留菜单和主线程诊断，不记录主机或剪贴板内容。
+// Finder 启动时没有终端。保留菜单、主线程和视频统计，不记录主机或剪贴板内容。
 fn record_ui(line: &str) {
     static DIAGNOSTICS: OnceLock<SyncSender<String>> = OnceLock::new();
     let tx = DIAGNOSTICS.get_or_init(|| {
@@ -56,7 +56,17 @@ fn record_ui(line: &str) {
 }
 
 pub fn post(line: String) {
-    if line.starts_with("mac_menu ") || line.starts_with("mac_ui ") {
+    if [
+        "mac_menu ",
+        "mac_ui ",
+        "video_mode ",
+        "video_decode ",
+        "video_resume ",
+        "render ",
+    ]
+    .iter()
+    .any(|prefix| line.starts_with(prefix))
+    {
         record_ui(&line);
     }
     static LINES: OnceLock<SyncSender<String>> = OnceLock::new();

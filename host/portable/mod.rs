@@ -61,7 +61,7 @@ use anyhow::{bail, ensure, Context, Result};
 use std::{
     fs,
     io::{Read, Write},
-    net::{Shutdown, TcpListener, TcpStream, UdpSocket},
+    net::{Shutdown, TcpListener, TcpStream},
     path::PathBuf,
     sync::{
         mpsc::{self, SyncSender},
@@ -73,7 +73,7 @@ use std::{
 
 // The relay learns a random local credential from the SSH user's private
 // profile. It never accepts a port, path or command from the remote caller.
-fn endpoint() -> Result<PathBuf> {
+pub(crate) fn user_endpoint() -> Result<PathBuf> {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .context("user profile")?;
     let dir = PathBuf::from(home).join(".desklink");
@@ -138,7 +138,23 @@ fn local_auth(s: &mut TcpStream, key: &[u8; 32], role: Option<u8>) -> Result<u8>
     Ok(kind[0])
 }
 pub(crate) fn local_stream(files: bool) -> Result<TcpStream> {
-    let bytes = fs::read(endpoint()?).context("请在主机当前桌面启动 DeskLink Server")?;
+    let path = user_endpoint()?;
+    local_stream_at(path, files)
+}
+pub(crate) fn local_stream_at(path: PathBuf, files: bool) -> Result<TcpStream> {
+    let mut file = fs::OpenOptions::new();
+    file.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        file.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let f = file
+        .open(path)
+        .context("请在主机当前桌面启动 DeskLink Server")?;
+    ensure!(f.metadata()?.is_file(), "invalid endpoint");
+    let mut bytes = Vec::with_capacity(35);
+    f.take(35).read_to_end(&mut bytes)?;
     ensure!(bytes.len() == 34, "invalid endpoint");
     let mut s = TcpStream::connect(("127.0.0.1", be16(&bytes)))?;
     local_auth(&mut s, bytes[2..].try_into()?, Some(u8::from(files)))?;
@@ -185,8 +201,20 @@ pub fn serve(port: u16) -> Result<()> {
     );
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let key = random::<32>()?;
-    let path = endpoint()?;
-    if let Ok(old) = fs::read(&path) {
+    #[cfg(windows)]
+    let managed = crate::service::is_worker();
+    #[cfg(not(windows))]
+    let managed = false;
+    #[cfg(windows)]
+    let path = if managed {
+        crate::service::worker_relay()?
+    } else {
+        user_endpoint()?
+    };
+    #[cfg(not(windows))]
+    let path = user_endpoint()?;
+    if !managed && path.exists() {
+        let old = fs::read(&path)?;
         if old.len() == 34 && TcpStream::connect(("127.0.0.1", be16(&old))).is_ok() {
             bail!("已有本地主机进程，先关闭旧进程再启动")
         }
@@ -203,12 +231,14 @@ pub fn serve(port: u16) -> Result<()> {
         .write_all(&[&listener.local_addr()?.port().to_be_bytes()[..], &key].concat())?;
     fs::rename(tmp, path)?;
     // 回环中继同时供兼容模式使用，对外监听只接受已加密的 DeskLink 协议。
-    thread::spawn(move || {
-        if let Err(e) = crate::direct::serve(port) {
-            eprintln!("DeskLink: {e}");
-            std::process::exit(1);
-        }
-    });
+    if !managed {
+        thread::spawn(move || {
+            if let Err(e) = crate::direct::serve(port) {
+                eprintln!("DeskLink: {e}");
+                std::process::exit(1);
+            }
+        });
+    }
     let slot: Slot = Default::default();
     for socket in listener.incoming() {
         let mut s = socket?;
@@ -222,7 +252,7 @@ pub fn serve(port: u16) -> Result<()> {
                     let _ = s.shutdown(Shutdown::Both);
                 });
             }
-            Ok(1) => {
+            Ok(1) if !secure_console() => {
                 thread::spawn(move || {
                     let _ = files(s, &sessions);
                 });
@@ -379,10 +409,15 @@ impl Drop for Input {
         }
     }
 }
+// Read-side timestamps exclude time the session loop spends flushing video,
+// restarting FFmpeg, processing clipboard events or waiting for the encoder.
 enum Event {
+    Ack(u32, Instant),
     Command(Cmd),
     Clip(u8, Vec<u8>),
     Frame(u64, Frame),
+    #[cfg(native_amf)]
+    Contention(u64),
     End(u64),
     Closed,
 }
@@ -392,14 +427,60 @@ fn capture(
     name: &str,
     rate: u8,
     id: u64,
+    high: bool,
 ) -> Result<video::Process> {
     let hevc = name.starts_with("hevc");
-    let native = name.ends_with("_sck");
-    let mut p = video::start(size, name, rate)?;
+    let native = name.ends_with("_sck") || name.ends_with("_native_dxgi");
+    let mut p = video::start(size, name, rate, high)?;
     let r = p.0.stdout.take().unwrap();
+    #[cfg(windows)]
+    if native {
+        if let Some(stderr) = p.0.stderr.take() {
+            use std::io::{BufRead, BufReader};
+            #[cfg(native_amf)]
+            let feedback = tx.clone();
+            thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    #[cfg(native_amf)]
+                    if line == "amf contention sustained" {
+                        let _ = feedback.send(Event::Contention(id));
+                    }
+                    if line.starts_with("amf ") {
+                        video_log(format!("gen={id} {line}"));
+                    }
+                }
+            });
+        }
+    } else if let Some(lengths) = p.0.stderr.take() {
+        // Drain both FFmpeg pipes independently of socket and scheduling
+        // delays. A short bounded queue preserves the HEVC reference chain.
+        let (enqueue, packets) = mpsc::sync_channel(3);
+        thread::spawn(move || {
+            if let Err(err) = video::sized_hevc(lengths, r, size, |f| enqueue.send(f).is_ok()) {
+                video_log(format!("packet_error gen={id} {err}"));
+            }
+        });
+        let t = tx.clone();
+        thread::spawn(move || {
+            let mut clock = video::SendClock::default();
+            for frame in packets {
+                let due = clock.deadline(frame.arrived);
+                let delay = due.saturating_duration_since(Instant::now());
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                }
+                if t.send(Event::Frame(id, frame)).is_err() {
+                    return;
+                }
+            }
+            let _ = t.send(Event::End(id));
+        });
+        return Ok(p);
+    }
     let t = tx.clone();
     thread::spawn(move || {
-        if let Err(e) = video::receive(r, hevc, size, native, |f| {
+        if let Err(e) = video::receive(r, hevc, size, native, |mut f| {
+            f.m.high_refresh = high;
             t.send(Event::Frame(id, f)).is_ok()
         }) {
             eprintln!("encoder {e}");
@@ -408,24 +489,112 @@ fn capture(
     });
     Ok(p)
 }
-fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
-    let key = random()?;
-    let sock = UdpSocket::bind("0.0.0.0:0").ok();
-    if let Some(u) = &sock {
-        u.set_nonblocking(true)?
+#[cfg(windows)]
+fn video_log(message: String) {
+    if cfg!(test) {
+        return;
     }
-    let port = sock
-        .as_ref()
-        .and_then(|u| u.local_addr().ok())
-        .map_or(0, |a| a.port());
-    let mut link = Link::new(sock, &key);
+    // Bounded, best-effort logging outside the capture and input threads.
+    static TX: std::sync::OnceLock<SyncSender<String>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<String>(32);
+        thread::spawn(move || {
+            #[cfg(windows)]
+            let endpoint=if secure_console(){crate::service::worker_relay()}else{user_endpoint()};
+            #[cfg(not(windows))]
+            let endpoint=user_endpoint();
+            let Ok(endpoint)=endpoint else{return};
+            let path = endpoint.with_file_name("video.log");
+            for line in rx {
+                if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
+                    continue;
+                }
+                if fs::metadata(&path).is_ok_and(|m| m.len() >= 512 * 1024)
+                    && fs::rename(&path, path.with_extension("old")).is_err()
+                {
+                    continue;
+                }
+                if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+        });
+        tx
+    });
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let _ = tx.try_send(format!("{ms} pid={} {message}", std::process::id()));
+}
+
+// CLI encoders have no live IDR/rate control pipe. Restarting on each
+// refresh interrupts capture and can cause a new burst of recovery requests.
+struct EncoderWindow {
+    pending: Option<Instant>,
+    start: Instant,
+    bytes: u64,
+    busy: u8,
+}
+impl EncoderWindow {
+    fn new(now: Instant) -> Self {
+        Self {
+            pending: None,
+            start: now,
+            bytes: 0,
+            busy: 0,
+        }
+    }
+    fn request(&mut self, now: Instant) {
+        self.pending.get_or_insert(now);
+    }
+    fn expired(&self, now: Instant) -> bool {
+        self.pending
+            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(850))
+    }
+    fn sample(&mut self, now: Instant, bytes: usize, encoded: u8, budget: u8) -> bool {
+        self.bytes += bytes as u64;
+        let us = now.saturating_duration_since(self.start).as_micros() as u64;
+        if us < 1_000_000 {
+            return false;
+        }
+        // A lower ceiling already met by actual VBR output needs no restart.
+        let load = self.bytes * 8;
+        let busy = if budget < encoded {
+            load > us * u64::from(budget)
+        } else {
+            load * 10 >= us * u64::from(encoded) * 7
+        };
+        self.busy = if busy && budget.abs_diff(encoded) >= encoded / 3 {
+            self.busy.saturating_add(1)
+        } else {
+            0
+        };
+        self.bytes = 0;
+        self.start = now;
+        self.busy >= 2
+    }
+}
+fn secure_console()->bool{
+    #[cfg(windows)] {crate::service::secure()}
+    #[cfg(not(windows))] {false}
+}
+fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
+    #[cfg(windows)]
+    let _dpi = platform::CaptureDpi::enter();
+    #[cfg(windows)]
+    let _desktop=crate::service::attach_input()?;
+    let secure=secure_console();
+    let key = random()?;
+    let (mut link, port) = Link::bind_media(&key);
     out.lock().unwrap().write_all(MAGIC)?;
     control(
         out,
         &Cmd::Hello {
             key,
             file_key: owner.file_key,
-            drop_target: true,
+            drop_target: !secure,
+            refresh_switch: cfg!(target_os = "macos"),
             port,
         },
     )?;
@@ -440,6 +609,7 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
         trace,
         drag,
         upload_drop,
+        high_refresh,
         ..
     } = serde_json::from_slice(&b)?
     else {
@@ -448,8 +618,8 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
     owner
         .offers
         .enabled
-        .store(drag || upload_drop, std::sync::atomic::Ordering::Release);
-    let mut source = drag.then(drops::Source::default);
+        .store(!secure && (drag || upload_drop), std::sync::atomic::Ordering::Release);
+    let mut source = (drag && !secure).then(drops::Source::default);
     let mut offered = false;
     link.configure(limit, dynamic);
     link.burst = burst;
@@ -462,7 +632,10 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
             let ev = match k {
                 CONTROL => {
                     if let Ok(c) = serde_json::from_slice(&b) {
-                        Event::Command(c)
+                        match c {
+                            Cmd::Ack(id) => Event::Ack(id, Instant::now()),
+                            other => Event::Command(other),
+                        }
                     } else {
                         break;
                     }
@@ -484,6 +657,12 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
     let size = platform::size();
     ensure!(size.0 >= 2 && size.1 >= 2, "无法获取主显示器尺寸");
     let mut choices = platform::encoders(codec == "hevc");
+    #[cfg(target_os = "macos")]
+    let capable = platform::supports_high_refresh();
+    #[cfg(not(target_os = "macos"))]
+    let capable = false;
+    let mut requested_high = capable && high_refresh;
+    let mut high = requested_high;
     let mut generation = 0;
     let mut prev = None;
     let mut last_restart = Instant::now();
@@ -491,10 +670,18 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
     let mut encoded_rate = link.budget;
     let mut last_frame = Instant::now();
     let mut last_key_request = None::<Instant>;
-    let mut pending_key = false;
+    let mut recovery = EncoderWindow::new(Instant::now());
     let mut last_adjust = Instant::now();
+    #[cfg(native_amf)]
+    let mut offloaded = false;
     let mut want_hevc = codec == "hevc";
     let mut telemetry = Instant::now();
+    #[cfg(windows)]
+    let mut timings = Vec::<(u64, u64, u64)>::with_capacity(360);
+    #[cfg(windows)]
+    let mut peak_bytes = 0;
+    #[cfg(windows)]
+    let mut last_packet = None::<Instant>;
     let (mut frames, mut keys, mut refreshes, mut losses, mut adjustments) = (0u64, 0, 0, 0, 0);
     loop {
         ensure!(
@@ -515,24 +702,55 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
                 }
             }
         }
+        let target_high = requested_high
+            && choices.first().is_some_and(|s| s.ends_with("_sck"))
+            && link.refresh_allowed(Instant::now());
+        if target_high != high {
+            high = target_high;
+            encoder = None;
+        }
         if encoder.is_none() {
             let name = *choices
                 .first()
                 .context("采集失败，请检查录屏授权、FFmpeg 和编码器")?;
+            #[cfg(windows)]
+            link.prefer_stream(matches!(
+                name,
+                "hevc_amf_dxgi"
+                    | "hevc_amf_sized_dxgi"
+                    | "hevc_amf_native_dxgi"
+                    | "h264_x264_native_dxgi"
+            ));
             generation += 1;
+            #[cfg(windows)]
+            {
+                last_packet = None;
+                video_log(format!(
+                    "start gen={generation} size={}x{} capture={} encoder={name} rate={}",
+                    size.0,
+                    size.1,
+                    if name.ends_with("_dxgi") {
+                        "dxgi"
+                    } else {
+                        "gdi"
+                    },
+                    link.budget
+                ));
+            }
             encoded_rate = link.budget;
             eprintln!(
-                "capture {}x{} {name} {encoded_rate}M generation={generation}",
+                "capture {}x{} {name} {encoded_rate}M generation={generation} high_refresh={high}",
                 size.0, size.1
             );
-            pending_key = false;
+            recovery = EncoderWindow::new(Instant::now());
             last_key_request = None;
-            encoder = Some(capture(&tx, size, name, encoded_rate, generation)?);
+            encoder = Some(capture(&tx, size, name, encoded_rate, generation, high)?);
             last_restart = Instant::now();
             last_frame = last_restart;
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Event::Closed | Event::Command(Cmd::Quit)) => break,
+            Ok(Event::Ack(id, at)) => link.ack(id, at),
             Ok(Event::Command(c)) => match c {
                 Cmd::Key(k, b) => input.key(k, b),
                 Cmd::Mouse(x, y, k, b) if k <= 7 => {
@@ -554,9 +772,15 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
                     }
                     input = Input::default();
                 }
+                Cmd::HighRefresh(request) => {
+                    requested_high = capable && request;
+                }
                 Cmd::Rate(n) => {
                     link.manual(n);
-                    if !cfg!(target_os = "macos") && link.budget != encoded_rate {
+                    if !cfg!(target_os = "macos")
+                        && link.budget != encoded_rate
+                        && encoder.as_ref().is_some_and(|p| p.0.stdin.is_none())
+                    {
                         encoder = None;
                     }
                 }
@@ -574,24 +798,24 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
                         link.probe_reset();
                     }
                 }
-                Cmd::Ack(i) => link.ack(i, Instant::now()),
+
                 Cmd::Probe => link.probe(),
                 Cmd::Missing(i, v) => link.repair(out, i, v)?,
                 Cmd::Loss => {
                     link.fallback();
                     losses += 1;
-                    pending_key = true;
+                    recovery.request(Instant::now());
                 }
                 Cmd::Refresh => {
                     refreshes += 1;
-                    pending_key = true;
+                    recovery.request(Instant::now());
                 }
-                Cmd::Sync(v) => {
+                Cmd::Sync(v) if !secure => {
                     sync = v;
                     last_text = if v { platform::clipboard() } else { None };
                     seq = [0; 4];
                 }
-                Cmd::Copy(select) => {
+                Cmd::Copy(select) if !secure => {
                     if select {
                         input.shortcut(54);
                         thread::sleep(Duration::from_millis(80));
@@ -605,7 +829,7 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
                 Cmd::Ping => control(out, &Cmd::Pong)?,
                 _ => (),
             },
-            Ok(Event::Clip(k, b)) => {
+            Ok(Event::Clip(k, b)) if !secure => {
                 let data = if k == CLIP {
                     if !sync || b.len() < 5 {
                         continue;
@@ -627,9 +851,28 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
                     control(out, &Cmd::Status("此主机仅支持文本剪贴板".into()))?;
                 }
             }
+            #[cfg(native_amf)]
+            Ok(Event::Contention(id))
+                if id == generation
+                    && !offloaded
+                    && choices.first() == Some(&"hevc_amf_native_dxgi")
+                    && std::env::var_os("DESKLINK_ENCODER").is_none() =>
+            {
+                // A fresh IDR starts the new generation. Keep AMF as the
+                // first fallback if software capture fails, without looping.
+                offloaded = true;
+                choices.retain(|&name| name != "h264_x264_native_dxgi");
+                choices.insert(0, "h264_x264_native_dxgi");
+                video_log(format!("handoff gen={id} reason=local_contention"));
+                encoder = None;
+            }
             Ok(Event::End(id)) if id == generation => {
                 eprintln!("capture_end generation={id} reason=eof");
-                choices.remove(0);
+                if high {
+                    requested_high = false;
+                } else {
+                    choices.remove(0);
+                }
                 encoder = None;
             }
             Ok(Event::Frame(id, f)) if id == generation => {
@@ -637,34 +880,63 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
                 frames += 1;
                 if f.m.key {
                     keys += 1;
-                    pending_key = false;
+                    recovery.pending = None;
+                }
+                let frame_bytes = f.m.size;
+                #[cfg(windows)]
+                {
+                    peak_bytes = peak_bytes.max(frame_bytes);
                 }
                 let codec = if f.m.hevc { "hevc" } else { "fast" };
+                #[cfg(windows)]
+                let arrived = f.arrived;
+                #[cfg(windows)]
+                let before_send = Instant::now();
                 link.send_frame(out, f, |due| {
                     thread::sleep(due.saturating_duration_since(Instant::now()))
                 })?;
+                #[cfg(windows)]
+                if let Some(previous) = last_packet.replace(arrived) {
+                    timings.push((
+                        arrived.saturating_duration_since(previous).as_micros() as u64,
+                        before_send.saturating_duration_since(arrived).as_micros() as u64,
+                        before_send.elapsed().as_micros() as u64,
+                    ));
+                } else {
+                    video_log(format!(
+                        "first gen={generation} startup_ms={}",
+                        last_restart.elapsed().as_millis()
+                    ));
+                }
                 let mode = (codec, link.budget, link.udp);
                 if prev != Some(mode) {
                     control(out, &Cmd::Mode(codec.into(), link.budget, link.udp))?;
                     prev = Some(mode);
                 }
                 if !cfg!(target_os = "macos")
+                    && encoder.as_ref().is_some_and(|p| p.0.stdin.is_none())
+                    && recovery.sample(Instant::now(), frame_bytes, encoded_rate, link.budget)
+                    && link.rate_settled(encoded_rate, Instant::now())
                     && last_restart.elapsed() > Duration::from_secs(4)
-                    && link.budget.abs_diff(encoded_rate) >= encoded_rate / 3
                 {
+                    #[cfg(windows)]
+                    video_log(format!(
+                        "restart gen={generation} reason=rate encoded={encoded_rate} budget={}",
+                        link.budget
+                    ));
                     encoder = None;
                 }
             }
             _ => (),
         }
-        // 原生采集通过控制管道更新 VT 属性，丢帧和调码率均不重开屏幕流。
+        // Native VideoToolbox and AMF children handle rate and IDR requests in place.
         if let Some(process) = encoder.as_mut() {
             if let Some(pipe) = process.0.stdin.as_mut() {
-                if pending_key
+                if recovery.pending.is_some()
                     && last_key_request.is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
                 {
                     let _ = pipe.write_all(&[0]);
-                    pending_key = false;
+                    recovery.pending = None;
                     last_key_request = Some(Instant::now());
                 }
                 if link.budget != encoded_rate
@@ -676,21 +948,41 @@ fn desktop(s: &mut TcpStream, out: &Output, owner: &Owner) -> Result<()> {
                     }
                     last_adjust = Instant::now();
                 }
-            } else if !cfg!(target_os = "macos")
-                && pending_key
-                && last_restart.elapsed() > Duration::from_millis(400)
-            {
+            } else if !cfg!(target_os = "macos") && recovery.expired(Instant::now()) {
+                #[cfg(windows)]
+                video_log(format!("restart gen={generation} reason=idr_timeout"));
                 encoder = None;
             }
         }
         if telemetry.elapsed() >= Duration::from_secs(5) {
+            #[cfg(windows)]
+            {
+                let mut quantile = |field: fn(&(u64, u64, u64)) -> u64, pct: usize| {
+                    timings.sort_unstable_by_key(field);
+                    timings.get(timings.len() * pct / 100).map_or(0, field)
+                };
+                let gap = quantile(|t| t.0, 50);
+                let gap95 = quantile(|t| t.0, 95);
+                let gap99 = quantile(|t| t.0, 99);
+                let queue = quantile(|t| t.1, 95);
+                let send = quantile(|t| t.2, 95);
+                let worst = timings.iter().map(|t| t.0).max().unwrap_or(0);
+                let (lag, peak, cuts) = link.take_pressure_stats();
+                video_log(format!("stats gen={generation} fps={:.1} peak_bytes={peak_bytes} pipe_gap_us={gap} pipe_p95_us={gap95} pipe_p99_us={gap99} worst={worst} queue_p95_us={queue} send_p95_us={send} ack_ms={:.1} peak_ack_ms={peak:.1} lag={lag} cuts={cuts} loss={losses} keys={keys} refresh={refreshes} budget={} udp={}",frames as f64/telemetry.elapsed().as_secs_f64(),link.ack_delay_ms(),link.budget,link.udp));
+                peak_bytes = 0;
+                timings.clear();
+            }
             eprintln!("capture_stats generation={generation} frames={frames} keys={keys} refresh={refreshes} loss={losses} rate_changes={adjustments} encoded={encoded_rate} budget={} udp={}",link.budget,link.udp);
             telemetry = Instant::now();
             (frames, keys, refreshes, losses, adjustments) = (0, 0, 0, 0, 0);
         }
         if encoder.is_some() && last_frame.elapsed() > Duration::from_secs(5) {
             eprintln!("capture_end generation={generation} reason=no_frame");
-            choices.remove(0);
+            if high {
+                requested_high = false;
+            } else {
+                choices.remove(0);
+            }
             encoder = None;
         }
         if sync && check.elapsed() >= Duration::from_millis(350) {
@@ -792,4 +1084,21 @@ fn portable_drag_roundtrip() -> Result<()> {
     assert!(run(&put).is_err());
     fs::remove_dir_all(root)?;
     Ok(())
+}
+
+#[test]
+fn encoder_window_coalesces_refresh_and_ignores_idle_rate_changes() {
+    let now = Instant::now();
+    let mut window = EncoderWindow::new(now);
+    window.request(now);
+    window.request(now + Duration::from_millis(400));
+    assert!(!window.expired(now + Duration::from_millis(500)));
+    assert!(window.expired(now + Duration::from_millis(860)));
+    window.pending = None;
+    assert!(!window.expired(now + Duration::from_secs(2)));
+    for i in 1..=8 {
+        assert!(!window.sample(now + Duration::from_secs(i), 500_000, 75, 42));
+    }
+    assert!(!window.sample(now + Duration::from_secs(9), 6_000_000, 75, 42));
+    assert!(window.sample(now + Duration::from_secs(10), 6_000_000, 75, 42));
 }

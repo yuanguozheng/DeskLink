@@ -1,6 +1,6 @@
 # DeskLink Linux 图形客户端
 
-在已登录的 Linux 图形桌面上运行。需要 libsecret-1.so.0 和已解锁的 Secret Service 密钥环。同一个程序可连接或共享桌面。输入 IP 或主机名直连，默认 TCP 49215。被控机选「共享本机」，设置共享密码，首次在客户端输入。详见[直连指南](direct.md)。
+在已登录的 Linux 图形桌面上运行。需要 libsecret-1.so.0 和已解锁的 Secret Service 密钥环。同一个程序可连接或共享桌面。输入 IP 或主机名直连，默认 TCP 49215。被控机选「开启共享」，设置共享密码，首次在客户端输入。详见[直连指南](direct.md)。
 
 ## 使用
 
@@ -12,7 +12,7 @@
 | Windows x64 | `win://alice@pc.local` |
 | Apple Silicon Mac | `mac://alice@macbook.local` |
 
-可输入 IP 或域名，同一台主机的多个地址用逗号分隔。先在被控机点击「共享本机」。已占用的连接会询问是否接管。Linux 多屏或虚拟屏无法安全旋转时，保留当前布局继续采集。
+可输入 IP 或域名，同一台主机的多个地址用逗号分隔。先在被控机点击「开启共享」。已占用的连接会询问是否接管。Linux 多屏或虚拟屏无法安全旋转时，保留当前布局继续采集。
 
 ```sh
 ./desklink --host alice@workstation.local

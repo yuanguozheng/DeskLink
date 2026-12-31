@@ -7,10 +7,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <drm_fourcc.h>
 extern "C" {
 #include <libavutil/hwcontext_drm.h>
 }
+
+#include "probe.h"
 
 // Texture coordinates are in top-left desktop order. Reverse the row
 // permutation before the band permutation, as in Rows::moves.
@@ -111,6 +114,11 @@ void Renderer::retire(Use &use) {
   use.frame.reset();
 }
 void Renderer::release() {
+  for (auto &p : probes) {
+    if (p.fence) glDeleteSync(p.fence);
+    if (p.buffer) glDeleteBuffers(1, &p.buffer);
+  }
+  if (probeMissed) std::fprintf(stderr, "scene_probe missed=%u\n", probeMissed);
   for (auto &use : uses)
     retire(use);
   glDeleteTextures(3, tex);
@@ -270,6 +278,7 @@ bool Renderer::draw(const Picture &pic, int x, int y, int w, int h) {
   glBindVertexArray(0);
   glUseProgram(0);
   glActiveTexture(GL_TEXTURE0);
+  probeDraw(x, y, w, h, f->width, f->height);
   if (mapped) {
     auto &use = uses[slot++ % uses.size()];
     retire(use);

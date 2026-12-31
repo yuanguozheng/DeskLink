@@ -220,7 +220,7 @@ int main(int argc, char **argv) {
   const bool gpu = (hevc && !software) || backend == "va";
   if (!hevc && !gpu && backend != "fast" && backend != "cpu")
     return failure("unknown backend");
-  if (mbps < 4 || mbps > 180 || fps < 20 || fps > 60)
+  if (mbps < 4 || mbps > 180 || fps < 20 || (fps > 60 && fps != 120))
     return 1;
   const bool control = getenv("DESKLINK_KEYFRAME_PIPE") != nullptr;
   if (control && fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK) == -1)

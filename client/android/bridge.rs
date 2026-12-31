@@ -52,6 +52,7 @@ unsafe extern "C" fn dl_open(addr: *const u8, n: usize, flags: i32, rate: u8) ->
         sync: flags & 4 != 0,
         direct: false,
         probe: 0,
+        high_refresh: false,
         scroll: false,
     });
     Box::into_raw(Box::new(Session {

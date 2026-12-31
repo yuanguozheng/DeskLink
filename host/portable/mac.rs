@@ -8,6 +8,7 @@ extern "C" {
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(id: u32) -> Rect;
     fn CGDisplayCopyDisplayMode(id: u32) -> Id;
+    fn CGDisplayModeGetRefreshRate(mode: Id) -> f64;
     fn CGDisplayModeGetPixelWidth(mode: Id) -> usize;
     fn CGDisplayModeGetPixelHeight(mode: Id) -> usize;
     fn CGPreflightPostEventAccess() -> bool;
@@ -39,6 +40,17 @@ pub fn init() -> Result<()> {
         );
     }
     Ok(())
+}
+pub fn supports_high_refresh() -> bool {
+    unsafe {
+        let mode = Owned(CGDisplayCopyDisplayMode(CGMainDisplayID()));
+        if mode.0 == 0 {
+            return false;
+        }
+        let hz = CGDisplayModeGetRefreshRate(mode.0);
+        // ProMotion can report zero for a variable refresh mode.
+        hz == 0. || hz >= 119.
+    }
 }
 pub fn size() -> (u16, u16) {
     unsafe {

@@ -75,6 +75,7 @@ mod tests {
     fn frame(id: u32, key: bool) -> Frame {
         Frame {
             m: Meta {
+                high_refresh: false,
                 id,
                 key,
                 w: 3840,

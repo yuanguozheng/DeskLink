@@ -1,12 +1,47 @@
 //! Win32 desktop input and plain text clipboard for both roles.
 use anyhow::{ensure, Result};
 use std::{path::PathBuf, ptr::null_mut};
+use windows_sys::Win32::UI::HiDpi::{
+    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows_sys::Win32::{
     Foundation::GlobalFree,
     System::{DataExchange::*, Memory::*},
     UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
+
+// 服务线程可能先于虚拟主屏创建，必须在本次采集会话中重新确定 DPI 上下文。
+pub struct CaptureDpi(DPI_AWARENESS_CONTEXT);
+impl CaptureDpi {
+    pub fn enter() -> Self {
+        Self(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })
+    }
+}
+impl Drop for CaptureDpi {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                SetThreadDpiAwarenessContext(self.0);
+            }
+        }
+    }
+}
+fn display_mode() -> Option<windows_sys::Win32::Graphics::Gdi::DEVMODEW> {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let mut mode = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let ok = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) };
+    (ok != 0 && mode.dmPelsWidth > 1 && mode.dmPelsHeight > 1).then_some(mode)
+}
 pub fn size() -> (u16, u16) {
+    if let Some(mode) = display_mode() {
+        return (
+            (mode.dmPelsWidth as u16) & !1,
+            (mode.dmPelsHeight as u16) & !1,
+        );
+    }
     unsafe {
         (
             (GetSystemMetrics(SM_CXSCREEN) as u16) & !1,
@@ -21,8 +56,41 @@ pub fn init() -> Result<()> {
     ensure!(size().0 > 0, "请在已登录的桌面中启动");
     Ok(())
 }
+// A tall RDP desktop can be native portrait. Only a rotated surface
+// needs transformation before its coordinates match the input desktop.
+fn single_unrotated_display() -> bool {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let Some(mode) = display_mode() else {
+        return false;
+    };
+    unsafe {
+        GetSystemMetrics(SM_CMONITORS) == 1
+            && mode.dmFields & DM_DISPLAYORIENTATION != 0
+            && mode.Anonymous1.Anonymous2.dmDisplayOrientation == DMDO_DEFAULT
+    }
+}
 pub fn encoders(hevc: bool) -> Vec<&'static str> {
     let mut v = vec![];
+    if single_unrotated_display() {
+        if hevc {
+            v.extend([
+                #[cfg(native_amf)]
+                "hevc_amf_native_dxgi",
+                "hevc_nvenc_dxgi",
+                "hevc_amf_sized_dxgi",
+                "hevc_amf_dxgi",
+                "hevc_qsv_dxgi",
+            ]);
+        }
+        v.extend([
+            "h264_nvenc_dxgi",
+            "h264_qsv_dxgi",
+            "h264_amf_dxgi",
+            #[cfg(native_amf)]
+            "h264_x264_native_dxgi",
+            "libx264_dxgi",
+        ]);
+    }
     if hevc {
         v.extend(["hevc_nvenc", "hevc_qsv", "hevc_amf"]);
     }
@@ -85,7 +153,10 @@ pub fn key(k: u8, down: bool) {
         Anonymous: INPUT_0 { ki: key },
     };
     unsafe {
-        SendInput(1, &item, size_of::<INPUT>() as i32);
+        windows_sys::Win32::Foundation::SetLastError(0);
+        let sent = SendInput(1, &item, size_of::<INPUT>() as i32);
+        let error = windows_sys::Win32::Foundation::GetLastError();
+        crate::service::input_result(sent, error);
     }
 }
 pub fn mouse(x: u16, y: u16, k: u8, down: bool) {
@@ -136,7 +207,10 @@ pub fn mouse(x: u16, y: u16, k: u8, down: bool) {
         Anonymous: INPUT_0 { mi },
     };
     unsafe {
-        SendInput(1, &item, size_of::<INPUT>() as i32);
+        windows_sys::Win32::Foundation::SetLastError(0);
+        let sent = SendInput(1, &item, size_of::<INPUT>() as i32);
+        let error = windows_sys::Win32::Foundation::GetLastError();
+        crate::service::input_result(sent, error);
     }
 }
 const UNICODE: u32 = 13;

@@ -149,7 +149,12 @@ public final class Main extends Activity {
         address = field("IP 或主机名", initial,
                 plain | InputType.TYPE_TEXT_VARIATION_URI);
         add(box, address, 8);
-        add(box, button("连接桌面", true, this::connect), 16);
+        sync = new CheckBox(this);
+        sync.setText("自动同步剪贴板");
+        sync.setChecked(false);
+        add(box, sync, 6);
+        add(box, label("优先使用 SSH 密钥，失败时自动直连。", 13, MUTED), 15);
+        add(box, button("连接", true, this::connect), 16);
         error = label("", 14, 0xffffad9e);
         error.setVisibility(View.GONE);
         add(box, error, 10);
@@ -162,11 +167,6 @@ public final class Main extends Activity {
             connect();
             return true;
         });
-        sync = new CheckBox(this);
-        sync.setText("自动同步剪贴板 · 文本和 PNG");
-        sync.setChecked(false);
-        add(box, sync, 6);
-        add(box, label("优先使用已保存的 SSH 密钥，无法使用时自动直连。", 13, MUTED), 15);
         form.addView(box);
         root.addView(form, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER_HORIZONTAL));
         root.addOnLayoutChangeListener(

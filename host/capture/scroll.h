@@ -364,7 +364,7 @@ public:
 // 先确认有连续运动再利用重复内容收紧目标。浏览器插入的重复帧以及
 // 滚动换向时的短暂停顿不应反复重置编码码率。静止或换景后恢复原预算。
 class ScrollBudget {
-  int confidence = 0, quiet = 0;
+  int confidence = 0, quiet = 0, previous = 0;
 
 public:
   bool active = false;
@@ -381,8 +381,13 @@ public:
         quiet = 15;
       }
     }
-    if (!active || budget <= 24)
-      return budget;
-    return std::max(22, (budget * 58 + 50) / 100);
+    // Ease content-driven changes over several frames. A network cut
+    // still takes effect immediately and always bounds the result.
+    const int goal = active ? std::min(budget, std::max(24, (budget * 78 + 50) / 100)) : budget;
+    const int step = std::max(1, budget / 16);
+    if (!previous)
+      previous = budget;
+    previous = std::min(budget, std::clamp(goal, previous - step, previous + step));
+    return previous;
   }
 };

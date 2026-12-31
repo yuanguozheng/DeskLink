@@ -81,7 +81,7 @@ DESKLINK_SCROLL=0 ./DeskLink.command 会同时关闭滚动对齐和分列编码�
 
 菜单诊断
 
-双击启动时也会将菜单和界面响应诊断写入 ~/Library/Logs/DeskLink/menu.log。约 256 KiB 后重新记录。
+双击启动时也会将菜单、视频和界面响应诊断写入 ~/Library/Logs/DeskLink/menu.log。约 256 KiB 后重新记录。
 mac_menu 记录菜单打开、窗口位置、菜单关闭、控制面板显示和动作执行，不包含主机地址或剪贴板内容。
 mac_ui phase=tick_gap 表示主线程定时器超过 500 毫秒没有运行，切到后台和系统休眠也可能出现。
 方向勾选表示请求的设置，实际传输模式以标题栏为准。

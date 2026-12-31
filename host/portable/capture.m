@@ -129,7 +129,7 @@ static void submit(CVPixelBufferRef image) {
 }
 @end
 
-int dl_capture_main(int width,int height,int isHevc,int initial) {
+int dl_capture_main(int width,int height,int isHevc,int initial,int fps) {
     @autoreleasepool {
         hevc=isHevc!=0;
         atomic_store(&target,initial);
@@ -138,8 +138,8 @@ int dl_capture_main(int width,int height,int isHevc,int initial) {
             (__bridge CFDictionaryRef)spec,NULL,NULL,encoded,NULL,&encoder),"create");
         property(kVTCompressionPropertyKey_RealTime,@YES);
         property(kVTCompressionPropertyKey_AllowFrameReordering,@NO);
-        property(kVTCompressionPropertyKey_ExpectedFrameRate,@60);
-        property(kVTCompressionPropertyKey_MaxKeyFrameInterval,@120);
+        property(kVTCompressionPropertyKey_ExpectedFrameRate,@(fps));
+        property(kVTCompressionPropertyKey_MaxKeyFrameInterval,@(2*fps));
         adjust();
         check(VTCompressionSessionPrepareToEncodeFrames(encoder),"prepare");
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
@@ -154,7 +154,7 @@ int dl_capture_main(int width,int height,int isHevc,int initial) {
         CVPixelBufferRef image=NULL;
         check(CVPixelBufferCreate(NULL,width,height,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             (__bridge CFDictionaryRef)@{(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}},&image),"image");
-        for(int i=0;i<180;i++){submit(image);usleep(16667);}
+        for(int i=0;i<180;i++){submit(image);usleep(1000000/fps);}
         check(VTCompressionSessionCompleteFrames(encoder,kCMTimeInvalid),"finish");
         return 0;
 #else
@@ -164,7 +164,7 @@ int dl_capture_main(int width,int height,int isHevc,int initial) {
             if (!screen) {fprintf(stderr,"capture_sck display error=%ld\n",(long)error.code);_exit(1);}
             SCContentFilter *filter=[[SCContentFilter alloc] initWithDisplay:screen excludingWindows:@[]];
             SCStreamConfiguration *cfg=[SCStreamConfiguration new];
-            cfg.width=width;cfg.height=height;cfg.minimumFrameInterval=CMTimeMake(1,60);
+            cfg.width=width;cfg.height=height;cfg.minimumFrameInterval=CMTimeMake(1,fps);
             cfg.pixelFormat=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
             cfg.queueDepth=4;cfg.showsCursor=YES;
             Capture *capture=[Capture new];
@@ -178,7 +178,7 @@ int dl_capture_main(int width,int height,int isHevc,int initial) {
             dispatch_resume(capture.heartbeat);
             [capture.stream startCaptureWithCompletionHandler:^(NSError *err){
                 if (err){fprintf(stderr,"capture_sck start error=%ld\n",(long)err.code);_exit(1);}
-                fprintf(stderr,"capture_sck ready %dx%d\n",width,height);
+                fprintf(stderr,"capture_sck ready %dx%d target_fps=%d\n",width,height,fps);
             }];
         }];
         dispatch_main();
@@ -186,5 +186,5 @@ int dl_capture_main(int width,int height,int isHevc,int initial) {
     }
 }
 #ifdef DESKLINK_TEST_PATTERN
-int main(int argc,char **argv){return dl_capture_main(3840,2160,argc>1,35);}
+int main(int argc,char **argv){return dl_capture_main(3840,2160,argc>1,35,argc>2?120:60);}
 #endif

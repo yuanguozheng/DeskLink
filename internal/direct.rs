@@ -82,6 +82,12 @@ fn transaction(path: &Path) -> Result<(std::sync::MutexGuard<'static, ()>, fs::F
 pub static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 fn path() -> Result<PathBuf> {
+    #[cfg(windows)]
+    if crate::service::active() {
+        let p = crate::service::root()?.join("state").join("devices.vault");
+        ensure!(p.is_file(), "尚未配置服务授权");
+        return Ok(p);
+    }
     #[cfg(target_os = "android")]
     let dir = ROOT.get().context("设备目录不可用")?.clone();
     #[cfg(not(target_os = "android"))]
@@ -354,6 +360,54 @@ fn identity(path: &Path) -> Result<Key> {
     let _lock = transaction(path)?;
     Ok(Devices::load(path)?.secret)
 }
+fn connect_desktop(addr: std::net::SocketAddr) -> io::Result<TcpStream> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::{net::IpAddr, os::fd::FromRawFd};
+        extern "C" {
+            fn dl_wired_connect(family: i32, ip: *const u8, port: u16) -> i32;
+        }
+        // The native helper borrows the address only for this call and
+        // transfers ownership of a connected, blocking socket on success.
+        let fd = match addr.ip() {
+            IpAddr::V4(ip) if ip.is_private() => unsafe {
+                dl_wired_connect(libc::AF_INET, ip.octets().as_ptr(), addr.port())
+            },
+            IpAddr::V6(ip) if ip.octets()[0] & 0xfe == 0xfc => unsafe {
+                dl_wired_connect(libc::AF_INET6, ip.octets().as_ptr(), addr.port())
+            },
+            _ => -1,
+        };
+        if fd >= 0 {
+            return Ok(unsafe { TcpStream::from_raw_fd(fd) });
+        }
+    }
+    TcpStream::connect_timeout(&addr, Duration::from_secs(4))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn interface(socket: &TcpStream) -> Option<(std::net::IpAddr, u32)> {
+    use std::os::fd::AsRawFd;
+    let ip = socket.peer_addr().ok()?.ip();
+    let (level, opt) = if ip.is_ipv6() {
+        (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_BOUND_IF)
+    };
+    let mut index = 0u32;
+    let mut len = std::mem::size_of_val(&index) as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            level,
+            opt,
+            (&mut index as *mut u32).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0 && index != 0).then_some((ip, index))
+}
+
 pub fn dial(
     host: &str,
     ticket: &str,
@@ -370,24 +424,22 @@ pub fn dial(
         .to_socket_addrs()
         .with_context(|| format!("直连失败 · 无法解析 {host}"))?
         .take(6)
-        .find_map(
-            |a| match TcpStream::connect_timeout(&a, Duration::from_secs(4)) {
-                Ok(t) => Some(t),
-                Err(e) => {
-                    why = match e.kind() {
-                        io::ErrorKind::ConnectionRefused => {
-                            "此地址的端口拒绝连接，请检查主机监听地址和端口，无需重新授权"
-                        }
-                        io::ErrorKind::TimedOut => "连接超时，请检查网络、VPN 路由和防火墙",
-                        io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable => {
-                            "网络不可达，请检查地址及 VPN 路由"
-                        }
-                        _ => "无法建立 TCP 连接",
-                    };
-                    None
-                }
-            },
-        )
+        .find_map(|a| match connect_desktop(a) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                why = match e.kind() {
+                    io::ErrorKind::ConnectionRefused => {
+                        "此地址的端口拒绝连接，请检查主机监听地址和端口，无需重新授权"
+                    }
+                    io::ErrorKind::TimedOut => "连接超时，请检查网络、VPN 路由和防火墙",
+                    io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable => {
+                        "网络不可达，请检查地址及 VPN 路由"
+                    }
+                    _ => "无法建立 TCP 连接",
+                };
+                None
+            }
+        })
         .with_context(|| format!("直连失败 · {host} (TCP {port}) · {why}"))?;
     let s = handshake(tcp, true, &key).with_context(|| {
         format!("直连失败 · {host} 握手中断，请核对 DeskLink 版本及主机允许的来源网段")
@@ -545,4 +597,113 @@ mod tests {
         fs::remove_dir_all(dir)?;
         Ok(())
     }
+}
+
+// Service mode is opt-in. Administrator selects individual paired keys in
+// person. Do not transfer password verifiers, client destinations or history.
+#[cfg(all(windows, not(test)))]
+pub(crate) fn approve_service() -> Result<()> {
+    use std::os::windows::{ffi::OsStringExt, fs::MetadataExt};
+    use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, SHGetFolderPathW, CSIDL_PROGRAM_FILES};
+    use windows_sys::{w, Win32::UI::WindowsAndMessaging::*};
+    let mut buf = [0u16; 260];
+    ensure!(
+        unsafe { IsUserAnAdmin() } != 0,
+        "仅管理员可以设置系统服务授权"
+    );
+    ensure!(
+        unsafe {
+            SHGetFolderPathW(
+                std::ptr::null_mut(),
+                CSIDL_PROGRAM_FILES as i32,
+                std::ptr::null_mut(),
+                0,
+                buf.as_mut_ptr(),
+            )
+        } == 0,
+        "Program Files unavailable"
+    );
+    let base = PathBuf::from(std::ffi::OsString::from_wide(
+        &buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())],
+    ))
+    .join("DeskLink");
+    ensure!(crate::service::root()? == base, "请从已安装的服务目录授权");
+    for dir in [&base, &base.join("state")] {
+        let meta = fs::symlink_metadata(dir)?;
+        ensure!(
+            meta.is_dir() && meta.file_attributes() & 0x400 == 0,
+            "无效的服务目录"
+        );
+    }
+    let path = path()?;
+    let d = {
+        let _guard = transaction(&path)?;
+        Devices::load(&path)?
+    };
+    let import=std::env::args().nth(1).as_deref()==Some("--service-import");
+    let mut selected=if import{d.clients.clone()}else{BTreeSet::new()};
+    if !import {
+    let log = fs::read_to_string(path.with_file_name("access.log")).unwrap_or_default();
+    for key in &d.clients {
+        let id = access::id(key);
+        let ip = log.lines().rev().find_map(|l| {
+            let mut fields = l.split_whitespace();
+            fields.next()?;
+            if fields.next()? != "desktop-open" || fields.next()? != id {
+                return None;
+            }
+            fields.next()?.parse::<std::net::IpAddr>().ok()
+        });
+        let message=format!("允许此已配对设备在系统服务模式下连接？\n\n最近地址：{}\n指纹：{id}\n权限：{}\n\n仅批准你认识的设备。取消将中止整个配置。",ip.map(|i|i.to_string()).unwrap_or_else(||"未知".into()),d.policies.get(&id).map_or("full",String::as_str));
+        let wide: Vec<_> = message.encode_utf16().chain([0]).collect();
+        match unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                wide.as_ptr(),
+                w!("DeskLink · 系统服务授权"),
+                MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+            )
+        } {
+            IDYES => {
+                selected.insert(*key);
+            }
+            IDNO => (),
+            _ => anyhow::bail!("已取消"),
+        }
+    }
+    }
+    ensure!(!selected.is_empty(), "没有批准的设备");
+    let _guard = transaction(&path)?;
+    let current = Devices::load(&path)?;
+    ensure!(
+        current.secret == d.secret
+            && selected.is_subset(&current.clients)
+            && current.policies == d.policies,
+        "设备授权已改变"
+    );
+    let mut machine = Devices {
+        clients: selected,
+        secret: d.secret,
+        password: None,
+        hosts: BTreeMap::new(),
+        last: None,
+        policies: d.policies,
+    };
+    let ids: BTreeSet<_> = machine.clients.iter().map(access::id).collect();
+    machine.policies.retain(|k, _| ids.contains(k));
+    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&machine)?);
+    let sealed = vault::protect(&bytes, true, true)?;
+    let root = crate::service::root()?.join("state");
+    let dest = root.join("devices.vault");
+    let tmp = root.join(format!("{:016x}.tmp", u64::from_be_bytes(random()?)));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    f.write_all(b"DLVAULT1")?;
+    f.write_all(&sealed)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(tmp, dest)?;
+    Ok(())
 }

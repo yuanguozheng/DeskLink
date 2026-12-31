@@ -32,6 +32,8 @@ pub enum Cmd {
         file_key: [u8; 32],
         #[serde(default)]
         drop_target: bool,
+        #[serde(default)]
+        refresh_switch: bool,
     },
     Start {
         mode: String,
@@ -50,6 +52,8 @@ pub enum Cmd {
         drag: bool,
         #[serde(default)]
         upload_drop: bool,
+        #[serde(default)]
+        high_refresh: bool,
     },
     Key(u8, bool),
     Mouse(u16, u16, u8, bool),
@@ -57,6 +61,7 @@ pub enum Cmd {
     Rotate(String),
     Codec(String),
     Rate(u8),
+    HighRefresh(bool),
     Refresh,
     NoScroll,
     Audio(bool),
@@ -253,6 +258,7 @@ fn legacy_start_defaults_to_conservative_transport() {
     assert!(matches!(
         start,
         Cmd::Start {
+            high_refresh: false,
             bands: false,
             dynamic: false,
             trace: false,

@@ -54,6 +54,10 @@ pub(super) fn decode(data: &[u8]) -> Result<Devices> {
 
 #[cfg(all(windows, not(test)))]
 fn crypt(data: &[u8], seal: bool) -> Result<Vec<u8>> {
+    protect(data, seal, false)
+}
+#[cfg(all(windows, not(test)))]
+pub(super) fn protect(data: &[u8], seal: bool, machine: bool) -> Result<Vec<u8>> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
     let src = CRYPT_INTEGER_BLOB {
@@ -69,7 +73,12 @@ fn crypt(data: &[u8], seal: bool) -> Result<Vec<u8>> {
                 null(),
                 null(),
                 null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
+                CRYPTPROTECT_UI_FORBIDDEN
+                    | if machine {
+                        CRYPTPROTECT_LOCAL_MACHINE
+                    } else {
+                        0
+                    },
                 &mut out,
             )
         } else {

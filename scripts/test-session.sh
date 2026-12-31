@@ -39,6 +39,16 @@ t=${@: -2:1}
 exec ./desklink-media "$HOME/x870-orientation/$t.sock" "$t" 49215
 SH
 chmod 700 "$lab/ssh"
+if [[ "${1:-}" == --high-refresh ]]; then
+    # Xvfb has no physical refresh. Only substitute the mode query in this lab.
+    cat >"$lab/xrandr" <<'SH'
+#!/bin/bash
+if [[ "$*" == "--current" ]]; then echo '  1280x720  120.00*+'; exit 0; fi
+exec /usr/bin/xrandr "$@"
+SH
+    chmod 700 "$lab/xrandr"
+    export PATH="$lab:$PATH" DESKLINK_TEST_HIGH_REFRESH=1
+fi
 export DESKLINK_SHARE_TEST=1 DESKLINK_SSH="$lab/ssh"
 if [[ "${1:-}" != --direct ]];then export DBUS_SESSION_BUS_ADDRESS="unix:path=$lab/no-bus";fi
 if [[ "${1:-}" == --viewer || "${1:-}" == --mcp || "${1:-}" == --mcp-control ]]; then

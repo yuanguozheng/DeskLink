@@ -65,7 +65,9 @@ fn session() {
         })
     };
     let mut server = launch();
+    let high = std::env::var_os("DESKLINK_TEST_HIGH_REFRESH").is_some();
     let c = Client::open(Options {
+        high_refresh: high,
         addr: addr.clone(),
         // Xvfb 无可旋转输出，自动请求竖屏时仍应出画并能重连。
         mode: if server.is_some() { "portrait" } else { "keep" }.into(),
@@ -81,6 +83,37 @@ fn session() {
     let frames = c.frames;
     let updates = c.updates;
     let tx = c.tx;
+    if high {
+        for (i, expected) in [true, false, true].into_iter().enumerate() {
+            if i > 0 {
+                tx.send(Action::Cmd(Cmd::HighRefresh(expected))).unwrap();
+            }
+            let until = Instant::now() + Duration::from_secs(5);
+            let mut count = 0;
+            let mut first = Instant::now();
+            while count < 121 {
+                let f = frames
+                    .recv_timeout(until.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                if f.m.high_refresh != expected {
+                    assert_eq!(count, 0);
+                    continue;
+                }
+                if count == 0 {
+                    assert!(f.m.key);
+                    first = Instant::now();
+                }
+                count += 1;
+            }
+            let fps = 120. / first.elapsed().as_secs_f64();
+            eprintln!("high_refresh={expected} received_fps={fps:.2}");
+            assert!(if expected {
+                fps > 90.
+            } else {
+                fps < 75. && fps > 45.
+            });
+        }
+    }
     std::thread::spawn(move || while frames.recv().is_ok() {});
     let wait = |mut test: Box<dyn FnMut(Update) -> bool>| {
         let until = Instant::now() + Duration::from_secs(8);

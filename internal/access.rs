@@ -133,6 +133,7 @@ impl Policy {
                         | Cmd::Release
                         | Cmd::Codec(_)
                         | Cmd::Rate(_)
+                        | Cmd::HighRefresh(_)
                         | Cmd::Refresh
                         | Cmd::NoScroll
                         | Cmd::Probe
@@ -412,6 +413,7 @@ mod tests {
                 burst: false,
                 drag: true,
                 upload_drop: true,
+                high_refresh: false,
             },
             Cmd::Mouse(1, 2, 1, true),
             Cmd::Key(1, true),

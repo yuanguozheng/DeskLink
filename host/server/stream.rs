@@ -28,6 +28,7 @@ impl Capture {
         rate: u8,
         scroll: bool,
         bands: bool,
+        high_refresh: bool,
         epoch: u32,
         tx: SyncSender<Event>,
     ) -> Result<Self> {
@@ -55,18 +56,22 @@ impl Capture {
             });
         }
         let mut proc = Process(
-            grab.args([&target(codec, rate).to_string(), "60", backend])
-                .env("OMP_WAIT_POLICY", "PASSIVE")
-                .env("DESKLINK_BANDS", if scroll && bands { "1" } else { "0" })
-                .env("DESKLINK_KEYFRAME_PIPE", "1")
-                .env("DESKLINK_CAPTURE_CLOCK", "1")
-                .env(
-                    "DESKLINK_ROW_SHIFT",
-                    if scroll && codec == "hevc" { "1" } else { "0" },
-                )
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()?,
+            grab.args([
+                target(codec, rate).to_string().as_str(),
+                if high_refresh { "120" } else { "60" },
+                backend,
+            ])
+            .env("OMP_WAIT_POLICY", "PASSIVE")
+            .env("DESKLINK_BANDS", if scroll && bands { "1" } else { "0" })
+            .env("DESKLINK_KEYFRAME_PIPE", "1")
+            .env("DESKLINK_CAPTURE_CLOCK", "1")
+            .env(
+                "DESKLINK_ROW_SHIFT",
+                if scroll && codec == "hevc" { "1" } else { "0" },
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?,
         );
         let mut r = proc.0.stdout.take().unwrap();
         let alive = Arc::new(AtomicBool::new(true));
@@ -106,6 +111,7 @@ impl Capture {
                     let mut data = vec![0; size];
                     r.read_exact(&mut data)?;
                     let m = Meta {
+                        high_refresh,
                         id: 0,
                         size,
                         w: w as u16,

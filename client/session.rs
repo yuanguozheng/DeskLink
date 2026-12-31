@@ -137,6 +137,7 @@ pub struct Options {
     pub sync: bool,
     pub direct: bool,
     pub probe: u32,
+    pub high_refresh: bool,
     pub scroll: bool,
 }
 impl Options {
@@ -159,6 +160,7 @@ impl Options {
             sync: setting("CLIPBOARD") != "0",
             direct,
             probe: 0,
+            high_refresh: false,
             scroll: setting("SCROLL") != "0",
         };
         #[cfg(not(target_os = "android"))]
@@ -556,6 +558,7 @@ enum Incoming {
     ReadError(anyhow::Error),
 }
 fn udp(
+    #[cfg(target_os = "macos")] wired: Option<(std::net::IpAddr, u32)>,
     host: String,
     port: u16,
     key: [u8; 32],
@@ -569,6 +572,8 @@ fn udp(
         .to_socket_addrs()?
         .next()
         .ok_or_else(|| anyhow::anyhow!("UDP 地址不可用"))?;
+    #[cfg(target_os = "macos")]
+    let addr = wired.map_or(addr, |(ip, _)| std::net::SocketAddr::new(ip, port));
     let s = UdpSocket::bind(if addr.is_ipv6() {
         "[::]:0"
     } else {
@@ -577,6 +582,17 @@ fn udp(
     #[cfg(unix)]
     unsafe {
         use std::os::fd::AsRawFd;
+        #[cfg(target_os = "macos")]
+        if let Some((_, index)) = wired {
+            let (level, opt) = if addr.is_ipv6() {
+                (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
+            } else {
+                (libc::IPPROTO_IP, libc::IP_BOUND_IF)
+            };
+            if libc::setsockopt(s.as_raw_fd(), level, opt, (&index as *const u32).cast(), 4) != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
         let size: i32 = 4 << 20;
         libc::setsockopt(
             s.as_raw_fd(),
@@ -641,6 +657,7 @@ impl Controls {
         if let Action::Cmd(c) = action {
             let o = &mut self.options;
             match c {
+                Cmd::HighRefresh(v) => o.high_refresh = *v,
                 Cmd::Rotate(d) => o.mode.clone_from(d),
                 Cmd::Rate(n) => {
                     o.limit = *n;
@@ -682,6 +699,7 @@ impl Controls {
                     all(target_os = "linux", feature = "linux-gui")
                 )),
                 upload_drop: false,
+                high_refresh: o.high_refresh,
                 burst: cfg!(target_os = "macos") && setting("BURST") != "0",
             },
         )?;
@@ -824,6 +842,8 @@ fn connect(
         } else {
             None
         };
+        #[cfg(target_os = "macos")]
+        let mut wired = None;
         let (p, mut r, out, mut greeting): Opened = if let Some(session) = ssh {
             session
         } else {
@@ -851,6 +871,13 @@ fn connect(
                 Err(_) if retry.is_none() && !targets.as_slice().is_empty() => continue,
                 Err(e) => return Err(e),
             };
+            #[cfg(target_os = "macos")]
+            {
+                wired = direct::interface(&guard.0);
+                if state.options.probe > 0 {
+                    eprintln!("probe ethernet={}", wired.is_some());
+                }
+            }
             let name = match platform {
                 1 => "Linux",
                 2 => "Windows",
@@ -910,14 +937,22 @@ fn connect(
             let _ = ui.send(Update::Info("正在等待原桌面恢复…".into()));
             (r, greeting) = greet(r).context("接管未完成，请重新连接")?;
         }
-        let (key, file_key, port, _drop_target) = match greeting {
+        let (key, file_key, port, _drop_target, refresh_switch) = match greeting {
             Cmd::Hello {
                 key,
                 file_key,
                 port,
                 drop_target,
-            } => (key, file_key, port, drop_target),
-            Cmd::Error(e) if retry.is_some() && e == "桌面服务正在切换或不可用，请稍后重试" => {
+                refresh_switch,
+            } => (key, file_key, port, drop_target, refresh_switch),
+            Cmd::Error(e)
+                if retry.is_some()
+                    && matches!(
+                        e.as_str(),
+                        "桌面服务正在切换或不可用，请稍后重试"
+                            | "Windows 本机桌面尚未解锁或正在切换，请在登录后重试"
+                    ) =>
+            {
                 continue
             }
             Cmd::Error(e) => bail!("{e}"),
@@ -962,7 +997,17 @@ fn connect(
                 host.clone(),
             );
             thread::spawn(move || {
-                if let Err(e) = udp(h, port, key, u, v, a, l) {
+                if let Err(e) = udp(
+                    #[cfg(target_os = "macos")]
+                    wired,
+                    h,
+                    port,
+                    key,
+                    u,
+                    v,
+                    a,
+                    l,
+                ) {
                     eprintln!("UDP unavailable: {e}")
                 }
             });
@@ -1010,6 +1055,7 @@ fn connect(
                             let _ = control(&w, &Cmd::Quit);
                             break;
                         }
+                        Action::Cmd(Cmd::HighRefresh(_)) if !refresh_switch => Ok(()),
                         Action::Cmd(c) => {
                             if let Cmd::Auto(v) = c {
                                 auto.store(v, Ordering::Relaxed)
@@ -1119,6 +1165,24 @@ fn retryable(err: &anyhow::Error) -> bool {
             BrokenPipe | UnexpectedEof | TimedOut | ConnectionReset | ConnectionAborted
         )
     })
+}
+// Keep the reference chain through a short arrival burst. Losing even one
+// compressed frame otherwise discards every prediction until the next IDR.
+// Never block the receive/watchdog thread on a frozen decoder.
+#[cfg(any(target_os = "macos", all(test, not(target_os = "android"))))]
+fn enqueue_burst(
+    tx: &SyncSender<Frame>,
+    mut frame: Frame,
+) -> Result<(), mpsc::TrySendError<Frame>> {
+    loop {
+        match tx.try_send(frame) {
+            Err(mpsc::TrySendError::Full(f)) if f.arrived.elapsed() < Duration::from_millis(18) => {
+                frame = f;
+                thread::sleep(Duration::from_micros(350));
+            }
+            result => return result,
+        }
+    }
 }
 fn receive(
     rx: Receiver<Incoming>,
@@ -1266,7 +1330,11 @@ fn receive(
                 continue;
             }
             f.arrived = now;
-            match frames.try_send(f) {
+            #[cfg(target_os = "macos")]
+            let sent = enqueue_burst(&frames, f);
+            #[cfg(not(target_os = "macos"))]
+            let sent = frames.try_send(f);
+            match sent {
                 Ok(()) => {
                     last = now;
                     if needs_key && !ready.swap(true, Ordering::AcqRel) && reconnecting {
@@ -1304,6 +1372,12 @@ fn probe(o: Options) -> Result<()> {
     let mut parser = Parser::default();
     let mut udp = false;
     let mut udp_frames = 0;
+    let mut prev_decoded = None;
+    let mut prev_arrived = None;
+    let mut stages = Vec::with_capacity(count.min(4096) as usize);
+    let mut gaps = Vec::<u64>::new();
+    let mut skipped = 0;
+    let mut last_id = 0;
     let mut first = None;
     let mut shifts = 0;
     #[cfg(target_os = "macos")]
@@ -1328,11 +1402,30 @@ fn probe(o: Options) -> Result<()> {
                 return Err(e.into());
             }
         };
+        let dequeued = Instant::now();
         let (data, rows) = parser.parse(&f)?;
         ensure!(!data.is_empty(), "no picture");
         shifts += rows.is_some() as usize;
         #[cfg(target_os = "macos")]
         crate::mac::probe_frame(&mut decoder, &parser, &data, rows, &f)?;
+        let decoded = Instant::now();
+        if let Some(last) = prev_decoded {
+            gaps.push(decoded.duration_since(last).as_micros() as u64);
+            skipped += f.m.id.saturating_sub(last_id + 1);
+        }
+        if let Some(at) = prev_arrived {
+            stages.push((
+                f.m.id,
+                f.arrived.saturating_duration_since(at).as_micros(),
+                dequeued.saturating_duration_since(f.arrived).as_micros(),
+                decoded.duration_since(dequeued).as_micros(),
+                f.m.size,
+                f.m.id.saturating_sub(last_id + 1),
+            ));
+        }
+        prev_arrived = Some(f.arrived);
+        prev_decoded = Some(decoded);
+        last_id = f.m.id;
         if i == 0 {
             println!("first={}x{} hevc={}", f.m.w, f.m.h, f.m.hevc);
             first = Some(Instant::now())
@@ -1351,6 +1444,27 @@ fn probe(o: Options) -> Result<()> {
         "frames={count} fps={:.2} udp_frames={udp_frames} scroll={shifts}",
         (count - 1) as f64 / first.unwrap().elapsed().as_secs_f64()
     );
+    if !stages.is_empty() {
+        for (name, k) in [("rx", 0), ("queue", 1), ("parse_vt", 2)] {
+            stages.sort_unstable_by_key(|s| [s.1, s.2, s.3][k]);
+            let q = |i: usize| {
+                let s = stages[i];
+                [s.1, s.2, s.3][k]
+            };
+            let (id, rx, queue, vt, bytes, lost) = stages[stages.len() - 1];
+            println!("stage={name} p99_us={} max_us={} id={id} rx_us={rx} queue_us={queue} vt_us={vt} bytes={bytes} skipped={lost}", q(stages.len()*99/100), q(stages.len()-1));
+        }
+    }
+    if !gaps.is_empty() {
+        gaps.sort_unstable();
+        println!(
+            "decode_gap_us p50={} p95={} p99={} max={} missing={skipped}",
+            gaps[gaps.len() / 2],
+            gaps[gaps.len() * 95 / 100],
+            gaps[gaps.len() * 99 / 100],
+            gaps.last().unwrap()
+        );
+    }
     client.send(Cmd::Quit);
     let _ = client.updates.recv_timeout(Duration::from_millis(300));
     Ok(())
@@ -1392,8 +1506,16 @@ pub fn entry() -> i32 {
     let result = (|| -> Result<()> {
         #[cfg(not(target_os = "android"))]
         match std::env::args().nth(1).as_deref() {
+            #[cfg(windows)]
+            Some("--windows-service") => return crate::service::run(),
+            #[cfg(windows)]
+            Some("--desktop-session" | "--console-session") => return crate::service::session(),
+            #[cfg(all(windows, not(test)))]
+            Some("--service-approve" | "--service-import") => return crate::direct::approve_service(),
             #[cfg(target_os = "macos")]
             Some("--capture-vt") => return crate::portable::video::capture_entry(),
+            #[cfg(native_amf)]
+            Some("--capture-amf" | "--capture-cpu") => return crate::portable::video::amf_entry(),
             Some("--set-password") => {
                 use std::io::{BufRead, IsTerminal};
                 ensure!(
@@ -1581,6 +1703,7 @@ mod tests {
                 sync: true,
                 direct: true,
                 probe: 0,
+                high_refresh: false,
                 scroll: true,
             },
             audio: false,
@@ -1699,6 +1822,7 @@ mod tests {
             serde_json::from_slice::<Cmd>(&j).unwrap()
         };
         let mut m = Meta {
+            high_refresh: false,
             id: 1,
             size: CHUNK + 1,
             w: 3840,
@@ -1742,4 +1866,59 @@ mod tests {
         tx.send(Incoming::End).unwrap();
         reader.join().unwrap()
     }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+#[test]
+fn decoder_burst_keeps_prediction_and_bounds_stalled_wait() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let frame = |id| Frame {
+        m: Meta {
+            id,
+            size: 1,
+            w: 2,
+            h: 2,
+            key: id == 1,
+            hevc: true,
+            rate: 75,
+            high_refresh: false,
+        },
+        data: vec![0],
+        arrived: Instant::now(),
+    };
+    assert!(tx.try_send(frame(1)).is_ok());
+    let drain = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(3));
+        assert_eq!(rx.recv().unwrap().m.id, 1);
+        rx
+    });
+    assert!(enqueue_burst(&tx, frame(2)).is_ok());
+    let rx = drain.join().unwrap();
+    assert!(matches!(
+        enqueue_burst(&tx, frame(3)),
+        Err(mpsc::TrySendError::Full(_))
+    ));
+    assert_eq!(rx.recv().unwrap().m.id, 2);
+}
+
+// Owned by the home window. Never leave an unattended listener behind on exit.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) struct Sharing(pub Child);
+#[cfg(any(windows, target_os = "macos"))]
+impl Drop for Sharing {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn open_remote(addr: &str, sync: bool) -> Result<()> {
+    hosts(addr)?;
+    Command::new(std::env::current_exe()?)
+        .arg("--host")
+        .arg(addr)
+        .env("DESKLINK_CLIPBOARD", if sync { "1" } else { "0" })
+        .spawn()
+        .context("启动远程窗口失败")?;
+    Ok(())
 }
