@@ -89,6 +89,10 @@ try{
     if(!(Get-NetFirewallRule -Name $mediaFirewall -ErrorAction SilentlyContinue)){
         New-NetFirewallRule -Name $mediaFirewall -DisplayName 'DeskLink Media (LAN / VPN)' -Program $exe -Profile Any -Direction Inbound -Protocol UDP -Action Allow -RemoteAddress '10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','fc00::/7'|Out-Null
     }
+    if($Action -eq 'Update' -and (Test-Path (Join-Path $env:USERPROFILE '.desklink\devices.vault'))){
+        $sync=Start-Process -FilePath $exe -ArgumentList '--service-password' -WorkingDirectory $base -Wait -PassThru
+        if($sync.ExitCode -ne 0){Write-Warning 'Shared password was not synchronized. Existing paired devices remain authorized; use the original installation account to configure pairing.'}
+    }
     Start-Service $service
     Start-Sleep -Seconds 2
     $proc=(Get-CimInstance Win32_Service -Filter "Name='DeskLink'").ProcessId

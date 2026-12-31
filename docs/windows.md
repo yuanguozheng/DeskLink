@@ -75,9 +75,9 @@ Windows 原生环境可在仓库根目录执行 `cargo build --release --locked 
 .\windows-service.ps1 -Action Status
 ```
 
-系统服务使用 LocalSystem，安装到 Program Files 下的 DeskLink。可执行文件仅管理员可修改，服务状态与密钥库仅管理员和 SYSTEM 可访问。防火墙仅允许内网和 VPN 来源的 TCP 49215 及 DeskLink 视频 UDP。服务沿用主机身份及现有已配对设备，不接受新密码配对，不保存 Windows 登录密码。
+系统服务使用 LocalSystem，安装到 Program Files 下的 DeskLink。可执行文件仅管理员可修改，服务状态与密钥库仅管理员和 SYSTEM 可访问。防火墙仅允许内网和 VPN 来源的 TCP 49215 及 DeskLink 视频 UDP。服务沿用主机身份及现有已配对设备，并通过机器 DPAPI 和管理员 ACL 保护原账号已配置的 DeskLink 共享密码记录。新设备首次输入共享密码完成配对，后续使用设备密钥；不保存 Windows 登录密码。
 
-服务使用独立的设备授权快照，普通共享中撤销设备不会自动更新服务授权。通过安装目录脚本的 `-Action Authorize` 重新选择全部允许设备并重启服务。取消或未选中设备会保留原授权。需要撤销全部时使用 `-Action Remove` 移除服务和防火墙规则。`-Action Stop` 停止本次运行，系统重启后仍会自动启动。`-Action Start` 手动恢复运行。从新解压目录执行 `-Action Update` 更新已安装版本。
+服务使用独立的设备授权快照，普通共享中撤销设备不会自动更新服务授权。通过安装目录脚本的 `-Action Authorize` 重新选择全部允许设备并重启服务。取消或未选中设备会保留原授权。需要撤销全部时使用 `-Action Remove` 移除服务和防火墙规则。`-Action Stop` 停止本次运行，系统重启后仍会自动启动。`-Action Start` 手动恢复运行。从新解压目录执行 `-Action Update` 更新已安装版本；使用原安装账号更新时会同步共享密码，保留服务内已有设备及权限。也可由管理员在安装目录执行 `DeskLink.exe --service-password` 单独同步。
 
 若系统策略要求先按 Ctrl+Alt+Delete，软件安全注意序列需要额外的 Windows 策略支持。本版本不会修改该策略。BitLocker 开机解锁发生在 Windows 服务启动之前，不在软件共享范围内。
 

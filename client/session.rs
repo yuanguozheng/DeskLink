@@ -1512,6 +1512,8 @@ pub fn entry() -> i32 {
             Some("--desktop-session" | "--console-session") => return crate::service::session(),
             #[cfg(all(windows, not(test)))]
             Some("--service-approve" | "--service-import") => return crate::direct::approve_service(),
+            #[cfg(all(windows, not(test)))]
+            Some("--service-password") => return crate::direct::sync_service_password(),
             #[cfg(target_os = "macos")]
             Some("--capture-vt") => return crate::portable::video::capture_entry(),
             #[cfg(native_amf)]

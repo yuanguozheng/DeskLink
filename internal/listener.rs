@@ -25,11 +25,6 @@ pub(super) fn authorize(s: &mut Session, p: &Path) -> Result<(bool, String)> {
         }
         (known, d.password)
     };
-    #[cfg(windows)]
-    if crate::service::active() && (!known || flags[0] & 1 != 0) {
-        s.w.write_all(&[0, 0])?;
-        bail!("系统服务只允许管理员已授权的设备")
-    }
     let enroll = !known || flags[0] & 1 != 0;
     if enroll && (flags[0] & 2 == 0 || password.is_none()) {
         s.w.write_all(&[0, 0])?;

@@ -54,7 +54,8 @@ pub(super) fn decode(data: &[u8]) -> Result<Devices> {
 
 #[cfg(all(windows, not(test)))]
 fn crypt(data: &[u8], seal: bool) -> Result<Vec<u8>> {
-    protect(data, seal, false)
+    // 服务注册设备后仍需保持机器作用域，避免后续管理员无法管理授权快照。
+    protect(data, seal, crate::service::active())
 }
 #[cfg(all(windows, not(test)))]
 pub(super) fn protect(data: &[u8], seal: bool, machine: bool) -> Result<Vec<u8>> {

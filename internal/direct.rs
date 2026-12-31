@@ -464,7 +464,7 @@ fn client(
     }
     ensure!(
         hello[0] != 0,
-        "主机尚未设置共享密码或版本过旧，请使用 DeskLink 2.7 及以上版本"
+        "主机未开启首次密码配对，请设置共享密码或使用已配对设备"
     );
     ensure!(matches!(hello[0], 1..=3), "主机响应无效");
     if !known || hello[1] != 0 {
@@ -599,13 +599,12 @@ mod tests {
     }
 }
 
-// Service mode is opt-in. Administrator selects individual paired keys in
-// person. Do not transfer password verifiers, client destinations or history.
+// 系统服务的密码记录只由原安装管理员同步，使用机器 DPAPI 和管理员 ACL 保护。
+// 不导入客户端目标与历史，也不读取 Windows 登录密码。
 #[cfg(all(windows, not(test)))]
-pub(crate) fn approve_service() -> Result<()> {
+fn service_installation_root() -> Result<PathBuf> {
     use std::os::windows::{ffi::OsStringExt, fs::MetadataExt};
     use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, SHGetFolderPathW, CSIDL_PROGRAM_FILES};
-    use windows_sys::{w, Win32::UI::WindowsAndMessaging::*};
     let mut buf = [0u16; 260];
     ensure!(
         unsafe { IsUserAnAdmin() } != 0,
@@ -635,6 +634,12 @@ pub(crate) fn approve_service() -> Result<()> {
             "无效的服务目录"
         );
     }
+    Ok(base)
+}
+#[cfg(all(windows, not(test)))]
+pub(crate) fn approve_service() -> Result<()> {
+    use windows_sys::{w, Win32::UI::WindowsAndMessaging::*};
+    let base = service_installation_root()?;
     let path = path()?;
     let d = {
         let _guard = transaction(&path)?;
@@ -672,7 +677,10 @@ pub(crate) fn approve_service() -> Result<()> {
         }
     }
     }
-    ensure!(!selected.is_empty(), "没有批准的设备");
+    ensure!(
+        !selected.is_empty() || (import && d.password.is_some()),
+        "请先设置共享密码或批准设备"
+    );
     let _guard = transaction(&path)?;
     let current = Devices::load(&path)?;
     ensure!(
@@ -684,16 +692,19 @@ pub(crate) fn approve_service() -> Result<()> {
     let mut machine = Devices {
         clients: selected,
         secret: d.secret,
-        password: None,
+        password: d.password,
         hosts: BTreeMap::new(),
         last: None,
         policies: d.policies,
     };
     let ids: BTreeSet<_> = machine.clients.iter().map(access::id).collect();
     machine.policies.retain(|k, _| ids.contains(k));
-    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&machine)?);
+    save_service_snapshot(&machine, &base.join("state"))
+}
+#[cfg(all(windows, not(test)))]
+fn save_service_snapshot(machine: &Devices, root: &Path) -> Result<()> {
+    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(machine)?);
     let sealed = vault::protect(&bytes, true, true)?;
-    let root = crate::service::root()?.join("state");
     let dest = root.join("devices.vault");
     let tmp = root.join(format!("{:016x}.tmp", u64::from_be_bytes(random()?)));
     let mut f = fs::OpenOptions::new()
@@ -706,4 +717,69 @@ pub(crate) fn approve_service() -> Result<()> {
     drop(f);
     fs::rename(tmp, dest)?;
     Ok(())
+}
+
+// 密码更新不覆盖已配对设备、权限、主机身份或目标历史；不同安装账号不得迁移身份。
+#[cfg(any(windows, test))]
+fn merge_service_password(user: &Devices, machine: &mut Devices) -> Result<()> {
+    ensure!(
+        user.secret == machine.secret,
+        "请使用原安装账号同步共享密码"
+    );
+    ensure!(user.password.is_some(), "请先设置 DeskLink 共享密码");
+    machine.password = user.password.clone();
+    Ok(())
+}
+#[cfg(all(windows, not(test)))]
+pub(crate) fn sync_service_password() -> Result<()> {
+    let base = service_installation_root()?;
+    let user_path = path()?;
+    ensure!(user_path.is_file(), "请使用原安装账号同步共享密码");
+    let user = {
+        let _guard = transaction(&user_path)?;
+        Devices::load(&user_path)?
+    };
+    let state = base.join("state");
+    let machine_path = state.join("devices.vault");
+    ensure!(machine_path.is_file(), "尚未安装系统服务");
+    let _guard = transaction(&machine_path)?;
+    let mut machine = Devices::load(&machine_path)?;
+    merge_service_password(&user, &mut machine)?;
+    save_service_snapshot(&machine, &state)?;
+    access::audit("service-password-sync", "local", "administrator");
+    println!("系统服务的密码配对已就绪，现有设备授权保持不变");
+    Ok(())
+}
+#[cfg(all(test, not(target_os = "android")))]
+#[test]
+fn service_password_sync_preserves_identity_and_authorization() {
+    let mut user = Devices {
+        secret: [41; 32],
+        password: Some(password::host::register("test-owner-password".into()).unwrap()),
+        hosts: BTreeMap::new(),
+        clients: BTreeSet::from([[3; 32]]),
+        policies: BTreeMap::new(),
+        last: Some("private-user-history".into()),
+    };
+    let mut machine = Devices {
+        secret: user.secret,
+        password: None,
+        hosts: BTreeMap::new(),
+        clients: BTreeSet::from([[4; 32]]),
+        policies: BTreeMap::from([(access::id(&[4; 32]), "view".into())]),
+        last: None,
+    };
+    merge_service_password(&user, &mut machine).unwrap();
+    assert!(machine.password == user.password);
+    assert!(machine.clients == BTreeSet::from([[4; 32]]));
+    assert_eq!(machine.policies.get(&access::id(&[4; 32])).unwrap(), "view");
+    assert!(machine.last.is_none() && machine.hosts.is_empty());
+    let before = serde_json::to_vec(&machine).unwrap();
+    user.secret = [99; 32];
+    assert!(merge_service_password(&user, &mut machine).is_err());
+    assert_eq!(serde_json::to_vec(&machine).unwrap(), before);
+    user.secret = machine.secret;
+    user.password = None;
+    assert!(merge_service_password(&user, &mut machine).is_err());
+    assert_eq!(serde_json::to_vec(&machine).unwrap(), before);
 }
