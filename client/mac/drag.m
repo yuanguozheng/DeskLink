@@ -311,3 +311,164 @@ void dl_read_text(NSView *view, CMSampleBufferRef frame) {
         }
     });
 }
+
+// 场景诊断只读取本应用显示层的 48 个亮度样本，不截屏、不回读整幅 4K 图像。
+// 结果绑定 DisplayLink 采样时刻；GPU 完成时间仅用于诊断观察器本身的开销。
+#import <AVFoundation/AVFoundation.h>
+#import <Metal/Metal.h>
+#import <CoreVideo/CoreVideo.h>
+#import <mach/mach_time.h>
+#import <stdatomic.h>
+
+API_AVAILABLE(macos(14.4))
+@interface DLSceneProbe : NSObject {
+    CVDisplayLinkRef _link;
+    CVMetalTextureCacheRef _cache;
+    id<MTLDevice> _device;
+    id<MTLCommandQueue> _queue;
+    id<MTLComputePipelineState> _kernel;
+    id<MTLBuffer> _buffers[4];
+    atomic_bool _busy[4];
+    AVSampleBufferVideoRenderer *_renderer;
+    uint64_t _ticks, _missed, _empty, _errors, _invalid, _callbackMissed;
+    int64_t _videoTime;
+    uint32_t _last;
+    mach_timebase_info_data_t _timebase;
+}
+- (BOOL)start:(AVSampleBufferVideoRenderer *)renderer;
+- (void)sample:(const CVTimeStamp *)stamp;
+- (void)stop;
+@end
+
+API_AVAILABLE(macos(14.4))
+static CVReturn DLSceneTick(CVDisplayLinkRef link, const CVTimeStamp *now,
+                           const CVTimeStamp *output, CVOptionFlags in,
+                           CVOptionFlags *out, void *ctx) {
+    @autoreleasepool { [(__bridge DLSceneProbe *)ctx sample:output]; }
+    return kCVReturnSuccess;
+}
+
+@implementation DLSceneProbe
+- (BOOL)start:(AVSampleBufferVideoRenderer *)renderer {
+    if (![renderer respondsToSelector:@selector(copyDisplayedPixelBuffer)]) return NO;
+    _renderer = renderer;
+    _device = MTLCreateSystemDefaultDevice();
+    _queue = [_device newCommandQueue];
+    NSError *error = nil;
+    NSString *shader = @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "kernel void scene_bar(texture2d<float,access::read> p [[texture(0)]],"
+        "device uint *o [[buffer(0)]]) {uint lo=0,hi=0;"
+        "for(uint i=0;i<48;i++){if(p.read(uint2(i*16+8,16)).r>0.5)"
+        "{if(i<32)lo|=1u<<i;else hi|=1u<<(i-32);}}o[0]=lo;o[1]=hi;}";
+    id<MTLLibrary> lib = [_device newLibraryWithSource:shader options:nil error:&error];
+    _kernel = [_device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"scene_bar"] error:&error];
+    if (!_queue || !_kernel || mach_timebase_info(&_timebase) != KERN_SUCCESS ||
+        CVMetalTextureCacheCreate(NULL, NULL, _device, NULL, &_cache) != kCVReturnSuccess) {
+        fprintf(stderr,"scene_probe unavailable=metal\n");
+        return NO;
+    }
+    for (unsigned i=0;i<4;i++) {
+        atomic_init(&_busy[i],false);
+        _buffers[i]=[_device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        if (!_buffers[i]) return NO;
+    }
+    if (CVDisplayLinkCreateWithActiveCGDisplays(&_link) != kCVReturnSuccess ||
+        CVDisplayLinkSetCurrentCGDisplay(_link,CGMainDisplayID()) != kCVReturnSuccess ||
+        CVDisplayLinkSetOutputCallback(_link,DLSceneTick,(__bridge void *)self) != kCVReturnSuccess ||
+        CVDisplayLinkStart(_link) != kCVReturnSuccess) return NO;
+    fprintf(stderr,"scene_probe source=displayed_pixel_buffer samples=48 slots=4 display=%u\n",CGMainDisplayID());
+    return YES;
+}
+- (void)sample:(const CVTimeStamp *)stamp {
+    uint64_t ticks=mach_absolute_time();
+    uint64_t us=(uint64_t)((__uint128_t)ticks*_timebase.numer/_timebase.denom/1000);
+    struct timespec wall;clock_gettime(CLOCK_REALTIME,&wall);
+    uint64_t wallms=(uint64_t)wall.tv_sec*1000+wall.tv_nsec/1000000;
+    @synchronized(self) {
+        if (_videoTime && stamp->videoRefreshPeriod>0 && stamp->videoTime-_videoTime>=stamp->videoRefreshPeriod)
+            _callbackMissed+=(stamp->videoTime-_videoTime)/stamp->videoRefreshPeriod-1;
+        _videoTime=stamp->videoTime;
+        if (++_ticks%300==0) fprintf(stderr,"scene_probe ticks=%llu missed=%llu empty=%llu errors=%llu invalid=%llu callback_missed=%llu\n",
+            _ticks,_missed,_empty,_errors,_invalid,_callbackMissed);
+    }
+    unsigned slot=4;
+    for (unsigned i=0;i<4;i++) {
+        bool free=false;
+        if (atomic_compare_exchange_strong_explicit(&_busy[i],&free,true,memory_order_acquire,memory_order_relaxed)) {slot=i;break;}
+    }
+    if (slot==4) {@synchronized(self){_missed++;}return;}
+    CVPixelBufferRef image=NULL;
+    if (@available(macOS 14.4,*)) image=[_renderer copyDisplayedPixelBuffer];
+    if (!image) {
+        @synchronized(self){_empty++;}
+        atomic_store_explicit(&_busy[slot],false,memory_order_release);return;
+    }
+    OSType format=CVPixelBufferGetPixelFormatType(image);
+    BOOL bgra=format==kCVPixelFormatType_32BGRA;
+    BOOL yuv=format==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+        format==kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || format==0x26387630 || format==0x26386630;
+    size_t w=CVPixelBufferGetWidth(image),h=CVPixelBufferGetHeight(image);
+    CVMetalTextureRef surface=NULL;
+    CVReturn status=(!bgra && !yuv) || w<768 || h<32 ? kCVReturnInvalidPixelFormat :
+        CVMetalTextureCacheCreateTextureFromImage(NULL,_cache,image,NULL,
+            bgra?MTLPixelFormatBGRA8Unorm:MTLPixelFormatR8Unorm,w,h,0,&surface);
+    id<MTLTexture> texture=surface?CVMetalTextureGetTexture(surface):nil;
+    if (status!=kCVReturnSuccess || !texture) {
+        @synchronized(self){if (++_errors==1)fprintf(stderr,"scene_probe format=%08x status=%d width=%zu height=%zu\n",format,status,w,h);}
+        if(surface)CFRelease(surface);CFRelease(image);
+        atomic_store_explicit(&_busy[slot],false,memory_order_release);return;
+    }
+    id<MTLCommandBuffer> command=[_queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
+    if(!command || !encoder){
+        @synchronized(self){_errors++;}CFRelease(surface);CFRelease(image);
+        atomic_store_explicit(&_busy[slot],false,memory_order_release);return;
+    }
+    [encoder setComputePipelineState:_kernel];
+    [encoder setTexture:texture atIndex:0];
+    [encoder setBuffer:_buffers[slot] offset:0 atIndex:0];
+    [encoder dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+    [encoder endEncoding];
+    // 保留 IOSurface 至 GPU 完成；四槽全忙时丢诊断样本，绝不阻塞呈现。
+    [command addCompletedHandler:^(id<MTLCommandBuffer> done){
+        @synchronized(self) {
+            if(done.status==MTLCommandBufferStatusCompleted){
+                const uint32_t *p=self->_buffers[slot].contents;
+                uint64_t bits=p[0]|((uint64_t)p[1]<<32);
+                uint32_t id=(bits>>16)&0xffffff;
+                unsigned check=(id^(id>>8)^(id>>16)^0xa5)&255;
+                if((bits&0xffff)==0xd35a && (bits>>40)==check && (id>>20)>=1 && (id>>20)<=4){
+                    if(id!=self->_last){
+                        self->_last=id;
+                        uint64_t cost=(uint64_t)((__uint128_t)(mach_absolute_time()-ticks)*self->_timebase.numer/self->_timebase.denom/1000);
+                        fprintf(stderr,"scene_display id=%u us=%llu wall_ms=%llu probe_us=%llu width=%zu height=%zu\n",id,us,wallms,cost,w,h);
+                    }
+                }else self->_invalid++;
+            }else self->_errors++;
+        }
+        CFRelease(surface);CFRelease(image);
+        atomic_store_explicit(&self->_busy[slot],false,memory_order_release);
+    }];
+    [command commit];
+}
+- (void)stop {
+    if(_link){CVDisplayLinkStop(_link);CVDisplayLinkRelease(_link);_link=NULL;}
+    @synchronized(self){fprintf(stderr,"scene_probe stopped ticks=%llu missed=%llu empty=%llu errors=%llu invalid=%llu callback_missed=%llu\n",_ticks,_missed,_empty,_errors,_invalid,_callbackMissed);}
+}
+- (void)dealloc {if(_cache)CFRelease(_cache);}
+@end
+
+void *dl_scene_start(void *renderer) {
+    if (@available(macOS 14.4,*)) {
+        DLSceneProbe *probe=[DLSceneProbe new];
+        if([probe start:(__bridge AVSampleBufferVideoRenderer *)renderer])return (__bridge_retained void *)probe;
+        [probe stop];
+    }
+    fprintf(stderr,"scene_probe unavailable=renderer\n");return NULL;
+}
+void dl_scene_stop(void *value) {
+    if (@available(macOS 14.4,*)) {
+        DLSceneProbe *probe=(__bridge_transfer DLSceneProbe *)value;
+        [probe stop];
+    }
+}

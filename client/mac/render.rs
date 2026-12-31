@@ -41,6 +41,25 @@ struct Ready {
     reset: bool,
 }
 
+// 仅在显式场景诊断中采样显示层当前画面；停止时归还 DisplayLink。
+struct SceneProbe(Id);
+impl SceneProbe {
+    fn new(renderer: Id) -> Self {
+        Self(if setting("SCENE_TRACE") == "1" {
+            unsafe { dl_scene_start(renderer) }
+        } else {
+            0
+        })
+    }
+}
+impl Drop for SceneProbe {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { dl_scene_stop(self.0) }
+        }
+    }
+}
+
 fn interactive() {
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
@@ -193,6 +212,7 @@ pub fn render(rx: Frames, tx: Sender<Action>, stats: Arc<Mutex<Stats>>, layer: I
             "respondsToSelector:",
             sel("requiresFlushToResumeDecoding")
         );
+        let _scene = SceneProbe::new(output);
         let mut cadence = Cadence::default();
         let trace = setting("TRACE") == "1";
         let measure = trace && !setting("UI_PROBE").is_empty();
@@ -421,4 +441,6 @@ fn wait_until(deadline: Instant) {
 
 extern "C" {
     fn dl_frame_rgba(frame: Id, w: usize, h: usize, data: *mut u8) -> bool;
+    fn dl_scene_start(renderer: Id) -> Id;
+    fn dl_scene_stop(probe: Id);
 }

@@ -21,7 +21,7 @@ if(mode==='video'){
   let id=0x100000+(++count),sum=(id^(id>>8)^(id>>16)^0xa5)&255;
   ctx.fillStyle='black';ctx.fillRect(0,0,768,32);ctx.fillStyle='white';
   for(let i=0;i<48;i++){let bit=i<16?(0xd35a>>i)&1:i<40?(id>>(i-16))&1:(sum>>(i-40))&1;if(bit)ctx.fillRect(i*16,0,16,32);}
-  if(t-last>500){last=t;document.title=`DLScene scroll ${t-start|0} ${count} ${innerWidth}x${innerHeight} ${devicePixelRatio} ${document.hidden}`;}
+  if(t-last>500){last=t;document.title=`DLScene ${mode==='browser'?'browser':'scroll'} ${t-start|0} ${count} ${innerWidth}x${innerHeight} ${devicePixelRatio} ${document.hidden}`;}
   requestAnimationFrame(frame);
  }
  requestAnimationFrame(frame);
