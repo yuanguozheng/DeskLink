@@ -114,10 +114,12 @@ impl Policy {
                         Cmd::Start {
                             mode,
                             drag,
+                            local_cursor,
                             upload_drop,
                             ..
                         } => {
                             *drag &= self.control && self.files;
+                            *local_cursor &= self.control;
                             *upload_drop &= self.control && self.files;
                             if !self.control {
                                 *mode = "keep".into();
@@ -125,7 +127,9 @@ impl Policy {
                             b = serde_json::to_vec(&cmd)?;
                             true
                         }
-                        Cmd::Key(..) | Cmd::Mouse(..) | Cmd::Rotate(_) => self.control,
+                        Cmd::Key(..) | Cmd::Mouse(..) | Cmd::Scroll(..) | Cmd::Rotate(_) => {
+                            self.control
+                        }
                         Cmd::Copy(select) => self.clipboard && (!*select || self.control),
                         Cmd::Sync(_) => self.clipboard,
                         Cmd::Audio(_) => self.audio,
@@ -412,10 +416,12 @@ mod tests {
                 trace: false,
                 burst: false,
                 drag: true,
+                local_cursor: true,
                 upload_drop: true,
                 high_refresh: false,
             },
             Cmd::Mouse(1, 2, 1, true),
+            Cmd::Scroll(1, 2, 0, 12),
             Cmd::Key(1, true),
             Cmd::Copy(true),
             Cmd::Sync(true),
@@ -434,10 +440,10 @@ mod tests {
         }
         for (policy, expected) in [
             ("view", 2),
-            ("control", 5),
-            ("control,clipboard", 10),
-            ("control,clipboard,audio", 11),
-            ("control,files", 5),
+            ("control", 6),
+            ("control,clipboard", 11),
+            ("control,clipboard,audio", 12),
+            ("control,files", 6),
             ("view,audio", 3),
         ] {
             let mut result = vec![];
@@ -450,13 +456,17 @@ mod tests {
                 let (_, body) = wire::read(&mut r).unwrap();
                 if count == 0 {
                     let Cmd::Start {
-                        drag, upload_drop, ..
+                        drag,
+                        upload_drop,
+                        local_cursor,
+                        ..
                     } = serde_json::from_slice(&body).unwrap()
                     else {
                         panic!("missing start")
                     };
                     assert_eq!(drag, policy == "control,files");
                     assert_eq!(drag, upload_drop);
+                    assert_eq!(local_cursor, policy.starts_with("control"));
                 }
                 if count == 0 && policy.starts_with("view") {
                     assert!(

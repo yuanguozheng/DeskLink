@@ -1,5 +1,8 @@
 //! 直连只传桌面和文件协议。使用 Noise XX 双向认证，未授权时绝不启动桌面进程。
 use crate::wire::random;
+#[cfg(all(test, any(win_view_bench, target_os = "macos")))]
+#[path = "../scripts/bench/windows/view_lan.rs"]
+pub(crate) mod view_lan;
 #[path = "password.rs"]
 pub(crate) mod password;
 use anyhow::{ensure, Context, Result};
@@ -17,6 +20,10 @@ use std::{
 #[cfg(not(target_os = "android"))]
 #[path = "access.rs"]
 pub(crate) mod access;
+#[cfg(target_os = "macos")]
+pub(crate) fn allows_media(ip: std::net::IpAddr) -> bool {
+    access::Networks::configured().is_ok_and(|nets| nets.allows(ip))
+}
 #[path = "vault.rs"]
 pub(crate) mod vault;
 pub const PORT: u16 = 49215;
@@ -441,6 +448,17 @@ pub fn dial(
             }
         })
         .with_context(|| format!("直连失败 · {host} (TCP {port}) · {why}"))?;
+    #[cfg(target_os = "macos")]
+    if !files {
+        use std::os::fd::AsRawFd;
+        extern "C" {
+            fn dl_interactive_video(fd: i32) -> i32;
+        }
+        // 仅借用已连接的描述符。系统拒绝服务类型提示时仍沿用原有连接。
+        if unsafe { dl_interactive_video(tcp.as_raw_fd()) } != 0 {
+            eprintln!("video network service: {}", io::Error::last_os_error());
+        }
+    }
     let s = handshake(tcp, true, &key).with_context(|| {
         format!("直连失败 · {host} 握手中断，请核对 DeskLink 版本及主机允许的来源网段")
     })?;

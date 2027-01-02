@@ -11,6 +11,7 @@ mod drag;
 mod keys;
 #[path = "../../host/portable/mac.rs"]
 pub(crate) mod platform;
+mod refresh;
 mod render;
 mod share;
 mod tracking;
@@ -36,6 +37,7 @@ use std::{
 };
 #[link(name = "AppKit", kind = "framework")]
 extern "C" {
+    fn dl_refresh_screen(win: Id) -> u32;
     static NSRunLoopCommonModes: Id;
     static NSModalPanelRunLoopMode: Id;
     static NSApplicationDidFinishRestoringWindowsNotification: Id;
@@ -85,6 +87,7 @@ struct App {
     items: Vec<(usize, Id)>,
     closing: bool,
     tick_at: Instant,
+    display_check: Instant,
     high_refresh: bool,
     refresh_check: Instant,
     refresh_changed: Instant,
@@ -646,8 +649,19 @@ impl App {
                 self.cmd(Cmd::Rotate(d))
             }
         }
+        // Only AppKit knows which display owns this window. Never call it
+        // with the video mutex held, including while dragging between screens.
+        let screen = if now.duration_since(self.display_check) >= Duration::from_millis(250) {
+            self.display_check = now;
+            Some(unsafe { dl_refresh_screen(self.win) })
+        } else {
+            None
+        };
         let (shown, total, bytes, skips, failures) = {
-            let s = self.stats.lock().unwrap();
+            let mut s = self.stats.lock().unwrap();
+            if let Some(screen) = screen {
+                s.screen = screen;
+            }
             (s.size, s.count, s.bytes, s.skips, s.failures)
         };
         let geometry_changed = resized || shown.w != self.video.w || shown.h != self.video.h;
@@ -1437,6 +1451,7 @@ fn start(app: Id, mut o: Options, probe: u64) -> Result<Option<SessionStats>> {
         controls,
         closing: false,
         tick_at: now,
+        display_check: now,
         high_refresh,
         refresh_check: now,
         refresh_changed: now,

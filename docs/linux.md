@@ -32,10 +32,12 @@ DESKLINK_CLIPBOARD=0 ./desklink --host alice@workstation.local tcp fast keep
 
 本次预编译包适用于 x86-64 Linux，构建环境为 Ubuntu 26.04、Qt 6.10、FFmpeg 8。包内提供 Qt 6、平台插件、ICU、libavcodec.so.62、libavutil.so.60 和 libx264。需要兼容的系统运行库、桌面 OpenGL 3.3、EGL 和显卡驱动。只有旧模式需要 SSH 客户端。可用 `ldd ./desklink` 检查缺少的库。其他发行版建议用源码构建。已测试 X11，原生 Wayland 仍需实机验证。
 
-1. FFmpeg 通过 VA-API 解码 H.264/H.265。支持 EGL DMA-BUF 的驱动可直接采样 NV12 表面。OpenGL 着色器同时完成滚动行还原、五列复原、颜色转换和等比例缩放。
+1. FFmpeg 通常通过 VA-API 解码 H.264/H.265。支持 EGL DMA-BUF 的驱动可直接采样 NV12 表面。OpenGL 着色器同时完成滚动行还原、五列复原、颜色转换和等比例缩放。
 2. 无法直接导入时在保留硬解的情况下上传 NV12，硬解不可用时改为软件解码。窗口只保留最新待显示的帧。标题栏 fps 统计客户端绘制提交，不能代表显示器扫描或输入延迟。
 3. 终端出现 `backend=vaapi` 表示已获得硬解帧。`path=dmabuf` 表示直接导入，`path=vaapi-upload` 表示硬解后上传，`path=yuv-upload` 表示软件解码后上传。核对 `linux_gl renderer` 是否为目标 GPU。
 4. 用 `DESKLINK_VA_DEVICE=/dev/dri/renderD128` 选择解码设备，`DESKLINK_DMABUF=0` 关闭直接导入，`DESKLINK_HWDEC=0` 强制软解。X11 默认优先 EGL，若驱动无法建立 EGL 上下文可尝试 `QT_XCB_GL_INTEGRATION=xcb_glx`。
+
+在 Mesa 报告 `raphael_mendocino`、至少 24 个逻辑处理器且有 AVX-512 VNNI 的机器上，自动模式还检查 3840×2160 H.264 的 IDR。只有收到至少 8 个 IDR 切片时才优先使用 8 线程并行解码和 GPU YUV 绘制，以减少这台核显上等待解码表面的时间。HEVC 保留 VA-API 优先。设置 `DESKLINK_HWDEC` 或指定 `DESKLINK_VA_DEVICE` 会关闭自动选择切片解码。
 
 ## 源码构建与验证
 

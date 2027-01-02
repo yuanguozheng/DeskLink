@@ -1,0 +1,61 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>DeskLink · 本地图文滚动</title>
+<style>
+  body { margin:0; font:15px/1.32 -apple-system, sans-serif; color:#263754; }
+  ::-webkit-scrollbar { display:none }
+  main { padding-block:calc(50vh - 22px); padding-top:calc(50vh - 22px + 1056px); }
+  article { display:grid; height:44px; align-items:center;
+    grid-template-columns:5vw 9vw 26vw 20vw 28vw 12vw; }
+  article:nth-child(odd) { background:#eef3fa }
+  b { text-align:center; font-variant-numeric:tabular-nums }
+  i { height:38px; background:linear-gradient(60deg,hsl(var(--h) 64% 50%),#eefcfb); }
+  svg { width:20vw; height:16px; background:black; fill:white }
+  span { padding-inline:14px; text-overflow:ellipsis; overflow:hidden; white-space:nowrap }
+  small { color:#356bad }
+</style>
+<main></main>
+<script>
+// 编号随对应行一起滚动。没有悬浮帧计数器，网页未滚动时窗口读到的编号不变。
+function marker(n) {
+    const id = (1 << 20) | n;
+    const check = (id ^ (id >>> 8) ^ (id >>> 16) ^ 165) & 255;
+    let path = "";
+    for (let i = 0; i < 48; ++i) {
+        const v = i < 16 ? 0xd35a >>> i : i < 40 ? id >>> (i-16) : check >>> (i-40);
+        if (v & 1) path += "M" + i + " 0h1v2h-1z";
+    }
+    return '<svg viewBox="0 0 48 2" preserveAspectRatio="none"><path d="'+path+'"/></svg>';
+}
+function begin(count) {
+    const labels = ["山脊的等高线","港湾与堤岸","林间的石阶","风里的芦苇","云下的公路"];
+    const lines = [];
+    // 多留一屏上下文，测量过程中不插入或删除节点。
+    for (let n = 0; n < count + 24; ++n) {
+        const text = labels[n % labels.length];
+        lines.push('<article><b>'+n+'</b><i style="--h:'+(n*73%360)+'"></i><span>'+text+
+            ' · 图文滚动测试 '+n+'</span>'+marker(n)+'<span>第 '+(n+1)+
+            ' 行　'+text+'　WebKit · 3840 × 2160</span><small>DeskLink / 60 Hz</small></article>');
+    }
+    document.querySelector('main').innerHTML=lines.join('');
+    const channel=window.webkit.messageHandlers.sample;
+    let n=0, times=[];
+    function scroll() {
+        const y=(n+24)*44;
+        window.scrollTo(0, y);
+        if (window.scrollY !== y) { channel.postMessage('offset'); return; }
+        times.push(Math.round(performance.now()*1000));
+        ++n;
+        if (times.length === 120 || n === count) {
+            channel.postMessage(times);
+            times=[];
+        }
+        if (n < count) requestAnimationFrame(scroll);
+    }
+    setTimeout(()=>requestAnimationFrame(scroll), 500);
+}
+</script>
+</html>

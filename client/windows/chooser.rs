@@ -1,5 +1,6 @@
 // 使用系统对话框布局单位和字体，支持 DPI、Tab、回车和 Esc，无需额外资源文件。
 use super::*;
+use std::sync::mpsc::Receiver;
 
 const ADDRESS: i32 = 101;
 const SHARE: i32 = 102;

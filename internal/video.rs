@@ -64,6 +64,10 @@ pub struct Assembly {
     pub asked: bool,
 }
 impl Assembly {
+    #[cfg(win_d3d11)]
+    pub fn intact_udp(&self) -> bool {
+        !self.seen.is_empty() && self.left == 0 && !self.asked
+    }
     pub fn complete(m: Meta, data: Vec<u8>) -> Self {
         Self {
             frame: Frame {
@@ -90,6 +94,19 @@ impl Assembly {
         }
     }
     pub fn add(&mut self, i: u16, data: &[u8]) {
+        if i >= crate::parity::PARITY {
+            if self.left != 0
+                && crate::parity::recover(
+                    &mut self.frame.data,
+                    &mut self.seen,
+                    usize::from(i - crate::parity::PARITY),
+                    data,
+                )
+            {
+                self.left -= 1;
+            }
+            return;
+        }
         let j = i as usize;
         let start = j * CHUNK;
         if j >= self.seen.len()
@@ -105,12 +122,18 @@ impl Assembly {
     pub fn done(&self) -> bool {
         self.left == 0
     }
+    // 可靠通知已到却没有任何数据分片时，给主机下一轮发送留出时间。
+    // 只提前发一批可覆盖的请求，大帧或已开始到达的帧保留原乱序余量。
+    pub fn expedite_repair(&self, elapsed: Duration) -> bool {
+        elapsed >= Duration::from_millis(10)
+            && (1..=256).contains(&self.left)
+            && self.left == self.seen.len()
+    }
     pub fn missing(&self) -> Vec<u16> {
         self.seen
             .iter()
             .enumerate()
             .filter_map(|(i, &v)| (!v).then_some(i as u16))
-            .take(256)
             .collect()
     }
 }
@@ -382,6 +405,19 @@ fn reorder() {
     a.add(0, &[0; CHUNK]);
     assert!(a.done());
     assert_eq!(a.frame.data[CHUNK], 9);
+    let mut meta = a.frame.m;
+    meta.size = 272 * CHUNK + 1;
+    let mut big = Assembly::new(meta);
+    let missing = big.missing();
+    assert_eq!(
+        missing.chunks(256).map(|v| v.len()).collect::<Vec<_>>(),
+        [256, 17]
+    );
+    for index in missing {
+        let n = if index == 272 { 1 } else { CHUNK };
+        big.add(index, &[0; CHUNK][..n]);
+    }
+    assert!(big.done());
 }
 #[test]
 fn row_map() {
@@ -390,6 +426,20 @@ fn row_map() {
         area += w * h
     }
     assert_eq!(area, 120000)
+}
+#[test]
+fn only_one_wholly_missing_batch_can_request_early_repair() {
+    let mut m = Meta::parse(&[0, 0, 0, 1, 0, 0, 0, 32, 0, 16, 0, 16, 0, 75]).unwrap();
+    let due = Duration::from_millis(10);
+    m.size = CHUNK * 256;
+    let mut a = Assembly::new(m);
+    assert!(!a.expedite_repair(due - Duration::from_micros(1)));
+    assert!(a.expedite_repair(due));
+    a.add(10, &[1; CHUNK]);
+    assert!(!a.expedite_repair(due));
+    m.size += 1;
+    assert!(!Assembly::new(m).expedite_repair(due));
+    assert!(!Assembly::complete(m, vec![0; m.size]).expedite_repair(due));
 }
 #[test]
 fn both_codecs() {

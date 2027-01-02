@@ -37,6 +37,7 @@ session:
 
 test:
 	cargo test --locked
+	python3 scripts/bench/windows/view-analysis-test.py
 	cargo check --locked --target aarch64-apple-darwin --lib --features apple-static
 
 test-session: host
@@ -62,6 +63,10 @@ test-x11:
 check-windows:
 	cargo check --locked --target x86_64-pc-windows-gnu --lib --bin desklink
 	cargo check --locked --target aarch64-pc-windows-msvc --lib --bin desklink
+
+.PHONY: check-windows-view
+check-windows-view:
+	DESKLINK_VIEW_BENCH=1 cargo test --locked --release --target x86_64-pc-windows-gnu --lib --features windows-video --no-run
 
 package: test all
 	bash scripts/package.sh

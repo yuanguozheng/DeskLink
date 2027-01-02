@@ -312,8 +312,9 @@ void dl_read_text(NSView *view, CMSampleBufferRef frame) {
     });
 }
 
-// 场景诊断只读取本应用显示层的 48 个亮度样本，不截屏、不回读整幅 4K 图像。
-// 结果绑定 DisplayLink 采样时刻；GPU 完成时间仅用于诊断观察器本身的开销。
+// 只在显式开启场景诊断后采样本应用显示层。先校验 48 个亮度样本，
+// 仅在 4K 拖动夹具内额外识别白色窗口的轮廓，不记录坐标或画面。
+// 回调时刻与显示周期分开记录，GPU 完成时间只用于诊断观察器开销。
 #import <AVFoundation/AVFoundation.h>
 #import <Metal/Metal.h>
 #import <CoreVideo/CoreVideo.h>
@@ -333,6 +334,7 @@ API_AVAILABLE(macos(14.4))
     uint64_t _ticks, _missed, _empty, _errors, _invalid, _callbackMissed;
     int64_t _videoTime;
     uint32_t _last;
+    uint64_t _shape, _unrecognized;
     mach_timebase_info_data_t _timebase;
 }
 - (BOOL)start:(AVSampleBufferVideoRenderer *)renderer;
@@ -357,9 +359,26 @@ static CVReturn DLSceneTick(CVDisplayLinkRef link, const CVTimeStamp *now,
     NSError *error = nil;
     NSString *shader = @"#include <metal_stdlib>\nusing namespace metal;\n"
         "kernel void scene_bar(texture2d<float,access::read> p [[texture(0)]],"
-        "device uint *o [[buffer(0)]]) {uint lo=0,hi=0;"
-        "for(uint i=0;i<48;i++){if(p.read(uint2(i*16+8,16)).r>0.5)"
-        "{if(i<32)lo|=1u<<i;else hi|=1u<<(i-32);}}o[0]=lo;o[1]=hi;}";
+        "device uint *o [[buffer(0)]], uint row [[thread_index_in_threadgroup]]) {"
+        "threadgroup uint drag;"
+        "if(row==0){uint lo=0,hi=0;"
+        " for(uint i=0;i<48;i++){if(p.read(uint2(i*16+8,16)).r>0.5)"
+        " {if(i<32)lo|=1u<<i;else hi|=1u<<(i-32);}}o[0]=lo;o[1]=hi;"
+        " uint id=(lo>>16)|((hi&255)<<16);"
+        " drag=p.get_width()==3840 && p.get_height()==2160 && (id>>20)==2 &&"
+        " (lo&65535)==0xd35a && (hi>>8)==((id^(id>>8)^(id>>16)^0xa5)&255);}"
+        "threadgroup_barrier(mem_flags::mem_threadgroup);"
+        "if(!drag || !row)return;"
+        // 与 Windows scene_window 采用相同的行距、亮度阈值与边缘细化规则。
+        "uint j=105+(row-1)*23,run=0,best=0,x=0;"
+        "for(uint i=64;i<3776;i+=16){run=p.read(uint2(i,j)).r>228.5f/255.f?run+16:0;"
+        "if(run>best){best=run;x=i+16-run;}}"
+        "uint idx=row*4; o[idx]=0; if(best<420)return;"
+        "uint r=x+best-16,t=j,b=j;while(x>0&&p.read(uint2(x-1,j)).r>228.5f/255.f)x--;"
+        "while(r<3840&&p.read(uint2(r,j)).r>228.5f/255.f)r++;"
+        "while(t>0&&p.read(uint2(x+20,t-1)).r>228.5f/255.f)t--;"
+        "while(b+1<2160&&p.read(uint2(x+20,b+1)).r>228.5f/255.f)b++;"
+        "o[idx]=best;o[idx+1]=x*4096+r;o[idx+2]=t*2161+b;}";
     id<MTLLibrary> lib = [_device newLibraryWithSource:shader options:nil error:&error];
     _kernel = [_device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"scene_bar"] error:&error];
     if (!_queue || !_kernel || mach_timebase_info(&_timebase) != KERN_SUCCESS ||
@@ -369,19 +388,21 @@ static CVReturn DLSceneTick(CVDisplayLinkRef link, const CVTimeStamp *now,
     }
     for (unsigned i=0;i<4;i++) {
         atomic_init(&_busy[i],false);
-        _buffers[i]=[_device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        _buffers[i]=[_device newBufferWithLength:88*16 options:MTLResourceStorageModeShared];
         if (!_buffers[i]) return NO;
     }
     if (CVDisplayLinkCreateWithActiveCGDisplays(&_link) != kCVReturnSuccess ||
         CVDisplayLinkSetCurrentCGDisplay(_link,CGMainDisplayID()) != kCVReturnSuccess ||
         CVDisplayLinkSetOutputCallback(_link,DLSceneTick,(__bridge void *)self) != kCVReturnSuccess ||
         CVDisplayLinkStart(_link) != kCVReturnSuccess) return NO;
-    fprintf(stderr,"scene_probe source=displayed_pixel_buffer samples=48 slots=4 display=%u\n",CGMainDisplayID());
+    fprintf(stderr,"scene_probe source=displayed_pixel_buffer samples=48 drag_rows=87 slots=4 display=%u\n",CGMainDisplayID());
     return YES;
 }
 - (void)sample:(const CVTimeStamp *)stamp {
     uint64_t ticks=mach_absolute_time();
     uint64_t us=(uint64_t)((__uint128_t)ticks*_timebase.numer/_timebase.denom/1000);
+    uint64_t refresh=(stamp->flags & kCVTimeStampHostTimeValid)
+        ? (uint64_t)((__uint128_t)stamp->hostTime*_timebase.numer/_timebase.denom/1000) : 0;
     struct timespec wall;clock_gettime(CLOCK_REALTIME,&wall);
     uint64_t wallms=(uint64_t)wall.tv_sec*1000+wall.tv_nsec/1000000;
     @synchronized(self) {
@@ -427,7 +448,7 @@ static CVReturn DLSceneTick(CVDisplayLinkRef link, const CVTimeStamp *now,
     [encoder setComputePipelineState:_kernel];
     [encoder setTexture:texture atIndex:0];
     [encoder setBuffer:_buffers[slot] offset:0 atIndex:0];
-    [encoder dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+    [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(88,1,1)];
     [encoder endEncoding];
     // 保留 IOSurface 至 GPU 完成；四槽全忙时丢诊断样本，绝不阻塞呈现。
     [command addCompletedHandler:^(id<MTLCommandBuffer> done){
@@ -441,7 +462,31 @@ static CVReturn DLSceneTick(CVDisplayLinkRef link, const CVTimeStamp *now,
                     if(id!=self->_last){
                         self->_last=id;
                         uint64_t cost=(uint64_t)((__uint128_t)(mach_absolute_time()-ticks)*self->_timebase.numer/self->_timebase.denom/1000);
-                        fprintf(stderr,"scene_display id=%u us=%llu wall_ms=%llu probe_us=%llu width=%zu height=%zu\n",id,us,wallms,cost,w,h);
+                        fprintf(stderr,"scene_display id=%u us=%llu wall_ms=%llu probe_us=%llu width=%zu height=%zu refresh_us=%llu\n",id,us,wallms,cost,w,h,refresh);
+                    } else {
+                        // 保留观察区间末端，避免熄屏或冻结时分析器把尾部静止时间裁掉。
+                        fprintf(stderr,"scene_hold id=%u us=%llu wall_ms=%llu refresh_us=%llu\n",id,us,wallms,refresh);
+                    }
+                    // 独立标记层可能和真实窗口分两次合成，编号没有变化时也要检查位移。
+                    if ((id>>20)==2 && w==3840 && h==2160) {
+                        unsigned best=0;
+                        uint64_t shape=0;
+                        for (unsigned row=1;row<=87;row++) {
+                            const uint32_t *v=p+4*row;
+                            if (v[0]>best) {
+                                best=v[0];
+                                shape=((uint64_t)v[1]<<24)|v[2];
+                            }
+                        }
+                        if (!shape) self->_unrecognized++;
+                        else if (shape!=self->_shape) {
+                            self->_shape=shape;
+                            fprintf(stderr,"scene_motion us=%llu wall_ms=%llu refresh_us=%llu\n",us,wallms,refresh);
+                        } else {
+                            fprintf(stderr,"scene_motion_hold us=%llu wall_ms=%llu refresh_us=%llu\n",us,wallms,refresh);
+                        }
+                    } else {
+                        self->_shape=0;
                     }
                 }else self->_invalid++;
             }else self->_errors++;
@@ -453,7 +498,7 @@ static CVReturn DLSceneTick(CVDisplayLinkRef link, const CVTimeStamp *now,
 }
 - (void)stop {
     if(_link){CVDisplayLinkStop(_link);CVDisplayLinkRelease(_link);_link=NULL;}
-    @synchronized(self){fprintf(stderr,"scene_probe stopped ticks=%llu missed=%llu empty=%llu errors=%llu invalid=%llu callback_missed=%llu\n",_ticks,_missed,_empty,_errors,_invalid,_callbackMissed);}
+    @synchronized(self){fprintf(stderr,"scene_probe stopped ticks=%llu missed=%llu empty=%llu errors=%llu invalid=%llu callback_missed=%llu missing_shape=%llu\n",_ticks,_missed,_empty,_errors,_invalid,_callbackMissed,_unrecognized);}
 }
 - (void)dealloc {if(_cache)CFRelease(_cache);}
 @end

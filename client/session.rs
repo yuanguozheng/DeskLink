@@ -233,6 +233,14 @@ pub enum Update {
     Password(String, Sender<Option<String>>),
     #[cfg(target_os = "android")]
     Platform(bool),
+    #[cfg(windows)]
+    Host {
+        rotatable: bool,
+        mac: bool,
+        pixels: bool,
+    },
+    #[cfg(windows)]
+    Cursor(Vec<u8>),
     Busy(String, String, Sender<bool>),
     Mode(String, u8, bool),
     Info(String),
@@ -551,11 +559,61 @@ fn transfer(
         }
     }
 }
+#[cfg(win_d3d11)]
+struct VideoFeedback {
+    completed: std::sync::atomic::AtomicU32,
+    // 主机回退 TCP 时，两路 UDP 暂停发图是预期行为，仍须保留恢复探测。
+    reliable: AtomicBool,
+}
+
+#[cfg(win_d3d11)]
+impl VideoFeedback {
+    // 始终由收包线程发送。同一完整帧只能取出一次，空闲唤醒不能制造新进度。
+    fn report(
+        &self,
+        socket: &UdpSocket,
+        peer: std::net::SocketAddr,
+        key: &mut Datagram,
+        alternate: &crate::lan::client::Alternate,
+    ) {
+        if alternate.may_report() {
+            let completed = self.completed.swap(0, Ordering::Relaxed);
+            if completed != 0 {
+                let receipt = completed.to_be_bytes();
+                alternate.copy_progress(key, &receipt);
+                let _ = key.transmit(socket, peer, 0, crate::lan::RECEIVED, &receipt);
+            }
+        }
+    }
+}
+
 enum Incoming {
+    #[cfg(win_d3d11)]
+    Feedback(Arc<VideoFeedback>),
+    #[cfg(win_d3d11)]
+    Replaying(Instant),
     Message(u8, Vec<u8>),
     Part(u32, u16, Vec<u8>),
     End,
     ReadError(anyhow::Error),
+}
+#[cfg(all(test, win_view_bench))]
+#[path = "../scripts/bench/windows/view_receive.rs"]
+pub(crate) mod view_receive;
+#[cfg(windows)]
+pub(crate) fn video_receive_buffer(s: &UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{setsockopt, SOL_SOCKET, SO_RCVBUF};
+    let bytes = 4i32 << 20;
+    unsafe {
+        setsockopt(
+            s.as_raw_socket() as usize,
+            SOL_SOCKET,
+            SO_RCVBUF,
+            (&bytes as *const i32).cast(),
+            size_of::<i32>() as i32,
+        );
+    }
 }
 fn udp(
     #[cfg(target_os = "macos")] wired: Option<(std::net::IpAddr, u32)>,
@@ -602,24 +660,166 @@ fn udp(
             4,
         );
     }
+    #[cfg(windows)]
+    video_receive_buffer(&s);
+    #[cfg(win_d3d11)]
+    let (mut s, mut addr, mut alternate) = (s, addr, crate::lan::client::Alternate::default());
+    #[cfg(all(test, win_view_bench))]
+    view_receive::socket(&s);
     s.set_read_timeout(Some(Duration::from_millis(80)))?;
     let (mut send_key, mut receive_key) = (Datagram::new(&key, 2), Datagram::new(&key, 1));
     let mut b = [0u8; 1280];
     let mut probe = Instant::now();
     let mut ok = 0u64;
+    #[cfg(all(test, win_view_bench))]
+    let gaps = (setting("VIEW_PROBE_GAPS") == "1").then(Instant::now);
+    #[cfg(all(test, win_view_bench))]
+    let mut cycle = view_receive::Outage::new(&setting("VIEW_PATH_CYCLE"));
+    #[cfg(win_d3d11)]
+    let mut progress: Option<Arc<VideoFeedback>> = None;
+    #[cfg(win_view_bench)]
+    let mut arrivals = (Instant::now(), 0u32, [0u32; 2], [0u32; 2]);
+    let feature = if cfg!(win_d3d11) {
+        crate::parity::PROBE
+    } else {
+        0
+    };
     while alive.load(Ordering::Relaxed) {
+        #[cfg(win_d3d11)]
+        if alternate.expired(&mut s, &mut addr) {
+            probe = Instant::now();
+            ok = 0;
+        }
         if probe <= Instant::now() && auto.load(Ordering::Relaxed) {
-            let _ = send_key.transmit(&s, addr, 0, 0, &[]);
+            #[cfg(all(test, win_view_bench))]
+            if let Some(start) = gaps {
+                // 单独中断低频探测两秒，保持视频、整帧反馈和真实丢包恢复正常。
+                let ms = start.elapsed().as_millis();
+                if (4000..6000).contains(&(ms % 12000)) {
+                    eprintln!("fixture_probe skipped_ms={ms}");
+                    probe = Instant::now() + Duration::from_millis(300);
+                    continue;
+                }
+            }
+            let _ = send_key.transmit(&s, addr, 0, feature, &[]);
             probe = Instant::now() + Duration::from_millis(if ok < 3 { 60 } else { 300 });
         }
-        if let Ok((n, _)) = s.recv_from(&mut b) {
+        #[cfg(win_d3d11)]
+        let packet = alternate.recv(&s, &mut b);
+        #[cfg(all(test, win_view_bench))]
+        let packet = cycle.apply(packet);
+        #[cfg(not(win_d3d11))]
+        let packet = s.recv_from(&mut b);
+        if let Ok((n, _from)) = packet {
             if let Some((id, i, chunk)) = receive_key.open(&mut b[..n]) {
+                #[cfg(win_view_bench)]
+                if id != 0 {
+                    // 每帧只写一次计数，区别套接字沉默、双路径到达和接收端积压。
+                    if id > arrivals.1 {
+                        let (at, prev, [v6, v4], [first6, first4]) = arrivals;
+                        let now = Instant::now();
+                        arrivals = (now, id, [0; 2], [0; 2]);
+                        eprintln!("rx_network id={id} gap_us={} prev={prev} v6={v6} v4={v4} first6={first6} first4={first4} index={i}", now.duration_since(at).as_micros());
+                    }
+                    arrivals.3[_from.is_ipv4() as usize] += 1;
+                }
+                #[cfg(win_view_bench)]
+                {
+                    arrivals.2[_from.is_ipv4() as usize] += 1;
+                }
+                #[cfg(win_d3d11)]
+                if _from == addr {
+                    alternate.heard(id);
+                }
                 if id == 0 {
+                    #[cfg(win_d3d11)]
+                    if i == crate::lan::REJOIN && auto.load(Ordering::Relaxed) {
+                        alternate.answer(_from, &mut send_key, chunk);
+                        continue;
+                    }
+                    #[cfg(win_d3d11)]
+                    if i == crate::lan::ECHO
+                        && chunk.len() == 8
+                        && _from == addr
+                        && auto.load(Ordering::Relaxed)
+                    {
+                        let _ = send_key.transmit(&s, addr, 0, i, chunk);
+                        if progress.is_none() {
+                            let slot = Arc::new(VideoFeedback {
+                                completed: std::sync::atomic::AtomicU32::new(0),
+                                reliable: AtomicBool::new(false),
+                            });
+                            if tx.send(Incoming::Feedback(slot.clone())).is_err() {
+                                break;
+                            }
+                            progress = Some(slot);
+                        }
+                        continue;
+                    }
+                    #[cfg(win_d3d11)]
+                    if i == crate::lan::OFFER && auto.load(Ordering::Relaxed) {
+                        let _ = alternate.offer(&s, addr, _from, chunk, &mut send_key);
+                        continue;
+                    }
+                    if i != 0 || !chunk.is_empty() {
+                        continue;
+                    }
                     ok += 1;
                     if ok >= 3 {
                         control(&out, &Cmd::Probe)?
                     }
-                } else if tx.send(Incoming::Part(id, i, chunk.to_vec())).is_err() {
+                } else {
+                    // 复用当前 UDP 线程的发送序列。
+                    // 只有组帧线程才能确认整帧收齐。
+                    #[cfg(win_d3d11)]
+                    if i == 0 && auto.load(Ordering::Relaxed) {
+                        if let Some(slot) = &progress {
+                            slot.report(&s, addr, &mut send_key, &alternate);
+                        }
+                        alternate.renew(&mut send_key);
+                    }
+                    if tx.send(Incoming::Part(id, i, chunk.to_vec())).is_err() {
+                        break;
+                    }
+                }
+            } else {
+                #[cfg(win_view_bench)]
+                {
+                    arrivals.2[_from.is_ipv4() as usize] += 1;
+                }
+            }
+        } else {
+            // 画面静止时没有下一帧首包来触发反馈。沿用已有的收包超时，
+            // 让刚刚收齐的最后一帧在主机的 50 ms 校验期限内仍有机会被确认。
+            #[cfg(win_d3d11)]
+            if packet.as_ref().is_err_and(|err| {
+                matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                )
+            }) && auto.load(Ordering::Relaxed)
+            {
+                if let Some(slot) = progress
+                    .as_ref()
+                    .filter(|slot| !slot.reliable.load(Ordering::Relaxed))
+                {
+                    slot.report(&s, addr, &mut send_key, &alternate);
+                    alternate.renew(&mut send_key);
+                }
+            }
+            #[cfg(win_d3d11)]
+            if auto.load(Ordering::Relaxed)
+                && progress
+                    .as_ref()
+                    .is_none_or(|slot| !slot.reliable.load(Ordering::Relaxed))
+                && alternate
+                    .quiet(&mut s, &mut addr, &mut send_key, &mut receive_key)
+                    .is_some()
+            {
+                video_receive_buffer(&s);
+                probe = Instant::now();
+                ok = 0;
+                if tx.send(Incoming::Replaying(probe)).is_err() {
                     break;
                 }
             }
@@ -676,7 +876,7 @@ impl Controls {
             false
         }
     }
-    fn start(&self, out: &Output) -> Result<()> {
+    fn start(&self, out: &Output, windows_to_mac: bool) -> Result<()> {
         let o = &self.options;
         let mode = if o.mode == "auto" {
             "landscape".to_owned()
@@ -691,6 +891,7 @@ impl Controls {
                 limit: o.limit,
                 dynamic: o.dynamic,
                 scroll: o.scroll,
+                local_cursor: windows_to_mac && setting("WIN_CURSOR") != "remote",
                 bands: o.scroll && setting("BANDS") != "0",
                 trace: setting("TRACE") == "1",
                 drag: cfg!(any(
@@ -700,7 +901,7 @@ impl Controls {
                 )),
                 upload_drop: false,
                 high_refresh: o.high_refresh,
-                burst: cfg!(target_os = "macos") && setting("BURST") != "0",
+                burst: (cfg!(target_os = "macos") || windows_to_mac) && setting("BURST") != "0",
             },
         )?;
         control(out, &Cmd::Auto(!o.tcp))?;
@@ -844,7 +1045,19 @@ fn connect(
         };
         #[cfg(target_os = "macos")]
         let mut wired = None;
+        #[cfg(windows)]
+        let remote;
         let (p, mut r, out, mut greeting): Opened = if let Some(session) = ssh {
+            #[cfg(windows)]
+            {
+                remote = if host.starts_with("mac://") {
+                    3
+                } else if host.starts_with("win://") {
+                    2
+                } else {
+                    1
+                };
+            }
             session
         } else {
             let pipe = direct::dial(&host, &ticket, false, || {
@@ -890,6 +1103,10 @@ fn connect(
                 3 => format!("mac://{host}"),
                 _ => host.clone(),
             }));
+            #[cfg(windows)]
+            {
+                remote = platform;
+            }
             #[cfg(target_os = "android")]
             let _ = ui.send(Update::Platform(platform == 1));
             if platform != 1 {
@@ -937,11 +1154,21 @@ fn connect(
             let _ = ui.send(Update::Info("正在等待原桌面恢复…".into()));
             (r, greeting) = greet(r).context("接管未完成，请重新连接")?;
         }
+        #[cfg(windows)]
+        let pixels = remote == 3
+            && matches!(
+                &greeting,
+                Cmd::Hello {
+                    pixel_scroll: true,
+                    ..
+                }
+            );
         let (key, file_key, port, _drop_target, refresh_switch) = match greeting {
             Cmd::Hello {
                 key,
                 file_key,
                 port,
+                pixel_scroll: _,
                 drop_target,
                 refresh_switch,
             } => (key, file_key, port, drop_target, refresh_switch),
@@ -964,7 +1191,20 @@ fn connect(
                 return Ok(());
             }
         }
-        if let Err(e) = state.start(&out) {
+        #[cfg(windows)]
+        let _ = ui.send(Update::Host {
+            rotatable: remote == 1,
+            mac: remote == 3,
+            pixels,
+        });
+        #[cfg(win_d3d11)]
+        let windows_to_mac = remote == 3;
+        #[cfg(not(win_d3d11))]
+        let windows_to_mac = false;
+        #[cfg(win_d3d11)]
+        let _media_clock = (windows_to_mac && port != 0 && !state.options.tcp)
+            .then(crate::lan::client::Timer::new);
+        if let Err(e) = state.start(&out, windows_to_mac) {
             if retry.is_some() && retryable(&e) {
                 continue;
             }
@@ -1056,6 +1296,8 @@ fn connect(
                             break;
                         }
                         Action::Cmd(Cmd::HighRefresh(_)) if !refresh_switch => Ok(()),
+                        #[cfg(windows)]
+                        Action::Cmd(Cmd::Scroll(..)) if !pixels => Ok(()),
                         Action::Cmd(c) => {
                             if let Cmd::Auto(v) = c {
                                 auto.store(v, Ordering::Relaxed)
@@ -1169,7 +1411,7 @@ fn retryable(err: &anyhow::Error) -> bool {
 // Keep the reference chain through a short arrival burst. Losing even one
 // compressed frame otherwise discards every prediction until the next IDR.
 // Never block the receive/watchdog thread on a frozen decoder.
-#[cfg(any(target_os = "macos", all(test, not(target_os = "android"))))]
+#[cfg(any(target_os = "macos", win_d3d11, all(test, not(target_os = "android"))))]
 fn enqueue_burst(
     tx: &SyncSender<Frame>,
     mut frame: Frame,
@@ -1195,8 +1437,17 @@ fn receive(
     let mut traffic = crate::traffic::Traffic::new("media_rx_mbps");
     let mut pending = VecDeque::<Assembly>::new();
     let mut early = Vec::<(u32, u16, Vec<u8>)>::new();
-    let mut latest = 0;
+    let mut headers = crate::parity::Headers::default();
+    let mut udp_tail = 0;
+    #[cfg(win_d3d11)]
+    let mut switched = None;
+    #[cfg(win_d3d11)]
+    let mut progress: Option<Arc<VideoFeedback>> = None;
+    #[cfg(win_view_bench)]
+    let mut deferred_id = 0;
+    let mut latest = 0u32;
     let mut needs_key = true;
+    let mut dropped_reference = false;
     let mut retry_key = Instant::now();
     let mut pulse = Instant::now();
     let mut last = Instant::now();
@@ -1206,8 +1457,41 @@ fn receive(
         } else {
             Duration::from_millis(1)
         };
-        let msg = rx.recv_timeout(timeout);
+        let msg = match rx.recv_timeout(timeout) {
+            Ok(Incoming::Part(id, crate::parity::HEADER, b)) if cfg!(win_d3d11) => {
+                if id <= latest.saturating_add(1) && b.len() == 14 && be32(&b) == id {
+                    udp_tail = udp_tail.max(id);
+                }
+                if !headers.preview(latest, id, &b) {
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                } else {
+                    Ok(Incoming::Message(ANNOUNCE, b))
+                }
+            }
+            Ok(Incoming::Message(k @ (ANNOUNCE | VIDEO), b)) if cfg!(win_d3d11) => {
+                if headers.confirm(k == ANNOUNCE, &b)? {
+                    continue;
+                }
+                Ok(Incoming::Message(k, b))
+            }
+            other => other,
+        };
         match msg {
+            #[cfg(win_d3d11)]
+            Ok(Incoming::Feedback(slot)) => progress = Some(slot),
+            #[cfg(win_d3d11)]
+            Ok(Incoming::Replaying(at)) => {
+                switched = Some(at);
+                #[cfg(win_view_bench)]
+                if let Some(a) = pending.front() {
+                    eprintln!(
+                        "rx_route id={} queued={} age_us={}",
+                        a.frame.m.id,
+                        pending.len(),
+                        a.frame.arrived.elapsed().as_micros()
+                    );
+                }
+            }
             Ok(Incoming::ReadError(e)) => return Err(e.context("连接已关闭")),
             Ok(Incoming::End) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(
@@ -1216,6 +1500,15 @@ fn receive(
             }
             Ok(Incoming::Message(CONTROL, data)) => match serde_json::from_slice(&data)? {
                 Cmd::Mode(c, b, u) => {
+                    #[cfg(win_d3d11)]
+                    if let Some(slot) = &progress {
+                        slot.reliable.store(!u, Ordering::Relaxed);
+                        if !u {
+                            slot.completed.store(0, Ordering::Relaxed);
+                        }
+                    }
+                    #[cfg(win_view_bench)]
+                    eprintln!("rx_mode id={latest} udp={} budget={b}", u as u8);
                     let _ = ui.send(Update::Mode(c, b, u));
                 }
                 Cmd::Error(s) => bail!("{s}"),
@@ -1240,6 +1533,10 @@ fn receive(
             Ok(Incoming::Message(AUDIO, data)) => {
                 let _ = ui.send(Update::Sound(data));
             }
+            #[cfg(windows)]
+            Ok(Incoming::Message(CURSOR_SHAPE, data)) if valid_cursor(&data) => {
+                let _ = ui.send(Update::Cursor(data));
+            }
             Ok(Incoming::Message(k @ (CLIP | MANUAL), data)) => {
                 if (k == CLIP && data.len() >= 4 && (data.len() == 4 || valid_clip(&data[4..])))
                     || (k == MANUAL && valid_clip(&data))
@@ -1252,12 +1549,26 @@ fn receive(
                 let m = Meta::parse(&data)?;
                 ensure!(m.id == latest + 1, "帧号错误");
                 latest = m.id;
+                #[cfg(win_view_bench)]
+                eprintln!(
+                    "rx_frame id={} udp={} key={} bytes={} budget={}",
+                    m.id,
+                    (k == ANNOUNCE) as u8,
+                    m.key as u8,
+                    m.size,
+                    m.rate
+                );
                 let mut a = if k == VIDEO {
                     ensure!(data.len() == m.size + 14, "视频尺寸错误");
                     data.drain(..14);
                     Assembly::complete(m, data)
                 } else {
-                    ensure!(m.size <= 512 * 1024, "UDP 帧过大");
+                    let limit = if cfg!(win_d3d11) {
+                        crate::parity::MAX_FRAME
+                    } else {
+                        512 * 1024
+                    };
+                    ensure!(m.size <= limit, "UDP 帧过大");
                     Assembly::new(m)
                 };
                 early.retain(|(id, i, b)| {
@@ -1277,7 +1588,13 @@ fn receive(
             Ok(Incoming::Part(id, i, b)) => {
                 traffic.add(b.len() + crate::wire::DATAGRAM_OVERHEAD);
                 if id > latest {
-                    if early.len() < 1200 {
+                    if early.len()
+                        < if cfg!(win_d3d11) {
+                            crate::parity::EARLY_LIMIT
+                        } else {
+                            1200
+                        }
+                    {
                         early.push((id, i, b))
                     }
                 } else if let Some(a) = pending.iter_mut().find(|v| v.frame.m.id == id) {
@@ -1288,19 +1605,98 @@ fn receive(
         }
         while let Some(a) = pending.front_mut() {
             if !a.done() {
+                // 一次中断可能积压连续多帧的通知。
+                // 参考链断裂后，补发预测帧也无法解码。
+                // 跳过这些请求，避免延长主机的退避时间。
+                if dropped_reference && !a.frame.m.key {
+                    pending.pop_front();
+                    if retry_key.elapsed() >= Duration::from_millis(275) {
+                        control(out, &Cmd::Refresh)?;
+                        retry_key = Instant::now();
+                    }
+                    continue;
+                }
                 let elapsed = a.frame.arrived.elapsed();
                 if elapsed > Duration::from_millis(35) {
+                    #[cfg(win_d3d11)]
+                    if crate::lan::awaiting_replay(a.frame.arrived, switched, Instant::now()) {
+                        break;
+                    }
+                    #[cfg(win_view_bench)]
+                    eprintln!(
+                        "rx_loss id={} missing={} packets={} early={} age_us={} tail={} latest={}",
+                        a.frame.m.id,
+                        a.missing().len(),
+                        a.frame.m.size.div_ceil(CHUNK),
+                        early.len(),
+                        elapsed.as_micros(),
+                        udp_tail,
+                        latest
+                    );
                     pending.pop_front();
                     needs_key = true;
-                    control(out, &Cmd::Loss)?;
-                    retry_key = Instant::now();
+                    if !dropped_reference {
+                        control(out, &Cmd::Loss)?;
+                        retry_key = Instant::now();
+                        dropped_reference = cfg!(win_d3d11);
+                    } else if retry_key.elapsed() >= Duration::from_millis(275) {
+                        control(out, &Cmd::Refresh)?;
+                        retry_key = Instant::now();
+                    }
                     continue;
                 }
                 if !a.asked && elapsed >= Duration::from_millis(3) {
+                    // 有线链路的帧通知可能先于 Wi-Fi 上的一批分片到达。
+                    // 为这批分片预留有限的等待时间。
+                    // 收到 UDP 帧尾后，立即按实际空缺申请补发。
+                    if crate::parity::in_flight(udp_tail, a.frame.m.id, elapsed)
+                        && !a.expedite_repair(elapsed)
+                    {
+                        #[cfg(win_view_bench)]
+                        if deferred_id != a.frame.m.id {
+                            deferred_id = a.frame.m.id;
+                            eprintln!(
+                                "rx_inflight id={} missing={}",
+                                deferred_id,
+                                a.missing().len()
+                            );
+                        }
+                        break;
+                    }
                     a.asked = true;
-                    control(out, &Cmd::Missing(a.frame.m.id, a.missing()))?
+                    #[cfg(win_view_bench)]
+                    eprintln!(
+                        "rx_repair id={} missing={} packets={} early={} age_us={}",
+                        a.frame.m.id,
+                        a.missing().len(),
+                        a.frame.m.size.div_ceil(CHUNK),
+                        early.len(),
+                        elapsed.as_micros()
+                    );
+                    // 一个 4K 帧可能缺少超过 256 个分片。
+                    // 沿用单次请求的上限，分批覆盖剩余索引。
+                    for batch in a.missing().chunks(256) {
+                        control(out, &Cmd::Missing(a.frame.m.id, batch.to_vec()))?;
+                        if !cfg!(win_d3d11) || udp_tail == 0 {
+                            break;
+                        }
+                    }
                 }
                 break;
+            }
+            #[cfg(win_view_bench)]
+            if deferred_id == a.frame.m.id && !a.asked {
+                eprintln!(
+                    "rx_arrived id={} wait_us={}",
+                    deferred_id,
+                    a.frame.arrived.elapsed().as_micros()
+                );
+            }
+            #[cfg(win_d3d11)]
+            if a.intact_udp() && (!needs_key || a.frame.m.key) {
+                if let Some(slot) = &progress {
+                    slot.completed.store(a.frame.m.id, Ordering::Relaxed);
+                }
             }
             let mut f = pending.pop_front().unwrap().frame;
             let now = Instant::now();
@@ -1319,6 +1715,8 @@ fn receive(
                 // Android 在解码背压期间可能错过被限流的刷新，略晚于主机 180ms 窗口重试。
                 let retry_ms = if cfg!(target_os = "android") {
                     210
+                } else if cfg!(win_d3d11) {
+                    275
                 } else {
                     750
                 };
@@ -1330,9 +1728,9 @@ fn receive(
                 continue;
             }
             f.arrived = now;
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", win_d3d11))]
             let sent = enqueue_burst(&frames, f);
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", win_d3d11)))]
             let sent = frames.try_send(f);
             match sent {
                 Ok(()) => {
@@ -1342,6 +1740,7 @@ fn receive(
                         let _ = ui.send(Update::Recovering(false));
                     }
                     needs_key = false;
+                    dropped_reference = false;
                 }
                 Err(mpsc::TrySendError::Full(_)) => {
                     needs_key = true;
@@ -1516,6 +1915,12 @@ pub fn entry() -> i32 {
             Some("--service-password") => return crate::direct::sync_service_password(),
             #[cfg(target_os = "macos")]
             Some("--capture-vt") => return crate::portable::video::capture_entry(),
+            #[cfg(target_os = "macos")]
+            Some("--check-host-permissions") => {
+                let (screen, input) = crate::mac::platform::preflight();
+                println!("screen={} input={}", screen as u8, input as u8);
+                return Ok(());
+            }
             #[cfg(native_amf)]
             Some("--capture-amf" | "--capture-cpu") => return crate::portable::video::amf_entry(),
             Some("--set-password") => {
@@ -1733,7 +2138,7 @@ mod tests {
         c.offline(Duration::ZERO);
         assert!(!c.quit && c.actions.try_recv().is_err());
         let (t, requests) = mpsc::channel();
-        c.start(&output(Tap(t, vec![]))).unwrap();
+        c.start(&output(Tap(t, vec![])), false).unwrap();
         let sent: Vec<Cmd> = requests
             .try_iter()
             .map(|b| {

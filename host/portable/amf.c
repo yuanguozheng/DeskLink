@@ -1,7 +1,7 @@
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <d3d11.h>
+#include <d3d11_4.h>
 #include <d3dcompiler.h>
 #include <dxgi1_2.h>
 #include <stdio.h>
@@ -105,6 +105,37 @@ static int send_packet(AMFData *data) {
 }
 #define SLOTS 4
 #define ICON 128
+#include "frame_clock.h"
+static int64_t pace_packet(FrameClock *clock, HANDLE timer, int64_t now, int64_t freq) {
+    int64_t target = packet_deadline(clock, now, freq);
+    int64_t sleep = target - now - freq * 4 / 10000;
+    if (sleep > 0) {
+        LARGE_INTEGER due = {.QuadPart = -sleep * 10000000 / freq};
+        if (!SetWaitableTimer(timer, &due, 0, NULL, NULL, 0) ||
+            WaitForSingleObject(timer, 5) != WAIT_OBJECT_0)
+            return ticks();
+        now = ticks();
+    }
+    // The final fraction of a millisecond is shorter than the wakeup jitter
+    // of a second timer. Never busy-wait for the full frame period.
+    while (now < target) {
+        YieldProcessor();
+        now = ticks();
+    }
+    return now;
+}
+
+// 4K x264 管道读取线程复用同一套节拍算法。计时器和时钟均由当前采集代持有，
+// 不占用编码线程、输入线程或网络线程，也不引入第二层画面队列。
+void dl_pace_read(HANDLE timer, int64_t state[2]) {
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    FrameClock clock = {.previous = state[0], .next = state[1]};
+    pace_packet(&clock, timer, ticks(), freq.QuadPart);
+    state[0] = clock.previous;
+    state[1] = clock.next;
+}
+
 #include "amf_output.h"
 // Only the small cursor bitmap crosses the CPU/GPU boundary.
 static int cursor(ID3D11DeviceContext *dc, ID3D11Texture2D *tex, RECT *dst) {
@@ -221,7 +252,52 @@ static void draw_cursor(CursorDraw *draw, ID3D11DeviceContext *dc, ID3D11Texture
 }
 
 #include "dxgi_cpu.h"
-int dl_amf_capture(unsigned w, unsigned h, unsigned rate, int cpu) {
+
+static int fast_desktop(UINT vendor, UINT device, unsigned w, unsigned h) {
+    DEVMODEW mode = {.dmSize = sizeof(mode)};
+    return vendor == 0x1002 && device == 0x13c0 && w == 3840 && h == 2160 &&
+           GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) >= 24 && use_vnni(w) &&
+           EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &mode) &&
+           mode.dmPelsWidth == w && mode.dmPelsHeight == h &&
+           mode.dmDisplayFrequency >= 59 && mode.dmDisplayFrequency <= 60;
+}
+
+// Select the multi-slice path before launching FFmpeg. Query the default
+// DXGI adapter, since a virtual primary output may have a different name.
+int dl_prefer_slices(void) {
+    IDXGIFactory1 *factory = NULL;
+    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory)))
+        return 0;
+    IDXGIAdapter1 *adapter = NULL;
+    HRESULT hr = IDXGIFactory1_EnumAdapters1(factory, 0, &adapter);
+    IDXGIFactory1_Release(factory);
+    if (FAILED(hr))
+        return 0;
+    DXGI_ADAPTER_DESC1 desc;
+    hr = IDXGIAdapter1_GetDesc1(adapter, &desc);
+    IDXGIAdapter1_Release(adapter);
+    return SUCCEEDED(hr) && fast_desktop(desc.VendorId, desc.DeviceId, 3840, 2160);
+}
+
+// WGC supplies a complete texture including the pointer. Feed the processor
+// before releasing the frame, without staging a second full BGRA desktop.
+static HRESULT process_texture(ID3D11VideoDevice *vd, ID3D11VideoProcessorEnumerator *enumerator,
+                               ID3D11VideoContext *vc, ID3D11VideoProcessor *vp,
+                               ID3D11VideoProcessorOutputView *out, ID3D11Texture2D *image,
+                               UINT index) {
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC view = {.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D};
+    ID3D11VideoProcessorInputView *input = NULL;
+    HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorInputView(
+        vd, (ID3D11Resource *)image, enumerator, &view, &input);
+    if (FAILED(hr))
+        return hr;
+    D3D11_VIDEO_PROCESSOR_STREAM stream = {.Enable = TRUE, .pInputSurface = input};
+    hr = ID3D11VideoContext_VideoProcessorBlt(vc, vp, out, index, 1, &stream);
+    ID3D11VideoProcessorInputView_Release(input);
+    return hr;
+}
+
+int dl_amf_capture(unsigned w, unsigned h, unsigned rate, int cpu, int reader_paces) {
     SetProcessDPIAware();
     // 请求仅持续到采集子进程退出，不改全局电源方案，也不阻止正常锁屏。
     SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
@@ -255,15 +331,14 @@ int dl_amf_capture(unsigned w, unsigned h, unsigned rate, int cpu) {
         return 1;
     IDXGIOutput *out = NULL;
     IDXGIOutput1 *out1;
-    IDXGIOutputDuplication *dup;
     // 物理接口可能已断开，虚拟主屏也不一定排在输出 0。
     HMONITOR primary = MonitorFromPoint((POINT){0, 0}, MONITOR_DEFAULTTOPRIMARY);
     for (UINT index = 0; index < 64; index++) {
         IDXGIOutput *candidate = NULL;
-        HRESULT result = IDXGIAdapter_EnumOutputs(adapter, index, &candidate);
-        if (result == DXGI_ERROR_NOT_FOUND)
+        HRESULT enum_status = IDXGIAdapter_EnumOutputs(adapter, index, &candidate);
+        if (enum_status == DXGI_ERROR_NOT_FOUND)
             break;
-        CHECK(result);
+        CHECK(enum_status);
         DXGI_OUTPUT_DESC description;
         CHECK(IDXGIOutput_GetDesc(candidate, &description));
         if (description.AttachedToDesktop && description.Monitor == primary) {
@@ -277,14 +352,17 @@ int dl_amf_capture(unsigned w, unsigned h, unsigned rate, int cpu) {
         return 1;
     }
     CHECK(IDXGIOutput_QueryInterface(out, &IID_IDXGIOutput1, (void **)&out1));
-    CHECK(IDXGIOutput1_DuplicateOutput(out1, (IUnknown *)dev, &dup));
-    DXGI_OUTDUPL_DESC dd;
-    IDXGIOutputDuplication_GetDesc(dup, &dd);
-    if (dd.ModeDesc.Width != w || dd.ModeDesc.Height != h ||
-        dd.ModeDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM)
-        return 1;
+    DesktopSource desktop = {.dev = dev, .out = out1, .monitor = primary, .w = w, .h = h,
+                             .prefer_wgc = fast_desktop(ad.VendorId, ad.DeviceId, w, h)};
+    // 仅提升高负载 4K 路径的采集子进程，避免并行编码线程被普通后台任务长时间抢占。
+    // 保留启动者显式设置的优先级，不使用会挤占桌面合成与输入的实时优先级。
+    if (desktop.prefer_wgc && GetPriorityClass(GetCurrentProcess()) == NORMAL_PRIORITY_CLASS) {
+        if (!SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS))
+            diagnostic("amf priority_failed=%lu\n", (unsigned long)GetLastError());
+    }
     if (cpu)
-        return run_cpu(dev, dc, dup, w, h, rate);
+        return run_cpu(dev, dc, desktop, w, h, rate, ad.DeviceId, reader_paces);
+    CHECK(source_open(&desktop));
     ID3D11VideoDevice *vd;
     ID3D11VideoContext *vc;
     ID3D11VideoProcessorEnumerator *enumerator;
@@ -293,7 +371,7 @@ int dl_amf_capture(unsigned w, unsigned h, unsigned rate, int cpu) {
     CHECK(ID3D11DeviceContext_QueryInterface(dc, &IID_ID3D11VideoContext, (void **)&vc));
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC content = {
         D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, {60, 1}, w, h, {60, 1}, w, h,
-        D3D11_VIDEO_USAGE_PLAYBACK_NORMAL};
+        desktop.wgc.pool ? D3D11_VIDEO_USAGE_OPTIMAL_SPEED : D3D11_VIDEO_USAGE_PLAYBACK_NORMAL};
     CHECK(ID3D11VideoDevice_CreateVideoProcessorEnumerator(vd, &content, &enumerator));
     CHECK(ID3D11VideoDevice_CreateVideoProcessor(vd, enumerator, 0, &vp));
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE color = {
@@ -347,7 +425,7 @@ int dl_amf_capture(unsigned w, unsigned h, unsigned rate, int cpu) {
     SET(QUALITY_PRESET, AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_SPEED);
     FLAG(LOWLATENCY_MODE, 1);
     SET(RATE_CONTROL_METHOD, AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR);
-    SET(GOP_SIZE, 60);
+    SET(GOP_SIZE, desktop.wgc.pool ? 300 : 60);
     SET(NUM_GOPS_PER_IDR, 1);
     SET(HEADER_INSERTION_MODE, AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE_IDR_ALIGNED);
     FLAG(RATE_CONTROL_SKIP_FRAME_ENABLE, 0);
@@ -364,6 +442,7 @@ int dl_amf_capture(unsigned w, unsigned h, unsigned rate, int cpu) {
     CHECK(encoder->pVtbl->Init(encoder, AMF_SURFACE_NV12, w, h));
     diagnostic("amf ready device=%x %ux%u rate=%u\n", ad.DeviceId, w, h, rate);
     int have = 0, force = 1, pointer = 0, changed = 1;
+    int direct = !!desktop.wgc.pool, prepared = 0;
     unsigned slot = SLOTS - 1;
     LARGE_INTEGER frequency;
     QueryPerformanceFrequency(&frequency);
@@ -372,6 +451,8 @@ int dl_amf_capture(unsigned w, unsigned h, unsigned rate, int cpu) {
     // 所有资源属于单代采集子进程，取包线程的状态需存活到进程退出。
     static Output flow;
     flow.freq = freq;
+    flow.pace = !!desktop.wgc.pool;
+    flow.trace = GetEnvironmentVariableW(L"DESKLINK_TRACE_PRESENT", NULL, 0) > 0;
     flow.eligible = ad.DeviceId == 0x13c0 && w * h >= 3840 * 2160 &&
                    GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) >= 24 &&
                    __builtin_cpu_supports("avx2");
@@ -392,7 +473,7 @@ int dl_amf_capture(unsigned w, unsigned h, unsigned rate, int cpu) {
             return 1;
         uint64_t sent = (uint64_t)committed(&flow.sent);
         uint64_t received = (uint64_t)committed(&flow.received);
-        if (sent - received >= 3) {
+        if (sent - received >= (desktop.wgc.pool ? 2 : 3)) {
             WaitForSingleObject(flow.released, 2);
             continue;
         }
@@ -417,21 +498,26 @@ int dl_amf_capture(unsigned w, unsigned h, unsigned rate, int cpu) {
             }
         }
         DXGI_OUTDUPL_FRAME_INFO info;
-        IDXGIResource *desktop = NULL;
+        ID3D11Texture2D *image = NULL;
         // 跟随 DWM 的真实更新，不用另一只 60Hz 时钟重复编码旧画面。
         // 等待桌面期间，独立输出线程仍可立即发送已完成的编码帧。
         UINT timeout = !have ? 100 : (sent > received ? 1 : 20);
-        HRESULT hr = IDXGIOutputDuplication_AcquireNextFrame(dup, timeout, &info, &desktop);
+        // 关键帧请求只等到当前刷新周期的期限。静止画面仍先无阻塞取一次新纹理，
+        // 避免等完默认的 20 ms 后才重发上一张图。
+        if (have && force && desktop.wgc.pool) {
+            UINT wait = refresh_wait_ms(ticks(), last_sent, freq);
+            timeout = min(timeout, wait);
+        }
+        HRESULT hr = source_acquire(&desktop, timeout, &info, &image);
         if (hr == S_OK) {
             int fresh = !!(info.LastPresentTime.QuadPart || info.LastMouseUpdateTime.QuadPart);
             changed |= fresh;
-            if (fresh) {
+            // 队列满后重试时，独立的指针事件不能重置待提交桌面的呈现时间。
+            if (fresh && (!pending.present || info.LastPresentTime.QuadPart)) {
                 int64_t acquired = ticks(), source_time = info.LastPresentTime.QuadPart;
                 pending.captured = source_time > 0 && source_time <= acquired ? source_time : acquired;
                 pending.fresh = 1;
             }
-            ID3D11Texture2D *image;
-            CHECK(IDXGIResource_QueryInterface(desktop, &IID_ID3D11Texture2D, (void **)&image));
             if (info.LastPresentTime.QuadPart) {
                 if (pending.present)
                     pending.accumulated++;
@@ -439,18 +525,32 @@ int dl_amf_capture(unsigned w, unsigned h, unsigned rate, int cpu) {
                 if (info.AccumulatedFrames > 1)
                     pending.accumulated += info.AccumulatedFrames - 1;
             }
-            if (!have || info.LastPresentTime.QuadPart)
-                ID3D11DeviceContext_CopyResource(dc, (ID3D11Resource *)source[0],
-                                                 (ID3D11Resource *)image);
+            prepared = 0;
+            if (direct && desktop.wgc.pool) {
+                HRESULT converted = process_texture(vd, enumerator, vc, vp,
+                                                    output[(slot + 1) % SLOTS], image, (UINT)sent);
+                if (SUCCEEDED(converted)) {
+                    prepared = 1;
+                    if (!have)
+                        diagnostic("amf direct=1\n");
+                } else {
+                    diagnostic("amf direct=0 status=%lx\n", converted);
+                    direct = 0;
+                }
+            }
+            if (!prepared && (!have || info.LastPresentTime.QuadPart)) {
+                RECT full = {0, 0, w, h};
+                copy_region(dc, source[0], image, have && desktop.dup ? desktop_damage(desktop.dup, full) : full, full);
+            }
             if (info.LastMouseUpdateTime.QuadPart)
                 pointer = info.PointerPosition.Visible;
-            ID3D11Texture2D_Release(image);
-            IDXGIResource_Release(desktop);
-            CHECK(IDXGIOutputDuplication_ReleaseFrame(dup));
+            CHECK(source_release(&desktop, image));
             have = 1;
         } else if (hr != DXGI_ERROR_WAIT_TIMEOUT)
             CHECK(hr);
         if (!have)
+            continue;
+        if (!changed && force && desktop.wgc.pool && refresh_wait_ms(ticks(), last_sent, freq))
             continue;
         if (!force && changed && !pending.present && ticks() - last_sent < freq / 60)
             continue;
@@ -459,7 +559,9 @@ int dl_amf_capture(unsigned w, unsigned h, unsigned rate, int cpu) {
         // Rotate on writes, not on reads. At most three submissions are
         // outstanding, so four textures keep every queued input immutable.
         const unsigned candidate = changed ? (slot + 1) % SLOTS : slot;
-        if (changed) {
+        // An unsubmitted direct conversion stays in the candidate slot on
+        // AMF_INPUT_FULL. Never rebuild it from an old DXGI staging image.
+        if (changed && !prepared) {
             D3D11_VIDEO_PROCESSOR_STREAM stream = {.Enable = TRUE, .pInputSurface = in};
             RECT rect;
             RECT clipped;
@@ -496,7 +598,8 @@ int dl_amf_capture(unsigned w, unsigned h, unsigned rate, int cpu) {
             AMF_ASSIGN_PROPERTY_BOOL(status, surface, AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, 1);
             CHECK(status);
         }
-        flow.stamp[sent % SLOTS] = pending;
+        if (flow.trace)
+            pending.submitting = ticks();
         status = encoder->pVtbl->SubmitInput(encoder, (AMFData *)surface);
         surface->pVtbl->Release(surface);
         if (status == AMF_INPUT_FULL) {
@@ -509,8 +612,11 @@ int dl_amf_capture(unsigned w, unsigned h, unsigned rate, int cpu) {
         // Only committed inputs can advance the ring.
         slot = candidate;
         changed = 0;
-        pending = (PacketStamp){0};
+        prepared = 0;
         last_sent = ticks();
+        pending.submitted = last_sent;
+        flow.stamp[sent % SLOTS] = pending;
+        pending = (PacketStamp){0};
         InterlockedIncrement64(&flow.sent);
         SetEvent(flow.submitted);
     }

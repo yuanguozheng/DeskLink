@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <drm_fourcc.h>
 extern "C" {
+#include <libavutil/cpu.h>
 #include <libavutil/hwcontext_drm.h>
 }
 
@@ -75,6 +76,17 @@ static void textures(int n, unsigned *ids) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
   }
+}
+bool Renderer::preferSlices() {
+#if defined(__x86_64__)
+  // On this iGPU the 4K VA surface import can block the GUI for a full
+  // refresh. Eight CPU slices and a GPU YUV draw measured faster together.
+  auto gpu = reinterpret_cast<const char *>(glGetString(GL_RENDERER));
+  return gpu && std::strstr(gpu, "raphael_mendocino") &&
+         av_cpu_count() >= 24 && __builtin_cpu_supports("avx512vnni");
+#else
+  return false;
+#endif
 }
 bool Renderer::init() {
   program = glCreateProgram();

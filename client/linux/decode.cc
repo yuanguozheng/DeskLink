@@ -1,4 +1,5 @@
 #include "video.h"
+#include "slices.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -51,11 +52,14 @@ Frame Decoder::submit(const uint8_t *data, int len) {
   return frame;
 }
 Frame Decoder::decode(const uint8_t *data, int len, int w, int h, bool hevc,
-                      bool key, bool reset) {
+                      bool key, bool reset, bool preferSlices) {
   static_assert(AV_INPUT_BUFFER_PADDING_SIZE <= 64);
   if (reset) {
     const auto *mode = std::getenv("DESKLINK_HWDEC");
-    software = mode && !std::strcmp(mode, "0");
+    bool sliced = !mode && !std::getenv("DESKLINK_VA_DEVICE") && preferSlices &&
+                  !hevc && key && w == 3840 && h == 2160 && len > 0 &&
+                  parallelIdr(data, static_cast<size_t>(len));
+    software = sliced || (mode && !std::strcmp(mode, "0"));
     if (!open(hevc, !software)) {
       if (software)
         return {};

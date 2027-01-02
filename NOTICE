@@ -23,6 +23,11 @@ and copyright notices. The system provides EGL, OpenGL and GPU drivers.
 The Windows and macOS bundles include a separate FFmpeg executable.
 See FFmpeg.txt for the upstream build and archive digest. Additional
 third-party terms apply to those executables independently of DeskLink.
+The Windows x64 GNU package also links the H.264 and HEVC decoders
+from FFmpeg 8.0.4 (libavcodec and libavutil, LGPL-2.1-or-later). See
+FFmpeg-LGPL in the Windows bundle and third_party/ffmpeg/windows.sh
+for source verification and build flags. The unmodified archive is
+https://ffmpeg.org/releases/ffmpeg-8.0.4.tar.xz
 
 The Android client links libyuv. The APK includes libyuv-LICENSE
 and libyuv-PATENTS under assets.

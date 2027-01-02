@@ -1,5 +1,6 @@
 // Offscreen test. No X server, user session, SSH or capture permissions.
 #include "video.h"
+#include "slices.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GL/gl.h>
@@ -42,6 +43,16 @@ static void check(Renderer &r, Picture &f) {
 }
 int main(int argc, char **argv) {
   assert(argc == 2);
+  std::vector<uint8_t> idr = {0, 0, 1, 0x67, 0, 0, 1, 0x41,
+                              0, 0, 3, 1, 0x65};
+  for (unsigned i = 0; i < 8; ++i) {
+    assert(!parallelIdr(idr.data(), idr.size()));
+    if (i % 2)
+      idr.push_back(0);
+    idr.insert(idr.end(), {0, 0, 1, 0x65, 0x80});
+  }
+  assert(parallelIdr(idr.data(), idr.size()));
+  assert(!parallelIdr(idr.data(), idr.size() - 2));
   auto d = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,
                                  EGL_DEFAULT_DISPLAY, nullptr);
   assert(eglInitialize(d, nullptr, nullptr));
@@ -84,7 +95,8 @@ int main(int argc, char **argv) {
     int len = s.size();
     s.resize(len + 64);
     auto t = Clock::now();
-    Picture f{dec.decode(s.data(), len, 3840, 2160, true, i % 30 == 0, i == 0)};
+    Picture f{dec.decode(s.data(), len, 3840, 2160, true, i % 30 == 0, i == 0,
+                         Renderer::preferSlices())};
     assert(f.frame);
     assert(r.draw(f, 0, 0, 3840, 2160));
     // Fence each sample only for this benchmark. The live viewer stays

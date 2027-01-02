@@ -29,7 +29,7 @@ class Decoder {
 public:
   ~Decoder();
   Frame decode(const uint8_t *data, int len, int w, int h, bool hevc, bool key,
-               bool reset);
+               bool reset, bool preferSlices = false);
 };
 
 // Lives on the UI thread. Texture imports must outlive the GPU draw reading
@@ -63,6 +63,8 @@ class Renderer {
   bool upload(AVFrame *);
 
 public:
+  // Call on the GL thread, before starting a new decode session.
+  static bool preferSlices();
   void swapped(int64_t received);
   bool init();
   bool draw(const Picture &, int x, int y, int w, int h);

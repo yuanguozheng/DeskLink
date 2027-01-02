@@ -14,6 +14,7 @@ use std::{
 };
 #[derive(Default)]
 pub struct Stats {
+    pub screen: u32,
     pub sample_text: bool,
     pub text_frame: Option<Owned>,
     pub pipeline: u64,
@@ -214,6 +215,7 @@ pub fn render(rx: Frames, tx: Sender<Action>, stats: Arc<Mutex<Stats>>, layer: I
         );
         let _scene = SceneProbe::new(output);
         let mut cadence = Cadence::default();
+        let mut refresh = super::refresh::Refresh::default();
         let trace = setting("TRACE") == "1";
         let measure = trace && !setting("UI_PROBE").is_empty();
         let epoch = Instant::now();
@@ -244,7 +246,17 @@ pub fn render(rx: Frames, tx: Sender<Action>, stats: Arc<Mutex<Stats>>, layer: I
                     presentation_policy(policy_fps);
                     ui_log!("presentation target_fps={policy_fps}");
                 }
-                cadence.deadline(arrived, ready, discontinuity)
+                // Keep the fallback clock warm across display changes, sleep
+                // and unsupported refresh modes. Only one deadline is used.
+                let fallback = cadence.deadline(arrived, ready, discontinuity);
+                let screen = if policy_fps == 60 && (meta.w, meta.h) == (3840, 2160) {
+                    stats.lock().unwrap().screen
+                } else {
+                    0
+                };
+                refresh
+                    .deadline(screen, arrived, ready, discontinuity)
+                    .unwrap_or(fallback)
             } else {
                 ready
             };

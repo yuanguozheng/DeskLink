@@ -1,3 +1,4 @@
+#include <atomic>
 #include <chrono>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -99,6 +100,7 @@ class Screen final : public QOpenGLWidget {
     connect(context(), &QOpenGLContext::aboutToBeDestroyed, this,
             &Screen::clean, Qt::DirectConnection);
     ready = renderer.init();
+    preferSlices.store(ready && Renderer::preferSlices());
     if (!ready)
       push({"gl_error"});
   }
@@ -295,6 +297,7 @@ class Screen final : public QOpenGLWidget {
   }
 
 public:
+  std::atomic<bool> preferSlices{false};
   bool acceptOffer(bool enable) {
     if (!enable) { resetDrag(); return false; }
     if (!leftHeld || !(QApplication::mouseButtons() & Qt::LeftButton)) return false;
@@ -722,7 +725,8 @@ extern "C" bool dl_decode(Decoder *decoder, const uint8_t *data, int len, int w,
   pic->hevc = hevc;
   pic->received = std::chrono::duration_cast<std::chrono::microseconds>(
       std::chrono::steady_clock::now().time_since_epoch()).count();
-  pic->frame = decoder->decode(data, len, w, h, hevc, key, reset);
+  pic->frame = decoder->decode(data, len, w, h, hevc, key, reset,
+                               win->screenView->preferSlices.load());
   if (!pic->frame)
     return false;
   std::copy_n(rows, 6, pic->rows.begin());

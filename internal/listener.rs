@@ -8,6 +8,10 @@ use std::{
     thread,
 };
 
+#[cfg(any(windows, test))]
+#[path = "stream_pacer.rs"]
+mod stream_pacer;
+
 pub(super) fn authorize(s: &mut Session, p: &Path) -> Result<(bool, String)> {
     let mut flags = [0; 2];
     s.r.read_exact(&mut flags)?;
@@ -164,12 +168,19 @@ fn handle(tcp: TcpStream) -> Result<()> {
         #[cfg(any(windows, target_os = "macos"))]
         let _ = input.shutdown(Shutdown::Write);
     });
+    // 只调节被控端发往客户端的桌面流，文件连接和反向键鼠消息保持独立。
+    #[cfg(windows)]
+    let mut pacer = (!files).then(stream_pacer::StreamPacer::default);
     let mut buf = vec![0; 65519];
     let result = (|| -> io::Result<()> {
         loop {
             let n = output.read(&mut buf)?;
             if n == 0 {
                 return Ok(());
+            }
+            #[cfg(windows)]
+            if pacer.as_mut().is_some_and(|p| !p.before_write(&s.w.tcp, n)) {
+                pacer = None;
             }
             s.w.write_all(&buf[..n])?;
         }

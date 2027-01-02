@@ -5,10 +5,18 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <sys/socket.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
 #include <errno.h>
+
+// 只标记当前桌面流。后台接收高码率视频时，默认服务类型可能出现持续约一秒的小接收窗口。
+// 使用系统提供的实时交互音视频类别，不修改系统路由、TCP 缓冲区或其他进程的优先级。
+int dl_interactive_video(int fd) {
+    const int type = NET_SERVICE_TYPE_RV;
+    return setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &type, sizeof(type));
+}
 
 static const uint8_t *addressBytes(const struct sockaddr *a) {
     return a->sa_family == AF_INET6

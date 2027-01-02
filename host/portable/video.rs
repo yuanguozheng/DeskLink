@@ -46,6 +46,50 @@ pub(crate) fn ffmpeg() -> Command {
     c.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
     c
 }
+#[cfg(native_amf)]
+pub(super) struct PipeClock {
+    timer: std::os::windows::io::OwnedHandle,
+    state: [i64; 2],
+}
+
+#[cfg(native_amf)]
+impl PipeClock {
+    pub(super) fn new(encoder: &str, size: (u16, u16)) -> Option<Self> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::System::Threading::{
+            CreateWaitableTimerExW, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+        };
+        if encoder != "h264_x264_native_dxgi" || size != (3840, 2160) {
+            return None;
+        }
+        // 先创建计时器再告知子进程。失败时由原有编码端负责节拍，独立采集入口不受影响。
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        if timer.is_null() {
+            return None;
+        }
+        Some(Self {
+            timer: unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(timer) },
+            state: [0; 2],
+        })
+    }
+
+    pub(super) fn wait(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        extern "C" {
+            fn dl_pace_read(timer: *mut std::ffi::c_void, state: *mut i64);
+        }
+        // 仅借用当前读取线程持有的句柄和两个时钟值，不保留跨调用指针。
+        unsafe { dl_pace_read(self.timer.as_raw_handle(), self.state.as_mut_ptr()) }
+    }
+}
+
 pub(crate) struct Process(pub Child);
 impl Drop for Process {
     fn drop(&mut self) {
@@ -54,7 +98,14 @@ impl Drop for Process {
     }
 }
 
-pub fn start(size: (u16, u16), encoder: &str, rate: u8, _high: bool) -> Result<Process> {
+pub fn start(
+    #[cfg(target_os = "macos")] local_cursor: bool,
+    size: (u16, u16),
+    encoder: &str,
+    rate: u8,
+    _high: bool,
+    _reader_paces: bool,
+) -> Result<Process> {
     let (w, h) = size;
     #[cfg(native_amf)]
     if matches!(encoder, "hevc_amf_native_dxgi" | "h264_x264_native_dxgi") {
@@ -66,6 +117,7 @@ pub fn start(size: (u16, u16), encoder: &str, rate: u8, _high: bool) -> Result<P
                 "--capture-cpu"
             })
             .args([w.to_string(), h.to_string(), rate.to_string()])
+            .args(_reader_paces.then_some("--pace-reader"))
             .creation_flags(0x08000000)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -76,6 +128,10 @@ pub fn start(size: (u16, u16), encoder: &str, rate: u8, _high: bool) -> Result<P
     #[cfg(target_os = "macos")]
     if encoder.ends_with("_sck") {
         let child = Command::new(std::env::current_exe()?)
+            .env(
+                "DESKLINK_SCK_LOCAL_CURSOR",
+                if local_cursor { "1" } else { "0" },
+            )
             .arg("--capture-vt")
             .arg(w.to_string())
             .arg(h.to_string())
@@ -414,28 +470,24 @@ pub(crate) fn capture_entry() -> Result<()> {
 #[cfg(native_amf)]
 pub(crate) fn amf_entry() -> Result<()> {
     extern "C" {
-        fn dl_amf_capture(w: u32, h: u32, rate: u32, cpu: i32) -> i32;
+        fn dl_amf_capture(w: u32, h: u32, rate: u32, cpu: i32, reader_paces: i32) -> i32;
     }
     let mut args = std::env::args().skip(2);
     let mut number =
         || -> Result<u32> { Ok(args.next().context("missing capture argument")?.parse()?) };
     let (w, h, rate) = (number()?, number()?, number()?);
+    let cpu = std::env::args().nth(1).as_deref() == Some("--capture-cpu");
+    let reader_paces = cpu && args.next().as_deref() == Some("--pace-reader");
+    let max_rate = if cpu { u32::from(crate::link::CPU_LAN_MAX) } else { 160 };
     ensure!(
         (2..=8192).contains(&w)
             && (2..=8192).contains(&h)
             && (w | h) & 1 == 0
-            && (8..=160).contains(&rate),
+            && (8..=max_rate).contains(&rate),
         "invalid AMF mode"
     );
     ensure!(
-        unsafe {
-            dl_amf_capture(
-                w,
-                h,
-                rate,
-                (std::env::args().nth(1).as_deref() == Some("--capture-cpu")) as i32,
-            )
-        } == 0,
+        unsafe { dl_amf_capture(w, h, rate, cpu as i32, reader_paces as i32) } == 0,
         "AMF capture unavailable"
     );
     Ok(())
@@ -492,7 +544,7 @@ fn windows_dxgi_capture() -> Result<()> {
     let size = super::platform::size();
     let mut passed = false;
     for name in ["hevc_amf_dxgi", "libx264_dxgi"] {
-        let mut p = start(size, name, 75, false)?;
+        let mut p = start(size, name, 75, false, false)?;
         let mut count = 0;
         let mut keys = 0;
         let mut parser = crate::video::Parser::default();

@@ -178,6 +178,7 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
             port,
             key,
             file_key,
+            pixel_scroll: false,
             drop_target: true,
             refresh_switch: true,
         },
@@ -230,6 +231,7 @@ fn run(out: &Output, path: &Path, ticket: &str) -> Result<()> {
         trace,
         burst,
         drag,
+        local_cursor: _,
         upload_drop,
         high_refresh,
     }) = start

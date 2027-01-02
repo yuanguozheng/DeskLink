@@ -1,21 +1,32 @@
 //! Win32 viewer. Decode runs off the message thread, with one latest image.
+mod canvas;
 mod chooser;
+mod clipboard;
+mod cursor;
+mod decoder;
 pub(crate) mod drag;
+#[cfg(win_d3d11)]
+mod gpu;
+#[cfg(win_view_bench)]
+#[path = "../../scripts/bench/windows/live_view.rs"]
+mod live_view;
 pub(crate) mod platform;
+mod pointer;
+#[cfg(all(test, win_view_bench))]
+#[path = "../../scripts/bench/windows/view_test.rs"]
+mod view_test;
 use crate::{
-    portable::video::{ffmpeg, Process},
     session::{hosts, setting, Action, Client, Options, Update},
     video::Frame,
-    wire::{be32, Cmd, CLIP},
+    wire::{Cmd, CLIP},
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::{
-    cell::RefCell,
-    io::{Read, Write},
-    process::Stdio,
+    cell::{Cell, RefCell},
     ptr::{null, null_mut},
     sync::{
-        mpsc::{Receiver, Sender},
+        atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
         Arc, Mutex,
     },
     thread,
@@ -55,17 +66,52 @@ fn wide(s: &str) -> Vec<u16> {
 struct Image {
     w: i32,
     h: i32,
-    bytes: Vec<u8>,
+    pixels: Pixels,
 }
-type Latest = Arc<Mutex<Option<Image>>>;
+enum Pixels {
+    Bgra(Vec<u8>),
+    #[cfg(win_d3d11)]
+    Texture {
+        hardware: bool,
+        submissions: usize,
+    },
+}
+impl Image {
+    fn texture(&self) -> bool {
+        !matches!(self.pixels, Pixels::Bgra(_))
+    }
+    fn path(&self) -> &'static str {
+        match self.pixels {
+            Pixels::Bgra(_) => "FFmpeg",
+            #[cfg(win_d3d11)]
+            Pixels::Texture { hardware: true, .. } => "D3D11VA",
+            #[cfg(win_d3d11)]
+            Pixels::Texture {
+                hardware: false, ..
+            } => "CPU + D3D11",
+        }
+    }
+}
+#[derive(Default)]
+struct Mailbox {
+    image: Mutex<Option<Image>>,
+    suspended: AtomicBool,
+}
+type Latest = Arc<Mailbox>;
 const PRESENT: u32 = WM_APP + 1;
 struct Window {
     tx: Sender<Action>,
     latest: Latest,
     presented: usize,
+    canvas: canvas::Canvas,
     notice: Option<(Vec<u16>, Instant)>,
     shown: Option<Image>,
     waiting: bool,
+    minimized: Cell<bool>,
+    pointer: Cell<pointer::Pointer>,
+    cursor: cursor::Local,
+    mac: bool,
+    scroll_units: Option<[u32; 2]>,
 }
 thread_local! {static WINDOW:RefCell<Option<Window>>=const{RefCell::new(None)};}
 fn video_rect(w: i32, h: i32, v: &Image) -> (i32, i32, i32, i32) {
@@ -73,6 +119,10 @@ fn video_rect(w: i32, h: i32, v: &Image) -> (i32, i32, i32, i32) {
     let a = (v.w as f64 * f).round() as i32;
     let b = (v.h as f64 * f).round() as i32;
     ((w - a) / 2, (h - b) / 2, a, b)
+}
+fn normalized(n: i32, size: i32) -> u16 {
+    let last = i64::from((size - 1).max(1));
+    ((i64::from(n).clamp(0, last) * 65535 + last / 2) / last) as u16
 }
 // WM_DROPFILES 的点在客户区内。与键鼠共用 video_rect，排除黑边。
 unsafe fn drop_files(hwnd: HWND, drop: HDROP) -> Result<()> {
@@ -94,8 +144,7 @@ unsafe fn drop_files(hwnd: HWND, drop: HDROP) -> Result<()> {
             (0..w).contains(&x) && (0..h).contains(&y),
             "请拖到远程桌面画面内"
         );
-        let norm = |p: i32, size: i32| (p as f64 * 65535.0 / size as f64).round() as u16;
-        Ok((state.tx.clone(), [norm(x, w), norm(y, h)]))
+        Ok((state.tx.clone(), [normalized(x, w), normalized(y, h)]))
     })?;
     let files = drop_paths(drop)?;
     tx.send(Action::DropFiles(files, xy))
@@ -127,6 +176,7 @@ fn notify(hwnd: HWND, text: &str) {
         }
     });
     unsafe {
+        canvas::layout(hwnd);
         InvalidateRect(hwnd, null(), 0);
     }
 }
@@ -152,21 +202,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         // Native menus and resize loops dispatch posted messages themselves.
         // Always drain the latest slot here so the decoder can post again.
         PRESENT => {
-            let changed = WINDOW.with(|slot| {
+            let redraw = WINDOW.with(|slot| {
                 let mut state = slot.borrow_mut();
-                let Some(v) = state.as_mut() else {
-                    return false;
-                };
-                let image = v.latest.lock().unwrap().take();
-                if let Some(img) = image {
-                    if !v.waiting && IsIconic(hwnd) == 0 {
+                let v = state.as_mut()?;
+                let img = v.latest.image.lock().unwrap().take()?;
+                let changed = v.shown.as_ref().is_none_or(|old| {
+                    (old.w, old.h, old.texture()) != (img.w, img.h, img.texture())
+                });
+                if !v.waiting && IsIconic(hwnd) == 0 {
+                    #[allow(irrefutable_let_patterns)]
+                    if let Pixels::Bgra(bytes) = &img.pixels {
                         crate::agent::present(
                             img.w as _,
                             img.h as _,
                             img.w as _,
                             img.h as _,
                             || {
-                                let mut pixels = img.bytes.clone();
+                                let mut pixels = bytes.clone();
                                 Box::new(move || {
                                     for px in pixels.chunks_exact_mut(4) {
                                         px.swap(0, 2);
@@ -176,16 +228,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             },
                         );
                     }
-                    v.presented += 1;
-                    v.shown = Some(img);
-                    true
-                } else {
-                    false
                 }
+                let redraw = !img.texture() || changed;
+                match img.pixels {
+                    Pixels::Bgra(_) => v.presented += 1,
+                    #[cfg(win_d3d11)]
+                    Pixels::Texture { submissions, .. } => v.presented = submissions,
+                }
+                v.shown = Some(img);
+                Some((changed, redraw))
             });
-            if changed {
-                InvalidateRect(hwnd, null(), 0);
-                UpdateWindow(hwnd);
+            if let Some((changed, redraw)) = redraw {
+                if changed {
+                    canvas::layout(hwnd);
+                }
+                if redraw {
+                    InvalidateRect(hwnd, null(), 0);
+                    UpdateWindow(hwnd);
+                }
             }
             return 0;
         }
@@ -208,6 +268,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return 0;
             }
         }
+        WM_SETCURSOR if lp as u16 == HTCLIENT as u16 && cursor::apply(hwnd, false) => return 1,
         WM_MOUSEACTIVATE => return MA_ACTIVATE as _,
         WM_DROPFILES => {
             let result = drop_files(hwnd, wp as HDROP);
@@ -219,122 +280,67 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return 0;
         }
         WM_DESTROY => {
+            WINDOW.with(|s| {
+                if let Some(v) = s.borrow().as_ref() {
+                    v.latest.suspended.store(true, Ordering::Release);
+                }
+            });
             PostQuitMessage(0);
             return 0;
         }
         WM_ERASEBKGND => return 1,
-        WM_PAINT => {
-            let mut paint = PAINTSTRUCT::default();
-            let dc = BeginPaint(hwnd, &mut paint);
-            let mut r = RECT::default();
-            GetClientRect(hwnd, &mut r);
-            WINDOW.with(|cell| {
-                if let Some(v) = cell.borrow().as_ref().and_then(|s| s.shown.as_ref()) {
-                    let (x, y, w, h) = video_rect(r.right, r.bottom, v);
-                    for band in [
-                        RECT {
-                            left: 0,
-                            top: 0,
-                            right: r.right,
-                            bottom: y,
-                        },
-                        RECT {
-                            left: 0,
-                            top: y + h,
-                            right: r.right,
-                            bottom: r.bottom,
-                        },
-                        RECT {
-                            left: 0,
-                            top: 0,
-                            right: x,
-                            bottom: r.bottom,
-                        },
-                        RECT {
-                            left: x + w,
-                            top: 0,
-                            right: r.right,
-                            bottom: r.bottom,
-                        },
-                    ] {
-                        FillRect(dc, &band, GetStockObject(BLACK_BRUSH) as _);
-                    }
-                    let bi = BITMAPINFO {
-                        bmiHeader: BITMAPINFOHEADER {
-                            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                            biWidth: v.w,
-                            biHeight: -v.h,
-                            biPlanes: 1,
-                            biBitCount: 32,
-                            biCompression: BI_RGB,
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    };
-                    StretchDIBits(
-                        dc,
-                        x,
-                        y,
-                        w,
-                        h,
-                        0,
-                        0,
-                        v.w,
-                        v.h,
-                        v.bytes.as_ptr().cast(),
-                        &bi,
-                        DIB_RGB_COLORS,
-                        SRCCOPY,
-                    );
-                    if let Some((text, until)) =
-                        cell.borrow().as_ref().and_then(|v| v.notice.as_ref())
-                    {
-                        if *until > Instant::now() {
-                            let mut band = RECT {
-                                left: 12,
-                                top: r.bottom - 55,
-                                right: r.right - 12,
-                                bottom: r.bottom - 15,
-                            };
-                            FillRect(dc, &band, GetStockObject(BLACK_BRUSH) as _);
-                            SetBkMode(dc, TRANSPARENT as i32);
-                            SetTextColor(dc, 0xffffff);
-                            let old = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
-                            DrawTextW(
-                                dc,
-                                text.as_ptr(),
-                                -1,
-                                &mut band,
-                                DT_CENTER
-                                    | DT_VCENTER
-                                    | DT_SINGLELINE
-                                    | DT_END_ELLIPSIS
-                                    | DT_NOPREFIX,
-                            );
-                            SelectObject(dc, old);
-                        }
-                    }
-                } else {
-                    FillRect(dc, &r, GetSysColorBrush(COLOR_WINDOW));
-                    SetBkMode(dc, TRANSPARENT as i32);
-                    SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
-                    let old = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
-                    DrawTextW(
-                        dc,
-                        w!("正在连接远程桌面…"),
-                        -1,
-                        &mut r,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                    );
-                    SelectObject(dc, old);
-                }
-            });
-            EndPaint(hwnd, &paint);
-            return 0;
-        }
-        WM_KILLFOCUS | WM_ENTERMENULOOP | WM_CANCELMODE => {
+        WM_PAINT => return canvas::paint(hwnd),
+        WM_SIZE => {
             WINDOW.with(|s| {
                 if let Some(v) = s.borrow().as_ref() {
+                    let hidden = wp == SIZE_MINIMIZED as usize;
+                    if v.minimized.replace(hidden) && !hidden && !v.waiting {
+                        let _ = v.tx.send(Action::Cmd(Cmd::Refresh));
+                    }
+                }
+            });
+            canvas::layout(hwnd);
+        }
+        WM_SETTINGCHANGE => {
+            // 连接期间滚轮精度随 Windows 设置变化，
+            // 处理广播时注意窗口过程可能重入。
+            let units = wheel_units();
+            WINDOW.with(|slot| {
+                if let Ok(mut slot) = slot.try_borrow_mut() {
+                    if let Some(old) = slot.as_mut().and_then(|v| v.scroll_units.as_mut()) {
+                        *old = units;
+                    }
+                }
+            });
+        }
+        WM_DPICHANGED => {
+            WINDOW.with(|s| {
+                if let Some(v) = s.borrow_mut().as_mut() {
+                    v.cursor.rescale(hwnd);
+                }
+            });
+            if lp != 0 && !GetMenu(hwnd).is_null() {
+                let area = *(lp as *const RECT);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    area.left,
+                    area.top,
+                    area.right - area.left,
+                    area.bottom - area.top,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+            cursor::apply(hwnd, true);
+            return 0;
+        }
+        WM_KILLFOCUS | WM_ENTERMENULOOP | WM_CANCELMODE | WM_CAPTURECHANGED => {
+            WINDOW.with(|s| {
+                if let Some(v) = s.borrow().as_ref() {
+                    if msg == WM_CAPTURECHANGED && !v.pointer.get().dragging() {
+                        return;
+                    }
+                    v.pointer.set(Default::default());
                     let _ = v.tx.send(Action::Cmd(Cmd::Release));
                 }
             });
@@ -346,107 +352,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         _ => (),
     }
     DefWindowProcW(hwnd, msg, wp, lp)
-}
-fn decode(frames: Receiver<Frame>, tx: Sender<Action>, latest: Latest, hwnd: usize) -> Result<()> {
-    let mut stream = None;
-    let mut previous = 0;
-    let mut generation = 0;
-    let current = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    while let Ok(f) = frames.recv() {
-        let spec = (f.m.w, f.m.h, f.m.hevc);
-        if previous + 1 != f.m.id
-            || stream
-                .as_ref()
-                .is_none_or(|(fmt, _): &(_, Process)| *fmt != spec)
-        {
-            stream = None;
-        }
-        previous = f.m.id;
-        if stream.is_none() {
-            if !f.m.key {
-                let _ = tx.send(Action::Cmd(Cmd::Refresh));
-                continue;
-            }
-            let (w, h, hevc) = spec;
-            ensure!(
-                w > 0 && h > 0 && w as usize * h as usize <= 33_554_432,
-                "画面尺寸超出限制"
-            );
-            generation += 1;
-            current.store(generation, std::sync::atomic::Ordering::Release);
-            let mut c = ffmpeg();
-            c.args([
-                "-hwaccel",
-                "auto",
-                "-threads",
-                "4",
-                "-flags",
-                "low_delay",
-                "-probesize",
-                "32",
-                "-analyzeduration",
-                "0",
-                "-f",
-                if hevc { "hevc" } else { "h264" },
-                "-i",
-                "pipe:0",
-                "-an",
-                "-vf",
-                &format!("scale={w}:{h}:flags=fast_bilinear"),
-                "-pix_fmt",
-                "bgra",
-                "-threads",
-                "1",
-                "-fps_mode",
-                "passthrough",
-                "-f",
-                "rawvideo",
-                "pipe:1",
-            ]);
-            let mut child = Process(
-                c.stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .spawn()
-                    .context("无法启动 FFmpeg 解码器")?,
-            );
-            let mut output = child.0.stdout.take().unwrap();
-            let slot = latest.clone();
-            let active = current.clone();
-            thread::spawn(move || {
-                let len = w as usize * h as usize * 4;
-                let mut pixels = vec![0u8; len];
-                while output.read_exact(&mut pixels).is_ok() {
-                    let mut guard = slot.lock().unwrap();
-                    if generation != active.load(std::sync::atomic::Ordering::Acquire) {
-                        break;
-                    }
-                    let old = guard.replace(Image {
-                        w: w as i32,
-                        h: h as i32,
-                        bytes: pixels,
-                    });
-                    drop(guard);
-                    if old.is_none() {
-                        unsafe {
-                            PostMessageW(hwnd as HWND, PRESENT, 0, 0);
-                        }
-                    }
-                    pixels = old
-                        .map(|f| f.bytes)
-                        .filter(|v| v.len() == len)
-                        .unwrap_or_else(|| vec![0; len]);
-                }
-            });
-            stream = Some((spec, child));
-        }
-        let p = &mut stream.as_mut().unwrap().1 .0;
-        p.stdin
-            .as_mut()
-            .unwrap()
-            .write_all(&f.data)
-            .context("视频解码中断")?;
-    }
-    Ok(())
 }
 unsafe fn window() -> Result<HWND> {
     let name = w!("DeskLinkWindow");
@@ -499,7 +404,7 @@ unsafe fn window() -> Result<HWND> {
         0,
         name,
         w!("DeskLink"),
-        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         1120.min(GetSystemMetrics(SM_CXSCREEN) * 9 / 10),
@@ -513,6 +418,16 @@ unsafe fn window() -> Result<HWND> {
     DragAcceptFiles(h, 1);
     Ok(h)
 }
+fn wheel_units() -> [u32; 2] {
+    [SPI_GETWHEELSCROLLLINES, SPI_GETWHEELSCROLLCHARS].map(|action| {
+        let mut n = 3u32;
+        unsafe {
+            SystemParametersInfoW(action, 0, (&mut n as *mut u32).cast(), 0);
+        }
+        n
+    })
+}
+
 fn input(hwnd: HWND, m: &MSG) -> bool {
     WINDOW.with(|cell| {
         let Ok(state) = cell.try_borrow() else {
@@ -535,7 +450,13 @@ fn input(hwnd: HWND, m: &MSG) -> bool {
                 if let Some(k) =
                     platform::evdev(((m.lParam >> 16) & 255) as u16, m.lParam & (1 << 24) != 0)
                 {
-                    send(Cmd::Key(k, matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN)));
+                    // Windows 桌面会拦截许多 Win 组合键。
+                    // 将右 Ctrl 映射为 ⌘，左 Ctrl 留给终端。
+                    let key = if state.mac && k == 105 { 134 } else { k };
+                    send(Cmd::Key(
+                        key,
+                        matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN),
+                    ));
                     return true;
                 }
             }
@@ -559,7 +480,30 @@ fn input(hwnd: HWND, m: &MSG) -> bool {
                 if w < 2 || h < 2 {
                     return true;
                 }
-                let positive = (m.wParam >> 16) as i16 > 0;
+                let remote = (normalized(pt.x - x, w), normalized(pt.y - y, h));
+                let outside = pt.x < x || pt.y < y || pt.x >= x + w || pt.y >= y + h;
+                let mut pointer = state.pointer.get();
+                if matches!(m.message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
+                    if !outside {
+                        let delta = (m.wParam >> 16) as i16;
+                        let horizontal = m.message == WM_MOUSEHWHEEL;
+                        if let Some(units) = state.scroll_units {
+                            let (dx, dy) =
+                                pointer.pixels(horizontal, delta, units[horizontal as usize]);
+                            state.pointer.set(pointer);
+                            if dx != 0 || dy != 0 {
+                                send(Cmd::Scroll(remote.0, remote.1, dx, dy));
+                            }
+                            return true;
+                        }
+                        let (key, count) = pointer.wheel(horizontal, delta);
+                        state.pointer.set(pointer);
+                        for _ in 0..count {
+                            send(Cmd::Mouse(remote.0, remote.1, key, true));
+                        }
+                    }
+                    return true;
+                }
                 let (k, b) = match m.message {
                     WM_LBUTTONDOWN => (1, true),
                     WM_LBUTTONUP => (1, false),
@@ -567,26 +511,25 @@ fn input(hwnd: HWND, m: &MSG) -> bool {
                     WM_RBUTTONUP => (3, false),
                     WM_MBUTTONDOWN => (2, true),
                     WM_MBUTTONUP => (2, false),
-                    WM_MOUSEWHEEL => (if positive { 4 } else { 5 }, true),
-                    WM_MOUSEHWHEEL => (if positive { 7 } else { 6 }, true),
                     _ => (0, false),
                 };
-                if b && (pt.x < x || pt.y < y || pt.x >= x + w || pt.y >= y + h) {
+                if outside && (b || !pointer.dragging()) {
                     return true;
                 }
                 if (1..=3).contains(&k) {
+                    if !pointer.button(k, b) {
+                        return true;
+                    }
+                    state.pointer.set(pointer);
                     unsafe {
                         if b {
                             SetCapture(hwnd);
-                        } else {
+                        } else if !pointer.dragging() {
                             ReleaseCapture();
                         }
                     }
                 }
-                let pos = |n: i32, limit: i32| {
-                    ((n.clamp(0, limit - 1) as i64 * 65535) / (limit - 1) as i64) as u16
-                };
-                send(Cmd::Mouse(pos(pt.x - x, w), pos(pt.y - y, h), k, b));
+                send(Cmd::Mouse(remote.0, remote.1, k, b));
                 return true;
             }
             _ => (),
@@ -667,7 +610,10 @@ pub fn run(mut o: Options) -> Result<()> {
     let probe = setting("UI_PROBE").parse::<usize>().unwrap_or(0);
     let mut sync = o.sync && probe == 0;
     o.sync = sync;
+    let _dpi = platform::CaptureDpi::enter();
     let hwnd = unsafe { window()? };
+    let canvas = unsafe { canvas::Canvas::new(hwnd) };
+    let target = canvas.target();
     let mut auto_rotate = o.mode == "auto";
     let mut rotation = if auto_rotate {
         "landscape".to_owned()
@@ -696,7 +642,7 @@ pub fn run(mut o: Options) -> Result<()> {
     let (a, b, h) = (tx.clone(), latest.clone(), hwnd as usize);
     let (fault, errors) = std::sync::mpsc::channel();
     thread::spawn(move || {
-        if let Err(e) = decode(client.frames, a, b, h) {
+        if let Err(e) = decoder::run(client.frames, a, b, h, target) {
             let _ = fault.send(e);
         }
     });
@@ -704,19 +650,26 @@ pub fn run(mut o: Options) -> Result<()> {
         *s.borrow_mut() = Some(Window {
             tx: tx.clone(),
             latest: latest.clone(),
+            canvas,
             presented: 0,
             notice: None,
             shown: None,
             waiting: false,
+            pointer: Cell::default(),
+            cursor: Default::default(),
+            minimized: Cell::default(),
+            mac: false,
+            scroll_units: None,
         })
     });
     let mut measured = (0usize, Instant::now());
     let mut fullscreen = None;
+    #[cfg(win_view_bench)]
+    let sample = live_view::Sample::start(hwnd, &mut fullscreen);
     let mut mode = String::new();
-    let mut last = Instant::now();
-    let mut clipboard = if sync { platform::clipboard() } else { None };
-    let mut seq = 0u32;
+    let mut clipboard = clipboard::Watch::new(hwnd, sync);
     let mut waiting = false;
+    let mut rotatable = false;
     let cmd = |c| {
         let _ = tx.send(Action::Cmd(c));
     };
@@ -731,6 +684,10 @@ pub fn run(mut o: Options) -> Result<()> {
         SetTimer(hwnd, 1, 50, None);
     }
     while unsafe { GetMessageW(&mut m, null_mut(), 0, 0) } > 0 {
+        #[cfg(win_view_bench)]
+        if sample.as_ref().is_some_and(live_view::Sample::expired) {
+            break;
+        }
         if let Ok(err) = errors.try_recv() {
             cmd(Cmd::Quit);
             return Err(err);
@@ -740,6 +697,39 @@ pub fn run(mut o: Options) -> Result<()> {
         }
         while let Ok(update) = client.updates.try_recv() {
             match update {
+                Update::Host {
+                    rotatable: allowed,
+                    mac,
+                    pixels,
+                } => {
+                    rotatable = allowed;
+                    let units = pixels.then(wheel_units);
+                    let changed = WINDOW.with(|s| {
+                        let mut s = s.borrow_mut();
+                        let win = s.as_mut().unwrap();
+                        let changed = win.mac != mac;
+                        win.cursor.clear();
+                        win.mac = mac;
+                        win.scroll_units = units;
+                        win.pointer.set(Default::default());
+                        changed
+                    });
+                    if changed && mac {
+                        notify(hwnd, "右 Ctrl 可用作 ⌘，左 Ctrl 保持 Control");
+                    }
+                    unsafe {
+                        let menu = fullscreen
+                            .as_ref()
+                            .map_or_else(|| GetMenu(hwnd), |s: &SavedWindow| s.menu);
+                        EnableMenuItem(
+                            menu,
+                            1,
+                            MF_BYPOSITION | if allowed { MF_ENABLED } else { MF_GRAYED },
+                        );
+                        DrawMenuBar(hwnd);
+                    }
+                }
+                Update::Cursor(data) => cursor::receive(hwnd, data),
                 Update::Drag(token, names) => drag.offer(token, names),
                 Update::FilesDone(s) => notify(hwnd, &s),
                 Update::Info(s) if s.starts_with("文件 ") => notify(hwnd, &s),
@@ -749,7 +739,9 @@ pub fn run(mut o: Options) -> Result<()> {
                 }
                 Update::Mode(c, n, udp) => {
                     mode = format!("{c} · {} · {n} Mbps", if udp { "UDP" } else { "TCP" });
-                    title(&mode);
+                    if measured.0 == 0 {
+                        title(&mode);
+                    }
                     eprintln!("mode {mode}");
                 }
                 Update::Closed(s) => {
@@ -776,80 +768,68 @@ pub fn run(mut o: Options) -> Result<()> {
                 Update::Recovering(v) => {
                     drag = drag::Drag::default();
                     waiting = v;
-                    seq = 0;
-                    clipboard = if sync { platform::clipboard() } else { None };
-                    WINDOW.with(|s| s.borrow_mut().as_mut().unwrap().waiting = v);
+                    clipboard.reset(sync && !waiting);
+                    latest.suspended.store(v, Ordering::Release);
+                    WINDOW.with(|s| {
+                        let mut s = s.borrow_mut();
+                        let window = s.as_mut().unwrap();
+                        window.waiting = v;
+                        if v {
+                            window.cursor.clear();
+                        }
+                        window.pointer.set(Default::default());
+                    });
+                    if !v {
+                        unsafe { cursor::apply(hwnd, true) };
+                    }
                     title(if v {
                         "正在重连，输入已暂停"
                     } else {
                         &mode
                     });
                 }
-                Update::Clipboard(auto, b) => {
-                    let data = if auto {
-                        if !sync
-                            || b.len() < 5
-                            || be32(&b) != seq
-                            || platform::clipboard() != clipboard
-                        {
-                            continue;
-                        }
-                        &b[4..]
-                    } else {
-                        &b[..]
-                    };
-                    if data.first() == Some(&b'T') {
-                        if let Ok(t) = std::str::from_utf8(&data[1..]) {
-                            if platform::set_clip(t) {
-                                clipboard = Some(t.to_owned());
-                            }
-                        }
-                    }
-                }
+                Update::Clipboard(auto, b) => clipboard.receive(auto, &b),
                 Update::Sound(_) | Update::VideoActivity(..) => (),
             }
         }
-        if sync && !waiting && last.elapsed() > Duration::from_millis(180) {
-            last = Instant::now();
-            let new = platform::clipboard();
-            if new != clipboard {
-                if let Some(t) = &new {
-                    seq = seq.wrapping_add(1);
-                    let mut data = seq.to_be_bytes().to_vec();
-                    data.push(b'T');
-                    data.extend(t.as_bytes());
-                    let _ = tx.send(Action::Data(CLIP, data));
-                }
-                clipboard = new;
-            }
+        if let Some(data) = clipboard.outgoing(m.message) {
+            let _ = tx.send(Action::Data(CLIP, data));
         }
         if m.message == WM_TIMER {
             if measured.1.elapsed() >= Duration::from_secs(1) {
                 let (count, wh) = WINDOW.with(|slot| {
                     let state = slot.borrow();
                     let v = state.as_ref().unwrap();
-                    (v.presented, v.shown.as_ref().map(|img| (img.w, img.h)))
+                    (
+                        v.presented,
+                        v.shown.as_ref().map(|img| (img.w, img.h, img.path())),
+                    )
                 });
-                if let Some((w, h)) = wh.filter(|_| !waiting && !mode.is_empty()) {
+                if let Some((w, h, path)) = wh.filter(|_| !waiting && !mode.is_empty()) {
                     let fps = (count - measured.0) as f64 / measured.1.elapsed().as_secs_f64();
-                    title(&format!("{w}×{h} · {fps:.1} fps · {mode}"));
+                    title(&format!("{w}×{h} · {fps:.1} fps · {mode} · {path}"));
                 }
                 measured = (count, Instant::now());
             }
-            WINDOW.with(|slot| {
+            let expired = WINDOW.with(|slot| {
                 if let Some(v) = slot.borrow_mut().as_mut() {
                     if v.notice
                         .as_ref()
                         .is_some_and(|(_, until)| Instant::now() >= *until)
                     {
                         v.notice = None;
-                        unsafe {
-                            InvalidateRect(hwnd, null(), 0);
-                        }
+                        return true;
                     }
                 }
+                false
             });
-            if auto_rotate && !waiting && unsafe { IsIconic(hwnd) } == 0 {
+            if expired {
+                unsafe {
+                    canvas::layout(hwnd);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            if rotatable && auto_rotate && !waiting && unsafe { IsIconic(hwnd) } == 0 {
                 let mut r = RECT::default();
                 unsafe {
                     GetClientRect(hwnd, &mut r);
@@ -900,7 +880,7 @@ pub fn run(mut o: Options) -> Result<()> {
             };
             match m.wParam {
                 3 => cmd(Cmd::Refresh),
-                6 | 7 | 12 | 13 => {
+                6 | 7 | 12 | 13 if rotatable => {
                     choose(&[6, 7, 12, 13]);
                     auto_rotate = m.wParam == 12;
                     if auto_rotate {
@@ -924,8 +904,7 @@ pub fn run(mut o: Options) -> Result<()> {
                     unsafe {
                         check(hwnd, 8, sync);
                     }
-                    seq = 0;
-                    clipboard = if sync { platform::clipboard() } else { None };
+                    clipboard.reset(sync);
                     cmd(Cmd::Sync(sync));
                     notify(
                         hwnd,
@@ -972,18 +951,25 @@ fn explorer_drop_coordinates() {
     };
     unsafe {
         let hwnd = window().unwrap();
+        cursor::smoke();
         let (tx, rx) = std::sync::mpsc::channel();
         WINDOW.with(|slot| {
             *slot.borrow_mut() = Some(Window {
                 tx,
                 waiting: false,
+                pointer: Cell::default(),
+                cursor: Default::default(),
+                minimized: Cell::default(),
+                mac: false,
+                scroll_units: None,
                 latest: Default::default(),
+                canvas: Default::default(),
                 presented: 0,
                 notice: None,
                 shown: Some(Image {
                     w: 16,
                     h: 9,
-                    bytes: vec![0; 16 * 9 * 4],
+                    pixels: Pixels::Bgra(vec![0; 16 * 9 * 4]),
                 }),
             })
         });
@@ -991,16 +977,17 @@ fn explorer_drop_coordinates() {
         for _ in 0..2 {
             let latest = WINDOW.with(|slot| slot.borrow().as_ref().unwrap().latest.clone());
             assert!(latest
+                .image
                 .lock()
                 .unwrap()
                 .replace(Image {
                     w: 16,
                     h: 9,
-                    bytes: vec![0; 16 * 9 * 4]
+                    pixels: Pixels::Bgra(vec![0; 16 * 9 * 4])
                 })
                 .is_none());
             SendMessageW(hwnd, PRESENT, 0, 0);
-            assert!(latest.lock().unwrap().is_none());
+            assert!(latest.image.lock().unwrap().is_none());
         }
         let mut full = None;
         let original = GetMenu(hwnd);
@@ -1042,6 +1029,72 @@ fn explorer_drop_coordinates() {
             rx.try_recv(),
             Ok(Action::Cmd(Cmd::Key(28, false)))
         ));
+        let packed = |p: POINT| (p.x as u16 as isize) | ((p.y as u16 as isize) << 16);
+        let center = POINT {
+            x: rect.right / 2,
+            y: rect.bottom / 2,
+        };
+        let mut screen = center;
+        ClientToScreen(hwnd, &mut screen);
+        let wheel = |msg, detent: i16| {
+            SendMessageW(hwnd, msg, (detent as u16 as usize) << 16, packed(screen))
+        };
+        wheel(WM_MOUSEWHEEL, 30);
+        assert!(rx.try_recv().is_err());
+        wheel(WM_MOUSEWHEEL, 90);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Cmd(Cmd::Mouse(_, _, 4, true)))
+        ));
+        WINDOW.with(|slot| {
+            let mut w = slot.borrow_mut();
+            let state = w.as_mut().unwrap();
+            state.mac = true;
+            state.scroll_units = Some([3, 2]);
+        });
+        wheel(WM_MOUSEWHEEL, 20);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::Cmd(Cmd::Scroll(cx, cy, 0, 5)))
+            if cx.abs_diff(x) <= 2 && cy.abs_diff(y) <= 2)
+        );
+        wheel(WM_MOUSEHWHEEL, -60);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Cmd(Cmd::Scroll(_, _, 10, 0)))
+        ));
+        SendMessageW(hwnd, WM_SETTINGCHANGE, 0, 0);
+        WINDOW.with(|slot| {
+            assert_eq!(
+                slot.borrow().as_ref().unwrap().scroll_units,
+                Some(wheel_units())
+            )
+        });
+        for (extension, key) in [(0, 37), (1 << 24, 134)] {
+            for (msg, down) in [(WM_KEYDOWN, true), (WM_KEYUP, false)] {
+                SendMessageW(hwnd, msg, 0x11, (0x1d << 16) | extension);
+                assert!(
+                    matches!(rx.try_recv(), Ok(Action::Cmd(Cmd::Key(k, d))) if k == key && d == down)
+                );
+            }
+        }
+        SendMessageW(hwnd, WM_LBUTTONDOWN, 0, packed(center));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Cmd(Cmd::Mouse(_, _, 1, true)))
+        ));
+        SendMessageW(hwnd, WM_MOUSEMOVE, 0, packed(POINT { x: -2, y: center.y }));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Cmd(Cmd::Mouse(0, _, 0, false)))
+        ));
+        ReleaseCapture();
+        assert!(matches!(rx.try_recv(), Ok(Action::Cmd(Cmd::Release))));
+        SendMessageW(hwnd, WM_LBUTTONUP, 0, packed(center));
+        assert!(rx.try_recv().is_err());
+        SendMessageW(hwnd, WM_SIZE, SIZE_MINIMIZED as usize, 0);
+        SendMessageW(hwnd, WM_SIZE, SIZE_RESTORED as usize, 0);
+        assert!(matches!(rx.try_recv(), Ok(Action::Cmd(Cmd::Refresh))));
+        assert!(rx.try_recv().is_err());
         // A remote offer must only take over after crossing the window
         // boundary. Esc cancels locally, without ever requesting bytes.
         let (sender, actions) = std::sync::mpsc::channel();

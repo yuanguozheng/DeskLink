@@ -53,6 +53,7 @@ fn stalled() -> (Child, desklink::wire::Output) {
             trace: false,
             burst: false,
             drag: false,
+            local_cursor: false,
             upload_drop: false,
             high_refresh: false,
         },

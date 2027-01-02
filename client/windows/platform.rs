@@ -5,7 +5,7 @@ use windows_sys::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::{
-    Foundation::GlobalFree,
+    Foundation::{GlobalFree, HWND},
     System::{DataExchange::*, Memory::*},
     UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
@@ -69,6 +69,14 @@ fn single_unrotated_display() -> bool {
             && mode.Anonymous1.Anonymous2.dmDisplayOrientation == DMDO_DEFAULT
     }
 }
+#[cfg(native_amf)]
+pub(crate) fn fast_desktop() -> bool {
+    unsafe extern "C" {
+        fn dl_prefer_slices() -> i32;
+    }
+    unsafe { dl_prefer_slices() != 0 }
+}
+
 pub fn encoders(hevc: bool) -> Vec<&'static str> {
     let mut v = vec![];
     if single_unrotated_display() {
@@ -82,14 +90,20 @@ pub fn encoders(hevc: bool) -> Vec<&'static str> {
                 "hevc_qsv_dxgi",
             ]);
         }
-        v.extend([
-            "h264_nvenc_dxgi",
-            "h264_qsv_dxgi",
-            "h264_amf_dxgi",
-            #[cfg(native_amf)]
-            "h264_x264_native_dxgi",
-            "libx264_dxgi",
-        ]);
+        // Keep an explicit HEVC request first. On the measured 4K APU the
+        // CPU slices also leave the shared video engine free for playback.
+        #[cfg(native_amf)]
+        let prefer_slices = fast_desktop();
+        #[cfg(native_amf)]
+        if prefer_slices {
+            v.push("h264_x264_native_dxgi");
+        }
+        v.extend(["h264_nvenc_dxgi", "h264_qsv_dxgi", "h264_amf_dxgi"]);
+        #[cfg(native_amf)]
+        if !prefer_slices {
+            v.push("h264_x264_native_dxgi");
+        }
+        v.push("libx264_dxgi");
     }
     if hevc {
         v.extend(["hevc_nvenc", "hevc_qsv", "hevc_amf"]);
@@ -215,26 +229,85 @@ pub fn mouse(x: u16, y: u16, k: u8, down: bool) {
 }
 const UNICODE: u32 = 13;
 pub fn clipboard() -> Option<String> {
+    try_clipboard().ok().flatten()
+}
+// 剪贴板被占用时保留上次的序号。
+// 下次收到消息再重试，避免将过期内容发回对端。
+pub(super) fn try_clipboard() -> std::result::Result<Option<String>, ()> {
     unsafe {
         if OpenClipboard(null_mut()) == 0 {
-            return None;
+            return Err(());
         }
-        let h = GetClipboardData(UNICODE);
-        let mut result = None;
-        if !h.is_null() {
-            let n = GlobalSize(h) / 2;
-            let p = GlobalLock(h).cast::<u16>();
-            if !p.is_null() {
-                if n <= crate::wire::MAX_CLIP {
-                    let s = std::slice::from_raw_parts(p, n);
-                    let s = &s[..s.iter().position(|v| *v == 0).unwrap_or(n)];
-                    if let Ok(t) = String::from_utf16(s) {
-                        if !t.is_empty() && t.len() <= crate::wire::MAX_CLIP {
-                            result = Some(t);
-                        }
+        let result = read_open_clipboard();
+        CloseClipboard();
+        Ok(result)
+    }
+}
+unsafe fn read_open_clipboard() -> Option<String> {
+    let h = GetClipboardData(UNICODE);
+    let mut result = None;
+    if !h.is_null() {
+        let n = GlobalSize(h) / 2;
+        let p = GlobalLock(h).cast::<u16>();
+        if !p.is_null() {
+            if n <= crate::wire::MAX_CLIP {
+                let s = std::slice::from_raw_parts(p, n);
+                let s = &s[..s.iter().position(|v| *v == 0).unwrap_or(n)];
+                if let Ok(t) = String::from_utf16(s) {
+                    if !t.is_empty() && t.len() <= crate::wire::MAX_CLIP {
+                        result = Some(t);
                     }
                 }
+            }
+            GlobalUnlock(h);
+        }
+    }
+    result
+}
+
+pub(super) enum ClipWrite {
+    Written(u32),
+    Busy,
+    Skipped,
+}
+// 拿到剪贴板后再次核对本地序号。通知与重试之间新复制的内容
+// 始终优先，包括图片等非文本数据。
+pub(super) fn write_clipboard(
+    owner: HWND,
+    text: &str,
+    expected: Option<(u32, &Option<String>)>,
+) -> ClipWrite {
+    unsafe {
+        if OpenClipboard(owner) == 0 {
+            return ClipWrite::Busy;
+        }
+        if let Some((revision, previous)) = expected {
+            let current = GetClipboardSequenceNumber();
+            // 关闭剪贴板时可能再次更新序号，而界面还没有处理自己的
+            // WM_CLIPBOARDUPDATE。仅当本窗口仍持有同一段文本时
+            // 才把这次更新视为自己的写入。
+            let changed = current != revision;
+            if (changed && GetClipboardOwner() != owner)
+                || ((changed || current == 0) && &read_open_clipboard() != previous)
+            {
+                CloseClipboard();
+                return ClipWrite::Skipped;
+            }
+        }
+        let b: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+        let h = GlobalAlloc(GMEM_MOVEABLE, b.len() * 2);
+        let mut result = ClipWrite::Skipped;
+        if !h.is_null() {
+            let p = GlobalLock(h).cast::<u16>();
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len());
                 GlobalUnlock(h);
+                if EmptyClipboard() != 0 && !SetClipboardData(UNICODE, h).is_null() {
+                    result = ClipWrite::Written(GetClipboardSequenceNumber());
+                }
+            }
+            if !matches!(result, ClipWrite::Written(_)) {
+                GlobalFree(h);
             }
         }
         CloseClipboard();
@@ -242,7 +315,6 @@ pub fn clipboard() -> Option<String> {
     }
 }
 pub fn set_clip(text: &str) -> bool {
-    let b: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     unsafe {
         let owner = CreateWindowExW(
             0,
@@ -261,22 +333,7 @@ pub fn set_clip(text: &str) -> bool {
         if owner.is_null() {
             return false;
         }
-        let mut done = false;
-        if OpenClipboard(owner) != 0 {
-            let h = GlobalAlloc(GMEM_MOVEABLE, b.len() * 2);
-            if !h.is_null() {
-                let p = GlobalLock(h).cast::<u16>();
-                if !p.is_null() {
-                    std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len());
-                    GlobalUnlock(h);
-                    done = EmptyClipboard() != 0 && !SetClipboardData(UNICODE, h).is_null();
-                }
-                if !done {
-                    GlobalFree(h);
-                }
-            }
-            CloseClipboard();
-        }
+        let done = matches!(write_clipboard(owner, text, None), ClipWrite::Written(_));
         DestroyWindow(owner);
         done
     }
